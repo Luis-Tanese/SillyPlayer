@@ -129,6 +129,7 @@ int main(int argc, char **argv) {
 #endif
     Store store(data + "/library.sqlite3");
     App app(&store, cache);
+    application.installNativeEventFilter(&app.hotkeys);
 #ifdef Q_OS_WIN
     if (parser.isSet("benchmark")) qInfo("Startup: playback and library ready");
 #endif
@@ -147,6 +148,7 @@ int main(int argc, char **argv) {
     engine.addImageProvider("art", new RoundedArtProvider);
     engine.rootContext()->setContextProperty("artProviderReady", true);
     engine.rootContext()->setContextProperty("app", &app);
+    engine.rootContext()->setContextProperty("i18n", &app.i18n);
     engine.rootContext()->setContextProperty("library", &app.library);
     engine.rootContext()->setContextProperty("music", &app.music);
     engine.rootContext()->setContextProperty("youtubePlayer", &app.youtube);
@@ -178,6 +180,14 @@ int main(int argc, char **argv) {
                          }
                        });
     auto restore = [window] { activatePlayerWindow(window); };
+    QObject::connect(&app, &App::toggleWindowRequested, &application, [window, trayAvailable, restore] {
+      if (window->isVisible() && window->isActive() && window->windowState() != Qt::WindowMinimized) {
+        if (trayAvailable) window->hide();
+        else window->showMinimized();
+      } else {
+        restore();
+      }
+    });
 #ifdef Q_OS_LINUX
     QObject mediaService;
     auto mediaRoot = new MprisRoot(&mediaService);

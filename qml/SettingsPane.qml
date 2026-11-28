@@ -9,6 +9,7 @@ Item {
     property string category: "Appearance"
     property bool modalActive: false
     readonly property var categories: ["Appearance", "Playback", "Library and storage", "Phone sync", "Backup and restore", "Keyboard shortcuts", "About"]
+    readonly property var categoryKeys: ["settings.category.appearance", "settings.category.playback", "settings.category.library", "settings.category.sync", "settings.category.backup", "settings.category.shortcuts", "settings.category.about"]
     readonly property var glyphs: ["settings", "music-2", "folder", "rotate-ccw", "download", "list-checks", "info"]
     readonly property bool wide: width >= 820
     RowLayout {
@@ -25,7 +26,7 @@ Item {
                 width: parent.width
                 spacing: 4
                 Label {
-                    text: "Settings"
+                    text: Theme.t("settings.title")
                     color: Theme.text
                     font.pixelSize: 22
                     font.weight: Font.DemiBold
@@ -41,9 +42,9 @@ Item {
                         contentItem: RowLayout {
                             spacing: 10
                             AppIcon { glyph: pane.glyphs[index]; color: pane.category === modelData ? Theme.accent : Theme.muted; Layout.preferredWidth: 18; Layout.preferredHeight: 18 }
-                            Label { text: modelData; color: pane.category === modelData ? Theme.accent : Theme.text; font.pixelSize: 13; font.weight: pane.category === modelData ? Font.Medium : Font.Normal; Layout.fillWidth: true; elide: Text.ElideRight }
+                            Label { text: Theme.t(pane.categoryKeys[index]); color: pane.category === modelData ? Theme.accent : Theme.text; font.pixelSize: 13; font.weight: pane.category === modelData ? Font.Medium : Font.Normal; Layout.fillWidth: true; elide: Text.ElideRight }
                         }
-                        text: modelData
+                        text: Theme.t(pane.categoryKeys[index])
                         glyph: pane.glyphs[index]
                         checked: pane.category === modelData
                         Layout.fillWidth: true
@@ -97,7 +98,7 @@ Item {
         ColumnLayout {
             spacing: 16
             Label {
-                text: "Appearance"
+                text: Theme.t("settings.category.appearance")
                 color: Theme.text
                 font.pixelSize: 20
                 font.weight: Font.DemiBold
@@ -115,7 +116,7 @@ Item {
                     anchors.margins: 18
                     spacing: 14
                     Label {
-                        text: "Theme"
+                        text: Theme.t("settings.appearance.theme")
                         color: Theme.text
                         font.pixelSize: 15
                         font.weight: Font.Medium
@@ -124,7 +125,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: 12
                         Label {
-                            text: "Color palette"
+                            text: Theme.t("settings.appearance.palette")
                             color: Theme.muted
                             Layout.preferredWidth: 120
                         }
@@ -139,12 +140,12 @@ Item {
                         Layout.fillWidth: true
                         spacing: 12
                         Label {
-                            text: "Mode"
+                            text: Theme.t("settings.appearance.mode")
                             color: Theme.muted
                             Layout.preferredWidth: 120
                         }
                         AppCombo {
-                            model: ["Dark", "Light"]
+                            model: [Theme.t("settings.appearance.mode.dark"), Theme.t("settings.appearance.mode.light")]
                             currentIndex: app.settings.light ? 1 : 0
                             Layout.preferredWidth: 180
                             onActivated: app.setSetting("light", currentIndex === 1)
@@ -153,15 +154,86 @@ Item {
                     Rectangle { Layout.fillWidth: true; height: 1; color: Theme.separator }
                     AppCheck {
                         objectName: "cropArtworkToggle"
-                        text: "Fill artwork squares"
+                        text: Theme.t("settings.appearance.cropArtwork")
                         checked: app.settings.cropArtwork !== undefined ? !!app.settings.cropArtwork : true
                         onToggled: app.setSetting("cropArtwork", checked)
                     }
                     Label {
-                        text: "Center-crop rectangular thumbnails to fill square covers cleanly without side bars."
+                        text: Theme.t("settings.appearance.cropArtwork.desc")
                         color: Theme.muted
                         font.pixelSize: 12
                         wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+                }
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: languageCard.implicitHeight + 36
+                radius: 10
+                color: Theme.surface
+                border.width: 1
+                border.color: Theme.separator
+                ColumnLayout {
+                    id: languageCard
+                    anchors.fill: parent
+                    anchors.margins: 18
+                    spacing: 12
+                    Label {
+                        text: Theme.t("settings.appearance.language")
+                        color: Theme.text
+                        font.pixelSize: 15
+                        font.weight: Font.Medium
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
+                        Label {
+                            text: Theme.t("settings.appearance.language.label")
+                            color: Theme.muted
+                            Layout.preferredWidth: 120
+                        }
+                        AppCombo {
+                            id: languageCombo
+                            objectName: "languageSelector"
+                            model: {
+                                void i18n.revision;
+                                return i18n.languages.map(function(entry) {
+                                    if (entry.code === "system") return Theme.t("settings.appearance.language.system");
+                                    return entry.nativeName === entry.name ? entry.name : (entry.nativeName + " (" + entry.name + ")");
+                                });
+                            }
+                            currentIndex: {
+                                void i18n.revision;
+                                const target = app.settings.language || "system";
+                                const idx = i18n.languages.findIndex(function(entry) { return entry.code === target; });
+                                return idx >= 0 ? idx : 0;
+                            }
+                            Layout.preferredWidth: 220
+                            onActivated: function(index) {
+                                const entry = i18n.languages[index];
+                                if (entry && entry.code) app.setSetting("language", entry.code);
+                            }
+                        }
+                        FlatButton {
+                            glyph: "rotate-ccw"
+                            hint: "Reload custom translation files"
+                            outlined: true
+                            onClicked: i18n.reload()
+                        }
+                    }
+                    Label {
+                        text: Theme.t("settings.appearance.language.desc")
+                        color: Theme.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                    }
+                    Label {
+                        text: Theme.t("settings.appearance.language.customHint")
+                        color: Theme.muted
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
                 }
@@ -731,7 +803,11 @@ Item {
         id: category6
         ColumnLayout {
             spacing: 16
-            KeyboardShortcuts { Layout.fillWidth: true }
+            Component.onDestruction: pane.modalActive = false
+            KeyboardShortcuts {
+                Layout.fillWidth: true
+                onRecordingChanged: pane.modalActive = recording
+            }
         }
     }
     Component {

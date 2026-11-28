@@ -10,6 +10,8 @@
 #include "librarytools.h"
 #include "sync.h"
 #include "discordrpc.h"
+#include "i18n.h"
+#include "globalhotkeys.h"
 #include <QNetworkAccessManager>
 #include <QVariantList>
 
@@ -32,6 +34,8 @@ class App : public QObject {
   Q_PROPERTY(QObject *libraryTools READ toolsObject CONSTANT)
   Q_PROPERTY(QObject *sync READ syncObject CONSTANT)
   Q_PROPERTY(QObject *discord READ discordObject CONSTANT)
+  Q_PROPERTY(QObject *i18n READ i18nObject CONSTANT)
+  Q_PROPERTY(QObject *hotkeys READ hotkeysObject CONSTANT)
   Q_PROPERTY(int mode READ mode NOTIFY settingsChanged)
   Q_PROPERTY(QVariantMap sourceContext READ sourceContext NOTIFY queueChanged)
   Q_PROPERTY(QString context READ context NOTIFY queueChanged)
@@ -50,7 +54,11 @@ public:
   LibraryTools libraryTools;
   SyncManager sync;
   DiscordRpc discord;
+  I18n i18n;
+  GlobalHotkeys hotkeys;
   QObject *discordObject() { return &discord; }
+  QObject *i18nObject() { return &i18n; }
+  QObject *hotkeysObject() { return &hotkeys; }
   QObject *syncObject(){return &sync;}
   QObject *toolsObject() { return &libraryTools; }
   QObject *timerObject() { return &sleepTimer; }
@@ -155,6 +163,7 @@ signals:
   void batchTrashFinished(const QVariantMap &result);
   void updateChanged();
   void updateAvailable(const QString &version, const QString &url);
+  void toggleWindowRequested();
 
 private:
   Store *s;
@@ -180,6 +189,7 @@ private:
   quint64 queueVersion=0,savedQueueVersion=quint64(-1);
   void markQueueDirty() { ++queueVersion; }
   double onlineResume = 0;
+  double preMuteVolume = 70.0;
   bool onlinePaused = false;
   bool closing = false, batchTrashing = false;
   QString lastDiscordTrackKey;

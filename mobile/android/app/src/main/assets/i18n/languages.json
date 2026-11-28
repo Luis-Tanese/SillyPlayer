@@ -1,0 +1,12 @@
+[
+  {
+    "code": "system",
+    "name": "System default",
+    "nativeName": "System default"
+  },
+  {
+    "code": "en",
+    "name": "English",
+    "nativeName": "English"
+  }
+]

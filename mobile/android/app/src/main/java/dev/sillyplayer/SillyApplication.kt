@@ -49,11 +49,11 @@ class Graph(val context: Context) {
     val openPlayer = MutableStateFlow(false)
     val playbackError = MutableStateFlow("")
     val library = LibraryRepository(this)
-    val online = OnlineRepository(this)
-    val updates = dev.sillyplayer.online.UpdateChecker(this)
-    val backup = BackupRepository(this)
-    val sync = SyncClient(this)
-    val developer = LibraryReset(this)
+    val online by lazy { OnlineRepository(this) }
+    val updates by lazy { dev.sillyplayer.online.UpdateChecker(this) }
+    val backup by lazy { BackupRepository(this) }
+    val sync by lazy { SyncClient(this) }
+    val developer by lazy { LibraryReset(this) }
     val engine = MutableStateFlow<PlaybackEngine?>(null)
 
     init {

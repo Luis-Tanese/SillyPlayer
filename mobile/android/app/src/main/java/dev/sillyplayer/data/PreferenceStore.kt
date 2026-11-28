@@ -21,8 +21,8 @@ class PreferenceStore(private val context: Context, scope: CoroutineScope) {
     private val key = stringPreferencesKey("settings")
     private val queueKey = stringPreferencesKey("queue-occurrences")
     private val shuffleKey = stringPreferencesKey("queue-shuffle-order")
-    // keep volatile playback position outside DataStore so periodic saves don't emit full prefs snapshots
-    private val posPrefs = context.getSharedPreferences("playback_pos", Context.MODE_PRIVATE)
+    // keep volatile playback position outside DataStore and lazy-open SharedPreferences off Application.onCreate()
+    private val posPrefs by lazy { context.getSharedPreferences("playback_pos", Context.MODE_PRIVATE) }
     private data class ShuffleCache(val text: String, val ids: List<String>)
     @Volatile private var shuffleCache = ShuffleCache("[]", emptyList())
 
@@ -54,8 +54,8 @@ class PreferenceStore(private val context: Context, scope: CoroutineScope) {
             .onEach { loaded.complete(it) }
             .stateIn(scope, SharingStarted.Eagerly, Preferences())
     // ANDROID_ID is scoped to this signing key, Android user and device
-    // hash it, never use model names to identify a phone or expose the platform identifier
-    val deviceKey: String =
+    // hash it lazily so cold startup avoids synchronous Binder IPC and disk reads on the main thread
+    val deviceKey: String by lazy {
         runCatching {
                 android.provider.Settings.Secure.getString(
                         context.contentResolver,
@@ -70,7 +70,8 @@ class PreferenceStore(private val context: Context, scope: CoroutineScope) {
                     .orEmpty()
             }
             .getOrDefault("")
-    val deviceId: String =
+    }
+    val deviceId: String by lazy {
         context.getSharedPreferences("identity", Context.MODE_PRIVATE).let { prefs ->
             prefs.getString("id", null)
                 ?: (if (deviceKey.isNotEmpty())
@@ -78,6 +79,7 @@ class PreferenceStore(private val context: Context, scope: CoroutineScope) {
                     else uuid())
                     .also { prefs.edit().putString("id", it).commit() }
         }
+    }
 
     fun savePosition(entryId: String, index: Int, position: Long) {
         posPrefs.edit()

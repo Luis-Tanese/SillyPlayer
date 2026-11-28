@@ -187,13 +187,16 @@ ColumnLayout {
                     Layout.fillWidth: true
                 }
                 RowLayout {
+                    spacing: 8
                     FlatButton {
                         text: "Keep desktop for all (" + modelData.items.length + ")"
+                        primary: true
                         enabled: !app.sync.busy
                         onClicked: app.sync.resolveMany(modelData.items, false)
                     }
                     FlatButton {
                         text: "Keep phone for all (" + modelData.items.length + ")"
+                        outlined: true
                         enabled: !app.sync.busy
                         onClicked: app.sync.resolveMany(modelData.items, true)
                     }
@@ -210,74 +213,95 @@ ColumnLayout {
         cacheBuffer: 120
         model: syncSettings.conflictRows
         ScrollBar.vertical: ScrollBar {}
-        delegate: ColumnLayout {
-            id: conflictRow
+        delegate: Rectangle {
+            id: conflictCard
             required property var modelData
             // compute parsed field diffs once per conflict delegate instead of calling JSON.parse repeatedly
             readonly property var parsedDiffs: syncSettings.fieldDiffs(modelData)
             width: conflictList.width
-            spacing: 6
-            Label { text: syncSettings.title(modelData); color: Theme.text; font.weight: Font.Medium; Layout.fillWidth: true; wrapMode: Text.WordWrap }
-            Repeater {
-                model: conflictRow.parsedDiffs
+            implicitHeight: conflictRow.implicitHeight + 24
+            radius: 10
+            color: Theme.surface
+            border.width: 1
+            border.color: Theme.separator
+            ColumnLayout {
+                id: conflictRow
+                anchors.fill: parent
+                anchors.margins: 12
+                spacing: 8
                 RowLayout {
-                    required property var modelData
                     Layout.fillWidth: true
                     spacing: 8
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredWidth: 1
-                        implicitHeight: desktopCol.implicitHeight + 12
-                        radius: 6
-                        color: Theme.surface
-                        ColumnLayout {
-                            id: desktopCol
-                            anchors.fill: parent
-                            anchors.margins: 6
-                            spacing: 2
-                            Label { text: modelData.label + " · Desktop"; color: Theme.accent; font.pixelSize: 10; font.weight: Font.Medium }
-                            Label { text: modelData.desktop; color: Theme.text; font.pixelSize: 12; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true }
-                        }
+                    Label { text: syncSettings.title(conflictCard.modelData); color: Theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                    FlatButton {
+                        text: syncSettings.appliesToAll(conflictCard.modelData) ? "Keep desktop for all" : "Keep desktop"
+                        primary: true
+                        enabled: !app.sync.busy
+                        onClicked: syncSettings.choose(conflictCard.modelData, false)
                     }
-                    Rectangle {
+                    FlatButton {
+                        text: syncSettings.appliesToAll(conflictCard.modelData) ? "Keep phone for all" : "Keep phone"
+                        outlined: true
+                        enabled: !app.sync.busy
+                        onClicked: syncSettings.choose(conflictCard.modelData, true)
+                    }
+                }
+                AppCheck {
+                    visible: conflictCard.modelData.entity === "tracks" && (syncSettings.songConflictCounts[conflictCard.modelData.peer] || 0) > 1
+                    text: "Apply choice to all " + (syncSettings.appliesToAll(conflictCard.modelData) ? syncSettings.bulkSnapshot.length : (syncSettings.songConflictCounts[conflictCard.modelData.peer] || 0)) + " songs"
+                    checked: syncSettings.appliesToAll(conflictCard.modelData)
+                    enabled: !app.sync.busy
+                    onToggled: syncSettings.chooseAll(conflictCard.modelData, checked)
+                }
+                Label {
+                    visible: syncSettings.appliesToAll(conflictCard.modelData)
+                    text: "The same device wins for these songs, including removals. New or changed conflicts remain for review."
+                    color: Theme.muted
+                    font.pixelSize: 12
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+                Repeater {
+                    model: conflictCard.parsedDiffs
+                    RowLayout {
+                        required property var modelData
                         Layout.fillWidth: true
-                        Layout.preferredWidth: 1
-                        implicitHeight: phoneCol.implicitHeight + 12
-                        radius: 6
-                        color: Theme.surface
-                        ColumnLayout {
-                            id: phoneCol
-                            anchors.fill: parent
-                            anchors.margins: 6
-                            spacing: 2
-                            Label { text: modelData.label + " · Phone"; color: Theme.muted; font.pixelSize: 10; font.weight: Font.Medium }
-                            Label { text: modelData.phone; color: Theme.text; font.pixelSize: 12; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true }
+                        spacing: 8
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            implicitHeight: desktopCol.implicitHeight + 12
+                            radius: 6
+                            color: Qt.alpha(Theme.hover, 0.45)
+                            ColumnLayout {
+                                id: desktopCol
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                spacing: 2
+                                Label { text: modelData.label + " · Desktop"; color: Theme.accent; font.pixelSize: 10; font.weight: Font.Medium }
+                                Label { text: modelData.desktop; color: Theme.text; font.pixelSize: 12; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true }
+                            }
+                        }
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredWidth: 1
+                            implicitHeight: phoneCol.implicitHeight + 12
+                            radius: 6
+                            color: Qt.alpha(Theme.hover, 0.45)
+                            ColumnLayout {
+                                id: phoneCol
+                                anchors.fill: parent
+                                anchors.margins: 6
+                                spacing: 2
+                                Label { text: modelData.label + " · Phone"; color: Theme.muted; font.pixelSize: 10; font.weight: Font.Medium }
+                                Label { text: modelData.phone; color: Theme.text; font.pixelSize: 12; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true }
+                            }
                         }
                     }
                 }
+                Label { visible: conflictCard.parsedDiffs.length === 0; text: visible ? syncSettings.details(conflictCard.modelData) : ""; color: Theme.muted; font.pixelSize: 11; Layout.fillWidth: true; wrapMode: Text.WrapAnywhere }
+                Label { text: "Choosing a version updates both paired devices. Audio files on disk stay untouched on removals."; color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             }
-            Label { visible: conflictRow.parsedDiffs.length === 0; text: visible ? syncSettings.details(modelData) : ""; color: Theme.muted; font.pixelSize: 11; Layout.fillWidth: true; wrapMode: Text.WrapAnywhere }
-            Label { text: "Keep desktop: " + syncSettings.consequence(modelData, false) + "\nKeep phone: " + syncSettings.consequence(modelData, true); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-            AppCheck {
-                visible: modelData.entity === "tracks"
-                text: "Apply choice to all " + (syncSettings.appliesToAll(modelData) ? syncSettings.bulkSnapshot.length : (syncSettings.songConflictCounts[modelData.peer] || 0)) + " songs"
-                checked: syncSettings.appliesToAll(modelData)
-                enabled: !app.sync.busy
-                onToggled: syncSettings.chooseAll(modelData, checked)
-            }
-            Label {
-                visible: syncSettings.appliesToAll(modelData)
-                text: "The same device wins for these songs, including removals. New or changed conflicts remain for review."
-                color: Theme.muted
-                font.pixelSize: 12
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-            }
-            RowLayout {
-                FlatButton { text: syncSettings.appliesToAll(modelData) ? "Keep desktop for all" : "Keep desktop"; enabled: !app.sync.busy; onClicked: syncSettings.choose(modelData, false) }
-                FlatButton { text: syncSettings.appliesToAll(modelData) ? "Keep phone for all" : "Keep phone"; enabled: !app.sync.busy; onClicked: syncSettings.choose(modelData, true) }
-            }
-            Label { visible: modelData.fields.indexOf("deletion") >= 0; text: "Removing a remote library record keeps this device's audio file."; color: Theme.muted; wrapMode: Text.WordWrap; Layout.fillWidth: true }
         }
     }
 }

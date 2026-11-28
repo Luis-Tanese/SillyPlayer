@@ -117,9 +117,9 @@ fun MusicScreen(
     var batchCover by remember { mutableStateOf("") }
     var cleanPreview by remember { mutableStateOf<List<Triple<String, String, String>>?>(null) }
     val scope = rememberCoroutineScope()
-    val trackById = remember(tracks) { tracks.associateBy { it.id } }
-    val collectionById = remember(collections) { collections.associateBy { it.id } }
-    val membersByCollection = remember(members) { members.groupBy { it.collection } }
+    val trackById by g.library.trackById.collectAsStateWithLifecycle()
+    val collectionById by g.library.collectionById.collectAsStateWithLifecycle()
+    val membersByCollection by g.library.membersByCollection.collectAsStateWithLifecycle()
     fun closeSelection() {
         selected = emptyList()
         selecting = false
@@ -146,7 +146,7 @@ fun MusicScreen(
     }
     val showingSongs = tab == "Songs" || collectionId.isNotBlank()
     val orderedState by produceState<Pair<String, List<SongRow>>>(
-        "" to emptyList(), showingSongs, tracks, members, likes, recent, collectionId, sort, sortAsc, playlistSort, playlistSortAsc,
+        "" to emptyList(), showingSongs, tracks, trackById, membersByCollection, likes, recent, collectionId, sort, sortAsc, playlistSort, playlistSortAsc,
     ) {
         if (!showingSongs) {
             return@produceState

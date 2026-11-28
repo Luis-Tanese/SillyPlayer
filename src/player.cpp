@@ -1,10 +1,160 @@
 #include "player.h"
 #include <QByteArray>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+
+namespace {
+int mpegAudioFrameSize(const unsigned char *p, quint32 *outMask) {
+  const quint32 h = (quint32(p[0]) << 24) | (quint32(p[1]) << 16) | (quint32(p[2]) << 8) | quint32(p[3]);
+  if ((h & 0xFFE00000u) != 0xFFE00000u) return -1;
+  const int version = (h >> 19) & 3;
+  const int layer = (h >> 17) & 3;
+  const int brIdx = (h >> 12) & 0xF;
+  const int srIdx = (h >> 10) & 3;
+  const int padding = (h >> 9) & 1;
+  if (version == 1 || layer == 0 || brIdx == 0 || brIdx == 15 || srIdx == 3) return -1;
+  static constexpr int srTable[4][3] = {
+      {11025, 12000, 8000}, // MPEG 2.5
+      {0, 0, 0},
+      {22050, 24000, 16000}, // MPEG 2
+      {44100, 48000, 32000}, // MPEG 1
+  };
+  static constexpr int brMpeg1[4][15] = {
+      {},
+      {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320},   // L3
+      {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384},  // L2
+      {0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448}, // L1
+  };
+  static constexpr int brMpeg2[4][15] = {
+      {},
+      {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160},       // L3
+      {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160},       // L2
+      {0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256},  // L1
+  };
+  const int sr = srTable[version][srIdx];
+  const int kbps = version == 3 ? brMpeg1[layer][brIdx] : brMpeg2[layer][brIdx];
+  if (sr <= 0 || kbps <= 0) return -1;
+  int size = 0;
+  if (layer == 3) size = (12 * kbps * 1000 / sr + padding) * 4;
+  else if (layer == 2 || version == 3) size = 144 * kbps * 1000 / sr + padding;
+  else size = 72 * kbps * 1000 / sr + padding;
+  if (size < 24 || size > 4096) return -1;
+  if (outMask) *outMask = h & 0xFFFE0C00u;
+  return size;
+}
+
+// recover local audio files with oversized/broken ID3v2 headers or >64KiB leading junk, or explain genuinely corrupt files
+bool inspectAndRecoverLocalAudio(const QString &path, QString *repairedPath, QString *friendlyReason) {
+  QFileInfo fi(path);
+  if (!fi.isFile()) return false;
+  if (fi.size() < 128) {
+    *friendlyReason = "This audio file is empty or incomplete. Re-download or replace it.";
+    return false;
+  }
+  QFile in(path);
+  if (!in.open(QIODevice::ReadOnly)) return false;
+  constexpr qint64 maxScan = 8 * 1024 * 1024;
+  const QByteArray head = in.read(std::min<qint64>(fi.size(), maxScan));
+  if (head.size() < 128) return false;
+  const QByteArray trimmed = head.left(256).trimmed().toLower();
+  if (trimmed.startsWith("<!doctype") || trimmed.startsWith("<html") ||
+      trimmed.startsWith("<?xml") || trimmed.startsWith("{")) {
+    *friendlyReason = "This file contains web page or text data instead of audio. Re-download or replace it.";
+    return false;
+  }
+  const auto *bytes = reinterpret_cast<const unsigned char *>(head.constData());
+  const int len = head.size();
+  // look for a real container signature buried behind a broken ID3v2/padding prefix
+  qint64 audioOffset = -1;
+  QString recoveredExt;
+  for (int i = 1; i + 12 <= len; ++i) {
+    if (bytes[i] == 'f' && bytes[i + 1] == 'L' && bytes[i + 2] == 'a' && bytes[i + 3] == 'C') {
+      audioOffset = i;
+      recoveredExt = ".flac";
+      break;
+    }
+    if (bytes[i] == 'O' && bytes[i + 1] == 'g' && bytes[i + 2] == 'g' && bytes[i + 3] == 'S') {
+      audioOffset = i;
+      recoveredExt = ".ogg";
+      break;
+    }
+    if (bytes[i] == 0x1A && bytes[i + 1] == 0x45 && bytes[i + 2] == 0xDF && bytes[i + 3] == 0xA3) {
+      audioOffset = i;
+      recoveredExt = ".webm";
+      break;
+    }
+    if (bytes[i] == 'R' && bytes[i + 1] == 'I' && bytes[i + 2] == 'F' && bytes[i + 3] == 'F' &&
+        bytes[i + 8] == 'W' && bytes[i + 9] == 'A' && bytes[i + 10] == 'V' && bytes[i + 11] == 'E') {
+      audioOffset = i;
+      recoveredExt = ".wav";
+      break;
+    }
+    if (i >= 4 && bytes[i] == 'f' && bytes[i + 1] == 't' && bytes[i + 2] == 'y' && bytes[i + 3] == 'p') {
+      const quint32 boxSize = (quint32(bytes[i - 4]) << 24) | (quint32(bytes[i - 3]) << 16) |
+                              (quint32(bytes[i - 2]) << 8) | quint32(bytes[i - 1]);
+      if (boxSize >= 16 && boxSize <= 64 && i - 4 > 0) {
+        audioOffset = i - 4;
+        recoveredExt = ".m4a";
+        break;
+      }
+    }
+  }
+  // otherwise scan for 3 consecutive valid MPEG audio frames past broken headers or >64KiB padding
+  if (audioOffset < 0) {
+    for (int i = 0; i + 12 <= len; ++i) {
+      if (bytes[i] != 0xFF || (bytes[i + 1] & 0xE0) != 0xE0) continue;
+      quint32 m1 = 0, m2 = 0, m3 = 0;
+      const int s1 = mpegAudioFrameSize(bytes + i, &m1);
+      if (s1 <= 0 || i + s1 + 4 > len) continue;
+      const int s2 = mpegAudioFrameSize(bytes + i + s1, &m2);
+      if (s2 <= 0 || m2 != m1) continue;
+      if (i + s1 + s2 + 4 <= len) {
+        const int s3 = mpegAudioFrameSize(bytes + i + s1 + s2, &m3);
+        if (s3 <= 0 || m3 != m1) continue;
+      }
+      if (i > 0) {
+        audioOffset = i;
+        recoveredExt = ".mp3";
+      }
+      break;
+    }
+  }
+  if (audioOffset <= 0 || fi.size() - audioOffset < 256) {
+    *friendlyReason = "This audio file appears corrupted or incomplete (no playable audio frames found). Re-download or replace it.";
+    return false;
+  }
+  const QByteArray key = QCryptographicHash::hash(
+      QString("%1|%2|%3|%4").arg(fi.absoluteFilePath()).arg(fi.size()).arg(fi.lastModified().toMSecsSinceEpoch()).arg(audioOffset).toUtf8(),
+      QCryptographicHash::Sha256).toHex().left(24);
+  const QString dir = QDir::tempPath() + "/sillyplayer-recovered";
+  QDir().mkpath(dir);
+  const QString dest = dir + "/" + QString::fromLatin1(key) + recoveredExt;
+  if (QFileInfo(dest).size() == fi.size() - audioOffset) {
+    *repairedPath = dest;
+    return true;
+  }
+  if (!in.seek(audioOffset)) return false;
+  QSaveFile out(dest);
+  if (!out.open(QIODevice::WriteOnly)) return false;
+  while (!in.atEnd()) {
+    const auto chunk = in.read(256 * 1024);
+    if (chunk.isEmpty()) break;
+    if (out.write(chunk) != chunk.size()) return false;
+  }
+  if (!out.commit()) return false;
+  *repairedPath = dest;
+  return true;
+}
+} // namespace
 
 Player::Player(bool video, QObject *parent) : QObject(parent) {
   m = mpv_create();
@@ -16,6 +166,8 @@ Player::Player(bool video, QObject *parent) : QObject(parent) {
         qMakePair("input-vo-keyboard", "no"), qMakePair("ytdl", "no"),
         qMakePair("idle", "yes"), qMakePair("keep-open", "no"),
         qMakePair("audio-display", "no"), qMakePair("replaygain", "no"),
+        qMakePair("demuxer-lavf-probesize", "16777216"),
+        qMakePair("demuxer-lavf-analyzeduration", "10"),
         qMakePair("volume-max", "300")})
     mpv_set_option_string(m, pair.first, pair.second);
   mpv_set_option_string(m, "vo", video ? "libmpv" : "null");
@@ -117,6 +269,9 @@ void Player::load(const QString &path, const QString &audio,
     return;
   ++mediaGeneration;
   sourcePath=path;
+  sourceAudio=audio;
+  sourceHeaders=headers;
+  recoveryTried=false;
   resetFade();
   if (fadeIn && transitionMs > 0 && !paused) {
     transitionTimer.stop();
@@ -151,6 +306,9 @@ void Player::load(const QString &path, const QString &audio,
   flushSpeed();
   volumeTimer.stop();
   flushVolume();
+  loadMediaFile(path, audio, headers);
+}
+void Player::loadMediaFile(const QString &path, const QString &audio, const QVariantMap &headers) {
   QList<QByteArray> h;
   for (auto i = headers.begin(); i != headers.end(); ++i)
     h << (i.key() + ": " + i.value().toString()).toUtf8();
@@ -522,6 +680,24 @@ void Player::poll() {
       dirty = true;
       posMoved = true;
       if (end->reason == MPV_END_FILE_REASON_ERROR) {
+        if (end->error == MPV_ERROR_UNKNOWN_FORMAT && !hadStarted && !recoveryTried &&
+            !sourcePath.startsWith("http://", Qt::CaseInsensitive) &&
+            !sourcePath.startsWith("https://", Qt::CaseInsensitive)) {
+          recoveryTried = true;
+          QString repaired, friendly;
+          if (inspectAndRecoverLocalAudio(sourcePath, &repaired, &friendly)) {
+            err.clear();
+            backendError.clear();
+            loadMediaFile(repaired, sourceAudio, sourceHeaders);
+            continue;
+          }
+          const QString rawErr = backendError.isEmpty()
+                                     ? QString::fromUtf8(mpv_error_string(end->error))
+                                     : QString::fromUtf8(mpv_error_string(end->error)) + ": " + backendError;
+          err = friendly.isEmpty() ? rawErr : (friendly + " (" + rawErr + ")");
+          emit failed(hadStarted);
+          continue;
+        }
         err = mpv_error_string(end->error);
         if (!backendError.isEmpty()) err += ": " + backendError;
         emit failed(hadStarted);

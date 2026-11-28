@@ -970,6 +970,27 @@ static QVariantMap writeTagsToFile(const QString &path, const QVariantMap &tags,
     return QVariantMap{
         {"error", "Cannot create a safe metadata copy beside this file"}};
   auto cleanup = qScopeGuard([temporary] { QFile::remove(temporary); });
+  // guard against TagLib::MPEG::File prepending an ID3v2 header onto a non-MP3 container renamed to .mp3
+  if (original.suffix().compare("mp3", Qt::CaseInsensitive) == 0) {
+    QFile probe(temporary);
+    if (probe.open(QIODevice::ReadOnly)) {
+      QByteArray hdr = probe.read(16);
+      if (hdr.size() >= 10 && hdr.startsWith("ID3")) {
+        const qint64 id3Size = 10 + ((qint64(uchar(hdr[6]) & 0x7F) << 21) |
+                                     (qint64(uchar(hdr[7]) & 0x7F) << 14) |
+                                     (qint64(uchar(hdr[8]) & 0x7F) << 7) |
+                                     qint64(uchar(hdr[9]) & 0x7F));
+        if (probe.seek(id3Size)) hdr = probe.read(16);
+      }
+      const bool nonMp3Container =
+          hdr.startsWith("fLaC") || hdr.startsWith("OggS") ||
+          hdr.startsWith("\x1A\x45\xDF\xA3") ||
+          (hdr.size() >= 12 && hdr.startsWith("RIFF") && hdr.mid(8, 4) == "WAVE") ||
+          (hdr.size() >= 8 && hdr.mid(4, 4) == "ftyp");
+      if (nonMp3Container)
+        return QVariantMap{{"error", "This file is not an MP3 container despite its .mp3 extension; rename it before editing tags"}};
+    }
+  }
   auto f = taggedFile(temporary);
   if (f.isNull())
     return QVariantMap{{"error", "Unsupported metadata format"}};

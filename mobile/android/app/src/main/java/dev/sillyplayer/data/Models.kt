@@ -256,6 +256,7 @@ data class Preferences(
     val developerMode: Boolean = false,
     val palette: String = "Catppuccin",
     val light: Boolean = false,
+    val language: String = "system",
     val cropArtwork: Boolean = true,
     val master: Float = 100f,
     val onlineVolume: Float = 100f,

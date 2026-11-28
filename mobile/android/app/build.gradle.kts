@@ -38,6 +38,17 @@ android {
     packaging { resources.excludes += setOf("META-INF/AL2.0", "META-INF/LGPL2.1", "META-INF/DEPENDENCIES") }
     lint { disable += "MissingTranslation" }
 }
+// keep shared repo-root i18n/*.json catalogs bundled into Android assets on every build
+val syncSharedI18n =
+    tasks.register<Copy>("syncSharedI18n") {
+        from(rootProject.file("../../i18n")) {
+            include("*.json")
+        }
+        into(layout.projectDirectory.dir("src/main/assets/i18n"))
+    }
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(syncSharedI18n)
+}
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17); optIn.add("androidx.media3.common.util.UnstableApi") } }
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2025.08.01"))

@@ -297,6 +297,37 @@ class NewFeaturesTest {
     }
 
     @Test
+    fun transitionBoundaryAndFadeInHoldPreventVolumeSpikes() {
+        // crossfade > 0 must always pause at end of media item to drain AudioTrack before next track starts
+        assertTrue(dev.sillyplayer.media.shouldPauseAtMediaBoundary("music", 3000, 1f, false, 100f, 1f, false, 100f))
+        assertFalse(dev.sillyplayer.media.shouldPauseAtMediaBoundary("music", 0, 1f, false, 100f, 1f, false, 100f))
+        assertTrue(dev.sillyplayer.media.shouldPauseAtMediaBoundary("music", 0, 1f, false, 100f, 1.25f, false, 100f))
+        assertFalse(dev.sillyplayer.media.shouldPauseAtMediaBoundary("online", 3000, 1f, false, 100f, 1f, false, 100f))
+
+        // selectMusic fadeIn and awaitingFadeInStart must survive asynchronous REASON_SEEK transition callbacks
+        assertTrue(dev.sillyplayer.media.shouldHoldTransitionFadeIn(3000, selectFade = true, awaitingFadeInStart = false, playWhenReady = false, isAutoOrRepeat = false))
+        assertTrue(dev.sillyplayer.media.shouldHoldTransitionFadeIn(3000, selectFade = false, awaitingFadeInStart = true, playWhenReady = true, isAutoOrRepeat = false))
+        assertFalse(dev.sillyplayer.media.shouldHoldTransitionFadeIn(3000, selectFade = false, awaitingFadeInStart = false, playWhenReady = true, isAutoOrRepeat = false))
+        assertFalse(dev.sillyplayer.media.shouldHoldTransitionFadeIn(0, selectFade = true, awaitingFadeInStart = true, playWhenReady = true, isAutoOrRepeat = true))
+    }
+
+    @Test
+    fun i18nResolvesCodesInterpolatesAndPersistsLanguage() {
+        assertEquals("pt-BR", I18nCatalog.resolveLanguageCode("pt_BR", "en-US", listOf("en", "pt-BR")))
+        assertEquals("pt", I18nCatalog.resolveLanguageCode("system", "pt-BR", listOf("en", "pt")))
+        assertEquals("en", I18nCatalog.resolveLanguageCode("ja", "ja-JP", listOf("en")))
+        val parsed = I18nCatalog.parseCatalogJson("""{"_meta":{"name":"Test"},"hello":"Hi {name}!"}""")
+        assertEquals(mapOf("hello" to "Hi {name}!"), parsed)
+        val strings = I18nStrings("test", "test", parsed, mapOf("fallback" to "Fallback"))
+        assertEquals("Hi Luis!", strings.t("hello", "name" to "Luis"))
+        assertEquals("Fallback", strings.t("fallback"))
+        assertEquals("missing.key", strings.t("missing.key"))
+
+        val restored = PortableSettings.from(Preferences(language = "pt-BR")).applyTo(Preferences())
+        assertEquals("pt-BR", restored.language)
+    }
+
+    @Test
     fun migration1To2DeclaresAllSecondaryIndexes() {
         assertEquals(1, LibraryDatabase.MIGRATION_1_2.startVersion)
         assertEquals(2, LibraryDatabase.MIGRATION_1_2.endVersion)

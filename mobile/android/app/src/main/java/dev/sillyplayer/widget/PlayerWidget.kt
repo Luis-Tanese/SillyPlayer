@@ -1,5 +1,6 @@
 package dev.sillyplayer.widget
 
+import android.app.ActivityOptions
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
@@ -9,6 +10,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Process
 import android.widget.RemoteViews
 import dev.sillyplayer.MainActivity
@@ -91,15 +93,29 @@ class PlayerWidget : AppWidgetProvider() {
             )
         }
 
-        private fun open(context: Context) =
-            PendingIntent.getActivity(
-                context,
-                8200,
+        private fun open(context: Context): PendingIntent {
+            val intent =
                 Intent(context, MainActivity::class.java)
                     .setAction(OPEN_PLAYER)
-                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
+                    .addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                    )
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            return if (Build.VERSION.SDK_INT >= 34) {
+                val options =
+                    ActivityOptions.makeBasic()
+                        .setPendingIntentCreatorBackgroundActivityStartMode(
+                            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                        )
+                        .toBundle()
+                PendingIntent.getActivity(context, 8200, intent, flags, options)
+            } else {
+                PendingIntent.getActivity(context, 8200, intent, flags)
+            }
+        }
 
         private fun command(context: Context, action: String, id: Int): PendingIntent =
             PendingIntent.getForegroundService(
@@ -154,8 +170,11 @@ class PlayerWidget : AppWidgetProvider() {
             if (image != null) views.setImageViewBitmap(R.id.widget_art, image)
             else views.setImageViewResource(R.id.widget_art, R.drawable.widget_music_placeholder)
             views.setContentDescription(R.id.widget_play, if (state.playing) "Pause" else "Play")
-            views.setOnClickPendingIntent(R.id.widget_info, open(context))
-            views.setOnClickPendingIntent(R.id.widget_art, open(context))
+            val openIntent = open(context)
+            views.setOnClickPendingIntent(R.id.widget_root, openIntent)
+            views.setOnClickPendingIntent(R.id.widget_background, openIntent)
+            views.setOnClickPendingIntent(R.id.widget_info, openIntent)
+            views.setOnClickPendingIntent(R.id.widget_art, openIntent)
             views.setOnClickPendingIntent(R.id.widget_previous, command(context, PREVIOUS, 8201))
             views.setOnClickPendingIntent(R.id.widget_play, command(context, TOGGLE, 8202))
             views.setOnClickPendingIntent(R.id.widget_next, command(context, NEXT, 8203))

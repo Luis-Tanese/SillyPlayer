@@ -51,7 +51,9 @@ printf '%s  %s\n' '05fbe9db1f5452a3605bb1d9bf91da9d4bb08162891692e4f172b58c49109
 export PATH="$sdk/bin:$PATH"
 export PKG_CONFIG_PATH="$media/lib/pkgconfig:$sdk/lib/x86_64-linux-gnu/pkgconfig:/usr/lib/x86_64-linux-gnu/pkgconfig"
 
-if [[ ! -f "$media/bin/ffmpeg" || ! -f "$media/lib/libavcodec.so" ]]; then
+codec_stamp="$media/.codec-profile-v2"
+if [[ ! -f "$media/bin/ffmpeg" || ! -f "$media/lib/libavcodec.so" || ! -f "$codec_stamp" ]]; then
+  rm -rf .deps/build-ffmpeg-linux
   mkdir -p .deps/build-ffmpeg-linux
   (
     cd .deps/build-ffmpeg-linux
@@ -61,17 +63,18 @@ if [[ ! -f "$media/bin/ffmpeg" || ! -f "$media/lib/libavcodec.so" ]]; then
       --disable-static --enable-shared --disable-debug --disable-doc \
       --disable-autodetect --disable-everything --enable-pic --enable-network \
       --enable-openssl --enable-libmp3lame --enable-libxml2 --enable-zlib \
-      --enable-decoder=aac,aac_fixed,alac,mp3,mp3float,flac,vorbis,opus,wmav1,wmav2,wmalossless,wmapro,wavpack,ape,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_u8,pcm_s16be,pcm_s24be,pcm_s32be,pcm_alaw,pcm_mulaw,mjpeg,png,webp,bmp,gif \
+      --enable-decoder=aac,aac_fixed,alac,mp1,mp1float,mp2,mp2float,mp3,mp3float,mp3adu,mp3adufloat,mp3on4,mp3on4float,ac3,eac3,dca,flac,vorbis,opus,speex,wmav1,wmav2,wmalossless,wmapro,wavpack,ape,tta,tak,mpc7,mpc8,amrnb,amrwb,gsm,gsm_ms,adpcm_ms,adpcm_ima_wav,cook,ra_144,ra_288,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,pcm_s8,pcm_u8,pcm_s16le,pcm_u16le,pcm_s16be,pcm_u16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,pcm_alaw,pcm_mulaw,mjpeg,png,webp,bmp,gif \
       --enable-encoder=libmp3lame,aac,flac,pcm_s16le,pcm_f32le,png,mjpeg \
-      --enable-demuxer=ffmetadata,aac,mp3,flac,ogg,mov,wav,matroska,hls,dash,mpegts,aiff,ape,asf,wv,image2,image2pipe \
+      --enable-demuxer=ffmetadata,aac,mp3,ac3,eac3,dts,flac,ogg,mov,wav,matroska,hls,dash,mpegts,mpegps,flv,avi,caf,au,dsf,aiff,ape,asf,wv,tta,tak,mpc,mpc8,amr,rm,iff,gsm,adx,oma,xa,image2,image2pipe \
       --enable-muxer=ipod,mp3,mp4,mov,flac,ogg,wav,pcm_f32le,matroska,webm,image2,image2pipe,adts \
-      --enable-parser=aac,aac_latm,flac,mpegaudio,opus,png,vorbis \
+      --enable-parser=aac,aac_latm,ac3,dca,flac,mpegaudio,opus,png,vorbis \
       --enable-bsf=setts,mjpeg2jpeg,aac_adtstoasc,extract_extradata,opus_metadata \
       --enable-protocol=file,pipe,http,https,tcp,tls,crypto,data,httpproxy \
       --enable-filter=aresample,anull,aformat,atempo,alimiter,apad,atrim,asetpts,volume,equalizer,abuffer,abuffersink,buffer,buffersink,scale,format,copy,null,trim,setpts \
       > "$project_dir/.deps/media-configure.log" 2>&1
     make -j "${BUILD_JOBS:-4}" > "$project_dir/.deps/media-build.log" 2>&1
     make install >> "$project_dir/.deps/media-build.log" 2>&1
+    touch "$codec_stamp"
   )
 fi
 

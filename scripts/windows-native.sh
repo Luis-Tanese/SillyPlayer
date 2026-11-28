@@ -30,7 +30,8 @@ fi
 if [[ ! -f "$native_prefix/lib/libz.dll.a" && -f "$native_prefix/lib/libzlib.dll.a" ]]; then
  ln -sf libzlib.dll.a "$native_prefix/lib/libz.dll.a"
 fi
-if [[ ! -f "$native_prefix/lib/pkgconfig/libavcodec.pc" ]]; then
+win_codec_stamp="$native_prefix/.codec-profile-v2"
+if [[ ! -f "$native_prefix/lib/pkgconfig/libavcodec.pc" || ! -f "$win_codec_stamp" ]]; then
  if [[ ! -d "$windows_sdk/src/ffmpeg-6.1.5" ]]; then tar -xf "$windows_sdk/downloads/ffmpeg-6.1.5.tar.xz" -C "$windows_sdk/src"; fi
  rm -rf "$windows_sdk/build/ffmpeg"
  mkdir -p "$windows_sdk/build/ffmpeg"
@@ -39,17 +40,18 @@ if [[ ! -f "$native_prefix/lib/pkgconfig/libavcodec.pc" ]]; then
  "$windows_sdk/src/ffmpeg-6.1.5/configure" --prefix="$native_prefix" --target-os=mingw32 --arch=x86_64 --enable-cross-compile --cross-prefix=x86_64-w64-mingw32- --cc=x86_64-w64-mingw32-gcc-posix --cxx=x86_64-w64-mingw32-g++-posix \
  --extra-cflags="-I$native_prefix/include -O2" --extra-ldflags="-L$native_prefix/lib -static-libgcc" \
  --x86asmexe="$project_dir/.deps/root/usr/bin/nasm" --enable-shared --disable-static --disable-debug --disable-doc --disable-autodetect --disable-everything --enable-network --enable-schannel --enable-libmp3lame --enable-zlib \
- --enable-decoder=aac,aac_fixed,alac,mp3,mp3float,flac,vorbis,opus,wmav1,wmav2,wmalossless,wmapro,wavpack,ape,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,pcm_u8,pcm_s16be,pcm_s24be,pcm_s32be,pcm_alaw,pcm_mulaw,mjpeg,png,webp,bmp,gif \
+ --enable-decoder=aac,aac_fixed,alac,mp1,mp1float,mp2,mp2float,mp3,mp3float,mp3adu,mp3adufloat,mp3on4,mp3on4float,ac3,eac3,dca,flac,vorbis,opus,speex,wmav1,wmav2,wmalossless,wmapro,wavpack,ape,tta,tak,mpc7,mpc8,amrnb,amrwb,gsm,gsm_ms,adpcm_ms,adpcm_ima_wav,cook,ra_144,ra_288,dsd_lsbf,dsd_msbf,dsd_lsbf_planar,dsd_msbf_planar,pcm_s8,pcm_u8,pcm_s16le,pcm_u16le,pcm_s16be,pcm_u16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,pcm_alaw,pcm_mulaw,mjpeg,png,webp,bmp,gif \
  --enable-encoder=libmp3lame,aac,flac,pcm_s16le,pcm_f32le,png,mjpeg \
- --enable-demuxer=ffmetadata,aac,mp3,flac,ogg,mov,wav,matroska,hls,mpegts,aiff,ape,asf,wv,image2,image2pipe \
+ --enable-demuxer=ffmetadata,aac,mp3,ac3,eac3,dts,flac,ogg,mov,wav,matroska,hls,mpegts,mpegps,flv,avi,caf,au,dsf,aiff,ape,asf,wv,tta,tak,mpc,mpc8,amr,rm,iff,gsm,adx,oma,xa,image2,image2pipe \
  --enable-muxer=ipod,mp3,mp4,mov,flac,ogg,wav,pcm_f32le,matroska,webm,image2,image2pipe,adts \
- --enable-parser=aac,aac_latm,flac,mpegaudio,opus,png,vorbis \
+ --enable-parser=aac,aac_latm,ac3,dca,flac,mpegaudio,opus,png,vorbis \
  --enable-bsf=setts,mjpeg2jpeg,aac_adtstoasc,extract_extradata,opus_metadata \
  --enable-protocol=file,pipe,http,https,tcp,tls,crypto,data,httpproxy \
  --enable-filter=aresample,anull,aformat,atempo,alimiter,apad,atrim,asetpts,volume,equalizer,abuffer,abuffersink,buffer,buffersink,scale,format,copy,null,trim,setpts \
  > "$windows_sdk/ffmpeg-configure.log" 2>&1
  make -j "${BUILD_JOBS:-4}" > "$windows_sdk/ffmpeg-build.log" 2>&1
  make install >> "$windows_sdk/ffmpeg-build.log" 2>&1
+ touch "$win_codec_stamp"
  )
 fi
 

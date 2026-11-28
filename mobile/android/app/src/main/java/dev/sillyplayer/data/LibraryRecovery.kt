@@ -34,6 +34,7 @@ private val LEGACY_JSON_SLOT_NAMES = listOf(".sillyplayer-library-0.json", ".sil
 internal data class PortableSettings(
     val palette: String = "Catppuccin",
     val light: Boolean = false,
+    val language: String = "system",
     val cropArtwork: Boolean = true,
     val master: Float = 100f,
     val onlineVolume: Float = 100f,
@@ -57,6 +58,7 @@ internal data class PortableSettings(
         prefs.copy(
             palette = palette.ifBlank { prefs.palette },
             light = light,
+            language = language.ifBlank { prefs.language },
             cropArtwork = cropArtwork,
             master = master.takeIf { it.isFinite() }?.coerceIn(0f, 300f) ?: prefs.master,
             onlineVolume = onlineVolume.takeIf { it.isFinite() }?.coerceIn(0f, 300f) ?: prefs.onlineVolume,
@@ -84,6 +86,7 @@ internal data class PortableSettings(
             PortableSettings(
                 palette = prefs.palette,
                 light = prefs.light,
+                language = prefs.language,
                 cropArtwork = prefs.cropArtwork,
                 master = prefs.master,
                 onlineVolume = prefs.onlineVolume,

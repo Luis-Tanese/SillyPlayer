@@ -35,7 +35,7 @@ static QString uuid() {
 }
 App::App(Store *store, const QString &cacheDir, QObject *parent)
     : QObject(parent), library(store, cacheDir + "/art", this),
-      music(false, this), youtube(false, this), online(store, this), listening(store,&music,this), sleepTimer(this), backup(store,&library,this), recovery(store,this), libraryTools(store,&library,&music,this), sync(store,this), discord(store,this), s(store),
+      music(false, this), youtube(false, this), online(store, this), listening(store,&music,this), sleepTimer(this), backup(store,&library,this), recovery(store,this), libraryTools(store,&library,&music,this), sync(store,this), discord(store,this), i18n(QString(), this), hotkeys(this), s(store),
       cache(cacheDir) {
   // restore and sync can reuse prepared SQL statements outside Store::exec
   // their structural notifications must also invalidate cached snapshots otherwise it gets messed up
@@ -72,6 +72,8 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     currentSerial=collectionSerial=queueSerial=settingsSerial=quint64(-1);
     listening.reload();
     const auto opts=settings();
+    i18n.setLanguage(opts["language"].toString());
+    hotkeys.configure(opts["globalHotkeysEnabled"].toBool(),opts["globalHotkeys"].toMap());
     music.setEq(opts["eqEnabled"].toBool(),opts["eqGains"].toList());
     music.setPauseFade(opts["pauseFadeEnabled"].toBool(),opts["pauseFadeMs"].toInt());
     music.setCrossfadeMs(opts["crossfadeMs"].toInt());
@@ -168,6 +170,29 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     }
   }
   auto opts = settings();
+  const QString dbFile = s->db().databaseName();
+  if (!dbFile.isEmpty() && dbFile != ":memory:")
+    i18n.setCustomDir(QFileInfo(dbFile).absolutePath() + "/locales");
+  i18n.setLanguage(opts["language"].toString());
+  hotkeys.configure(opts["globalHotkeysEnabled"].toBool(), opts["globalHotkeys"].toMap());
+  connect(&hotkeys, &GlobalHotkeys::bindingsChanged, this, [this](bool enabled, const QVariantMap &bindings) {
+    setSettings({{"globalHotkeysEnabled", enabled}, {"globalHotkeys", bindings}});
+  });
+  connect(&hotkeys, &GlobalHotkeys::triggered, this, [this](const QString &action) {
+    if (action == "playPause") toggle();
+    else if (action == "next") next();
+    else if (action == "previous") previous();
+    else if (action == "stop") { music.pausePlayback(); music.seek(0); }
+    else if (action == "volumeUp") music.setVolume(music.volume() + 5.0);
+    else if (action == "volumeDown") music.setVolume(music.volume() - 5.0);
+    else if (action == "mute") {
+      if (music.volume() > 0.0) { preMuteVolume = music.volume(); music.setVolume(0.0); }
+      else music.setVolume(preMuteVolume > 0.0 ? preMuteVolume : 70.0);
+    } else if (action == "likeCurrent") {
+      const QString id = currentTrackId();
+      if (!id.isEmpty()) like(id);
+    } else if (action == "toggleWindow") emit toggleWindowRequested();
+  });
   music.setVolume(opts["volume"].toDouble());
   music.setTrackVolume(current().value("volumePercent",100.0).toDouble());
   youtube.setVolume(opts["youtubeVolume"].toDouble());
@@ -214,7 +239,10 @@ QVariantMap App::settings() const {
   QVariantMap defaults{
       {"palette", "Catppuccin"},
       {"light", false},
+      {"language", "system"},
       {"cropArtwork", true},
+      {"globalHotkeysEnabled", false},
+      {"globalHotkeys", GlobalHotkeys::defaultBindings()},
       {"pauseFadeEnabled", false},
       {"pauseFadeMs", 300},
       {"crossfadeMs", 0},
@@ -274,6 +302,13 @@ void App::setSetting(const QString &key, const QVariant &value) {
     }
   }
   s->setSetting(key, value);
+  if (key == "language") {
+    i18n.setLanguage(value.toString());
+  }
+  if (key == "globalHotkeysEnabled" || key == "globalHotkeys") {
+    const auto opts = settings();
+    hotkeys.configure(opts["globalHotkeysEnabled"].toBool(), opts["globalHotkeys"].toMap());
+  }
   if (key == "pauseFadeEnabled" || key == "pauseFadeMs") {
     const auto opts = settings();
     music.setPauseFade(opts["pauseFadeEnabled"].toBool(),opts["pauseFadeMs"].toInt());
@@ -331,6 +366,12 @@ void App::setSettings(const QVariantMap &values) {
     s->setSetting(it.key(), it.value());
   if (startedTx) s->db().commit();
 
+  if (values.contains("language"))
+    i18n.setLanguage(values.value("language").toString());
+  if (values.contains("globalHotkeysEnabled") || values.contains("globalHotkeys")) {
+    const auto opts = settings();
+    hotkeys.configure(opts["globalHotkeysEnabled"].toBool(), opts["globalHotkeys"].toMap());
+  }
   if (values.contains("pauseFadeEnabled") || values.contains("pauseFadeMs")) {
     const auto opts = settings();
     music.setPauseFade(opts["pauseFadeEnabled"].toBool(), opts["pauseFadeMs"].toInt());
@@ -1808,6 +1849,7 @@ void App::shutdown() {
   closing = true;
   saver.stop();
   updateTimer.stop();
+  hotkeys.unregisterAll();
   library.requestStop();
   discord.shutdown();
   sync.shutdown();

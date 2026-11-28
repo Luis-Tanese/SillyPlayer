@@ -16,3 +16,30 @@ fun perceptualFadeGain(progress: Float): Float {
 }
 
 fun pitchEffectLabel(speed: Float): String = if (speed < 1f) "Daycore" else "Nightcore"
+
+// drain the audio sink cleanly between tracks when fade transitions or per-song modifiers are active
+fun shouldPauseAtMediaBoundary(
+    owner: String,
+    crossfadeMs: Int,
+    currentSpeed: Float,
+    currentNightcore: Boolean,
+    currentVolume: Float,
+    nextSpeed: Float,
+    nextNightcore: Boolean,
+    nextVolume: Float,
+): Boolean =
+    owner == "music" &&
+        (crossfadeMs > 0 ||
+            currentSpeed != nextSpeed ||
+            currentNightcore != nextNightcore ||
+            currentVolume != nextVolume)
+
+fun shouldHoldTransitionFadeIn(
+    crossfadeMs: Int,
+    selectFade: Boolean,
+    awaitingFadeInStart: Boolean,
+    playWhenReady: Boolean,
+    isAutoOrRepeat: Boolean,
+): Boolean =
+    crossfadeMs > 0 &&
+        (selectFade || awaitingFadeInStart || (playWhenReady && isAutoOrRepeat))

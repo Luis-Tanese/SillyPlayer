@@ -48,7 +48,7 @@ fun AppScreen(g: Graph, pickers: Pickers) {
     val engine by g.engine.collectAsStateWithLifecycle()
     val fallback = remember { MutableStateFlow(PlaybackState()) }
     val playback by (engine?.state ?: fallback).collectAsStateWithLifecycle()
-    val tracks by g.library.tracks.collectAsStateWithLifecycle()
+    val trackById by g.library.trackById.collectAsStateWithLifecycle()
     var page by rememberSaveable { mutableStateOf("Music") }
     var expanded by rememberSaveable { mutableStateOf(false) }
     var queue by remember { mutableStateOf(false) }
@@ -59,11 +59,16 @@ fun AppScreen(g: Graph, pickers: Pickers) {
     val openPlayer by g.openPlayer.collectAsStateWithLifecycle()
     val update by g.updates.state.collectAsStateWithLifecycle()
     var updateBannerDismissed by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(openPlayer, playback.music) {
+    LaunchedEffect(openPlayer, engine, playback.music) {
         if (openPlayer) {
             page = "Music"
-            expanded = playback.music != null
-            if (playback.music != null) g.openPlayer.value = false
+            if (playback.music != null) {
+                expanded = true
+                g.openPlayer.value = false
+            } else if (engine != null) {
+                expanded = false
+                g.openPlayer.value = false
+            }
         }
     }
     val snackbar = remember { SnackbarHostState() }
@@ -93,10 +98,13 @@ fun AppScreen(g: Graph, pickers: Pickers) {
             else -> page = "Music"
         }
     }
-    val trackById = remember(tracks) { tracks.associateBy { it.id } }
     val current = trackById[playback.music?.id] ?: playback.music
+    val strings = remember(prefs.language) { I18nCatalog.load(g.context, prefs.language) }
     SillyTheme(prefs) {
-        CompositionLocalProvider(LocalCropArtwork provides prefs.cropArtwork) {
+        CompositionLocalProvider(
+            LocalCropArtwork provides prefs.cropArtwork,
+            LocalStrings provides strings,
+        ) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val wide = maxWidth >= 840.dp
@@ -119,8 +127,8 @@ fun AppScreen(g: Graph, pickers: Pickers) {
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    if (expanded) "Music"
-                                    else if (page == "Settings") "Settings" else "SillyPlayer",
+                                    if (expanded) tr("nav.music")
+                                    else if (page == "Settings") tr("nav.settings") else "SillyPlayer",
                                     Modifier.weight(1f),
                                     fontSize = 17.sp,
                                 )
@@ -130,13 +138,13 @@ fun AppScreen(g: Graph, pickers: Pickers) {
                                         page = "Split"
                                     }) {
                                         Text(
-                                            "Split",
+                                            tr("nav.split"),
                                             color =
                                                 if (page == "Split") MaterialTheme.colorScheme.primary
                                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
-                                IconAction("settings", "Settings") {
+                                IconAction("settings", tr("nav.settings")) {
                                     expanded = false
                                     page = "Settings"
                                 }
@@ -178,12 +186,12 @@ fun AppScreen(g: Graph, pickers: Pickers) {
                                     .background(MaterialTheme.colorScheme.surfaceContainer)
                                     .navigationBarsPadding()
                             ) {
-                                for ((name, icon) in
+                                for ((name, labelKey, icon) in
                                     listOf(
-                                        "Music" to "music-2",
-                                        "Browse" to "search",
-                                        "Downloads" to "download",
-                                        "Me!" to "heart",
+                                        Triple("Music", "nav.music", "music-2"),
+                                        Triple("Browse", "nav.browse", "search"),
+                                        Triple("Downloads", "nav.downloads", "download"),
+                                        Triple("Me!", "nav.me", "heart"),
                                     )) {
                                     Column(
                                         Modifier.weight(1f)
@@ -196,7 +204,7 @@ fun AppScreen(g: Graph, pickers: Pickers) {
                                     ) {
                                         Glyph(icon, modifier = Modifier.size(20.dp))
                                         Text(
-                                            name,
+                                            tr(labelKey),
                                             fontSize = 11.sp,
                                             color =
                                                 if (page == name) MaterialTheme.colorScheme.primary

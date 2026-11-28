@@ -210,7 +210,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
             }
         }
         if (category == "Appearance") {
-            SettingsCard("Theme", "Choose a color palette and light or dark mode.") {
+            SettingsCard(tr("settings.appearance.theme"), tr("settings.appearance.theme.desc")) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -218,15 +218,34 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                     PickMenu(canonicalPalette(prefs.palette), Palettes.keys.toList()) { p ->
                         g.task { g.prefs.update { it.copy(palette = p) } }
                     }
-                    PickMenu(if (prefs.light) "Light" else "Dark", listOf("Dark", "Light")) { mode ->
-                        g.task { g.prefs.update { it.copy(light = mode == "Light") } }
+                    val darkLabel = tr("settings.appearance.mode.dark")
+                    val lightLabel = tr("settings.appearance.mode.light")
+                    PickMenu(if (prefs.light) lightLabel else darkLabel, listOf(darkLabel, lightLabel)) { mode ->
+                        g.task { g.prefs.update { it.copy(light = mode == lightLabel) } }
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Choice("Fill artwork squares", prefs.cropArtwork) { on ->
+                Choice(tr("settings.appearance.cropArtwork"), prefs.cropArtwork) { on ->
                     g.task { g.prefs.update { it.copy(cropArtwork = on) } }
                 }
-                Hint("Center-crop rectangular thumbnails to fill square covers cleanly without side bars.")
+                Hint(tr("settings.appearance.cropArtwork.desc"))
+            }
+            val languages = remember { I18nCatalog.languages(g.context) }
+            val systemLabel = tr("settings.appearance.language.system")
+            val langLabels = remember(languages, systemLabel) {
+                languages.map { opt ->
+                    if (opt.code == "system") systemLabel
+                    else if (opt.nativeName == opt.name) opt.name
+                    else "${opt.nativeName} (${opt.name})"
+                }
+            }
+            val activeLangIndex =
+                languages.indexOfFirst { it.code.equals(prefs.language, ignoreCase = true) }.coerceAtLeast(0)
+            SettingsCard(tr("settings.appearance.language"), tr("settings.appearance.language.desc")) {
+                PickMenu(langLabels.getOrElse(activeLangIndex) { systemLabel }, langLabels) { picked ->
+                    val chosen = languages.getOrNull(langLabels.indexOf(picked)) ?: return@PickMenu
+                    g.task { g.prefs.update { it.copy(language = chosen.code) } }
+                }
             }
         }
         if (category == "Playback") {
@@ -777,15 +796,18 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
                     Column(Modifier.padding(12.dp)) {
                         Text("${group.size} pending song changes · $peerName", fontSize = 14.sp)
                         Hint("Review each song below, or resolve all ${group.size} song changes at once.")
-                        FlowRow {
-                            Action("Keep desktop for all (${group.size})", enabled = !sync.busy) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SettingsAction("Keep desktop for all (${group.size})", enabled = !sync.busy, primary = true) {
                                 val snapshot = group.toList()
                                 g.task {
                                     val result = g.sync.resolveMany(snapshot, false)
                                     g.message.value = result.message
                                 }
                             }
-                            Action("Keep phone for all (${group.size})", enabled = !sync.busy) {
+                            SettingsAction("Keep phone for all (${group.size})", enabled = !sync.busy) {
                                 val snapshot = group.toList()
                                 g.task {
                                     val result = g.sync.resolveMany(snapshot, true)
@@ -797,12 +819,10 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
                 }
             }
         }
-        val tracks by g.library.tracks.collectAsStateWithLifecycle()
         val members by g.library.members.collectAsStateWithLifecycle()
-        val collections by g.library.collections.collectAsStateWithLifecycle()
-        val trackById = remember(tracks) { tracks.associateBy { it.id } }
+        val trackById by g.library.trackById.collectAsStateWithLifecycle()
+        val collectionById by g.library.collectionById.collectAsStateWithLifecycle()
         val memberById = remember(members) { members.associateBy { it.id } }
-        val collectionById = remember(collections) { collections.associateBy { it.id } }
         val first = visibleConflictPage * 20
         val end = minOf(first + 20, conflicts.size)
         Column(Modifier.fillMaxWidth().bringIntoViewRequester(conflictAnchor)) {
@@ -937,30 +957,71 @@ fun SyncReviewPrompt(g: Graph) {
             ModalSectionCard { Progress(sync.stage, sync.progress) }
         }
     }
-    if (conflict != null && !sync.busy) AppModalDialog(
-        onDismissRequest = { deferred.add(conflict.id) },
-        title = "Choose a library version",
-        subtitle = if (conflicts.size > 1) "${conflicts.size} remaining" else "Conflict review",
-        icon = "rotate-ccw",
-        actions = { ModalTonalButton("Review later") { deferred.add(conflict.id) } },
-    ) {
-        val tracks by g.library.tracks.collectAsStateWithLifecycle()
-        val members by g.library.members.collectAsStateWithLifecycle()
-        val collections by g.library.collections.collectAsStateWithLifecycle()
-        val trackById = remember(tracks) { tracks.associateBy { it.id } }
-        val memberById = remember(members) { members.associateBy { it.id } }
-        val collectionById = remember(collections) { collections.associateBy { it.id } }
-        Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Hint("This choice is shared with the connected desktop. Review later keeps the song unchanged until you choose in Settings → Phone sync.")
-            ConflictView(
-                g,
-                conflict,
-                songGroups[conflict.peer].orEmpty(),
-                syncBusy = sync.busy,
-                trackById = trackById,
-                memberById = memberById,
-                collectionById = collectionById,
-            )
+    if (conflict != null && !sync.busy) {
+        val sameDesktopSongs = songGroups[conflict.peer].orEmpty()
+        var bulk by remember(conflict.id, conflict.revision) { mutableStateOf<List<SyncConflict>?>(null) }
+        var applying by remember(conflict.id, conflict.revision) { mutableStateOf(false) }
+        fun choose(usePhone: Boolean) {
+            if (applying) return
+            applying = true
+            val snapshot = bulk
+            bulk = null
+            g.task {
+                try {
+                    if (snapshot != null) {
+                        val result = g.sync.resolveMany(snapshot, usePhone)
+                        g.message.value = result.message
+                    } else g.sync.resolve(conflict, usePhone)
+                } finally {
+                    applying = false
+                }
+            }
+        }
+        val countSuffix = bulk?.size?.let { " ($it)" }.orEmpty()
+        // keep choice buttons pinned in the fixed modal footer so users never have to scroll to pick a version
+        AppModalDialog(
+            onDismissRequest = { deferred.add(conflict.id) },
+            title = "Choose a library version",
+            subtitle = if (conflicts.size > 1) "${conflicts.size} remaining" else "Conflict review",
+            icon = "rotate-ccw",
+            actions = {
+                TextButton(
+                    onClick = { deferred.add(conflict.id) },
+                    enabled = !sync.busy && !applying,
+                ) {
+                    Text("Later", maxLines = 1)
+                }
+                ModalTonalButton(
+                    "Keep phone$countSuffix",
+                    enabled = !sync.busy && !applying,
+                ) { choose(true) }
+                ModalPrimaryButton(
+                    "Keep desktop$countSuffix",
+                    enabled = !sync.busy && !applying,
+                ) { choose(false) }
+            },
+        ) {
+            val members by g.library.members.collectAsStateWithLifecycle()
+            val trackById by g.library.trackById.collectAsStateWithLifecycle()
+            val collectionById by g.library.collectionById.collectAsStateWithLifecycle()
+            val memberById = remember(members) { members.associateBy { it.id } }
+            Column(
+                Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ConflictView(
+                    g,
+                    conflict,
+                    sameDesktopSongs,
+                    syncBusy = sync.busy || applying,
+                    trackById = trackById,
+                    memberById = memberById,
+                    collectionById = collectionById,
+                    showActions = false,
+                    externalBulk = bulk,
+                    onExternalBulkChange = { bulk = it },
+                )
+            }
         }
     }
 }
@@ -975,14 +1036,19 @@ private fun ConflictView(
     trackById: Map<String, Track>,
     memberById: Map<String, Member>,
     collectionById: Map<String, dev.sillyplayer.data.Collection>,
+    showActions: Boolean = true,
+    externalBulk: List<SyncConflict>? = null,
+    onExternalBulkChange: ((List<SyncConflict>?) -> Unit)? = null,
 ) {
-    var bulk by remember(conflict.id, conflict.revision) { mutableStateOf<List<SyncConflict>?>(null) }
+    var localBulk by remember(conflict.id, conflict.revision) { mutableStateOf<List<SyncConflict>?>(null) }
+    val bulk = if (onExternalBulkChange != null) externalBulk else localBulk
+    val setBulk: (List<SyncConflict>?) -> Unit = onExternalBulkChange ?: { localBulk = it }
     var applying by remember(conflict.id, conflict.revision) { mutableStateOf(false) }
     fun choose(usePhone: Boolean) {
         if (applying) return
         applying = true
         val snapshot = bulk
-        bulk = null
+        setBulk(null)
         g.task {
             try {
                 if (snapshot != null) {
@@ -1019,8 +1085,28 @@ private fun ConflictView(
             ?: collectionById[conflict.key]?.name
             ?: parsed.third.second
             ?: "Library change"
-    Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
-        Text("Review: $title", fontSize = 15.sp)
+    val body: @Composable ColumnScope.() -> Unit = {
+        Text(
+            title,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        if (showActions) {
+            val count = bulk?.size?.let { " ($it)" }.orEmpty()
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SettingsAction("Keep desktop$count", enabled = !syncBusy && !applying, primary = true) { choose(false) }
+                SettingsAction("Keep phone$count", enabled = !syncBusy && !applying) { choose(true) }
+            }
+        }
+        if (conflict.entity == "tracks" && (sameDesktopSongs.size > 1 || bulk != null)) {
+            Choice("Apply to all ${bulk?.size ?: sameDesktopSongs.size} song conflicts", bulk != null) { checked ->
+                setBulk(if (checked) sameDesktopSongs.toList() else null)
+            }
+        }
         for (field in fields) {
             val label =
                 mapOf(
@@ -1042,11 +1128,11 @@ private fun ConflictView(
                 return value.jsonObject[field]?.toString()?.trim('"') ?: "Unchanged"
             }
             Row(
-                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                Modifier.fillMaxWidth().padding(vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     shape = MaterialTheme.shapes.small,
                     modifier = Modifier.weight(1f),
                 ) {
@@ -1060,7 +1146,7 @@ private fun ConflictView(
                     }
                 }
                 Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     shape = MaterialTheme.shapes.small,
                     modifier = Modifier.weight(1f),
                 ) {
@@ -1075,23 +1161,18 @@ private fun ConflictView(
                 }
             }
         }
-        fun effect(value: JsonElement?, name: String): String =
-            if (value == null || value == JsonNull)
-                "$name: remove this entry from both libraries. Existing audio files are kept on disk."
-            else "$name: use this version on both devices. Metadata updates; changed audio/artwork transfers after the choice."
-        Hint(effect(desktop, "Keep desktop"))
-        Hint(effect(phone, "Keep phone"))
-        if (conflict.entity == "tracks" && (sameDesktopSongs.size > 1 || bulk != null)) {
-            Choice("Apply this choice to all ${bulk?.size ?: sameDesktopSongs.size} current song conflicts", bulk != null) { checked ->
-                bulk = if (checked) sameDesktopSongs.toList() else null
-            }
-            if (bulk != null) Hint("Applies only to these ${bulk!!.size} songs on this desktop. New or changed conflicts remain for review.")
+        Hint("Updates both devices. Existing audio files on disk stay untouched on removals.")
+    }
+    if (showActions) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        ) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = body)
         }
-        FlowRow {
-            val count = bulk?.size?.let { " ($it songs)" }.orEmpty()
-            Action("Keep desktop$count", enabled = !syncBusy && !applying) { choose(false) }
-            Action("Keep phone$count", enabled = !syncBusy && !applying) { choose(true) }
-        }
+    } else {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp), content = body)
     }
 }
 

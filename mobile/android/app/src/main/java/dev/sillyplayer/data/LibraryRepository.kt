@@ -61,6 +61,22 @@ class LibraryRepository(private val g: Graph) {
     val collections =
         g.dao.observeCollections().stateIn(g.scope, SharingStarted.Eagerly, emptyList())
     val members = g.dao.observeMembers().stateIn(g.scope, SharingStarted.Eagerly, emptyList())
+    // precompute lookup maps off the main thread so AppScreen and MusicScreen dont churn on startup
+    val trackById =
+        tracks
+            .map { list -> list.associateBy { it.id } }
+            .flowOn(Dispatchers.Default)
+            .stateIn(g.scope, SharingStarted.WhileSubscribed(5000), emptyMap())
+    val collectionById =
+        collections
+            .map { list -> list.associateBy { it.id } }
+            .flowOn(Dispatchers.Default)
+            .stateIn(g.scope, SharingStarted.WhileSubscribed(5000), emptyMap())
+    val membersByCollection =
+        members
+            .map { list -> list.groupBy { it.collection } }
+            .flowOn(Dispatchers.Default)
+            .stateIn(g.scope, SharingStarted.WhileSubscribed(5000), emptyMap())
     val likes =
         g.dao
             .observeLikes()

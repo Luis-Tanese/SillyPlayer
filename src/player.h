@@ -97,7 +97,9 @@ private:
   double pos = 0, dur = 0, vol = 70, resumeAt = 0;
   bool pause = true, canSeek = false, stalled = false, hasFile = false,
        resumePaused = false;
-  QString err, backendError, eqFilter, sourcePath;
+  QString err, backendError, eqFilter, sourcePath, sourceAudio;
+  QVariantMap sourceHeaders;
+  bool recoveryTried = false;
   bool pitchFollows = false, pendingSeek = false, seekStarted = false;
   double seekTarget = 0, heldPosition = -1, resumeFloor = -1;
   quint64 mediaGeneration = 0, seekSerial = 0;
@@ -110,6 +112,7 @@ private:
   void updateTransitionFadeOut();
   void writeVolume();
   void flushVolume();
+  void loadMediaFile(const QString &path, const QString &audio, const QVariantMap &headers);
   void poll();
   bool command(const QStringList &args);
 };

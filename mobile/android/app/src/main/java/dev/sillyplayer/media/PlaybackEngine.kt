@@ -154,7 +154,8 @@ class PlaybackEngine(private val g: Graph) {
     private var countedQualified = false
     private var prefsMaster = 100f
     private var prefsOnline = 100f
-    private var pendingAutoFadeIn = false
+    private var pendingSelectFadeIn = false
+    private var awaitingFadeInStart = false
 
     init {
         player.addListener(
@@ -168,17 +169,31 @@ class PlaybackEngine(private val g: Graph) {
                                 reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
                         )
                             startListening()
-                        val autoBoundary = pendingAutoFadeIn
-                        pendingAutoFadeIn = false
-                        // also fade in when advancing across a modifier boundary where seekTo replaced auto transition (playWhenReady is still false during seekTo)
+                        val selectFade = pendingSelectFadeIn
+                        pendingSelectFadeIn = false
+                        val isAutoOrRepeat =
+                            reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                                reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+                        // hold gain at 0 until ExoPlayer actually outputs audio so seek/buffering never blasts full volume
                         if (
-                            crossfadeMs > 0 &&
-                                (autoBoundary ||
-                                    (player.playWhenReady &&
-                                        (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
-                                            reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)))
+                            shouldHoldTransitionFadeIn(
+                                crossfadeMs,
+                                selectFade,
+                                awaitingFadeInStart,
+                                player.playWhenReady,
+                                isAutoOrRepeat,
+                            )
                         ) {
-                            startTransitionFadeIn()
+                            transitionFadeJob?.cancel()
+                            transitionFadeJob = null
+                            transitionGain = 0f
+                            writeVolume()
+                            if (player.isPlaying) {
+                                awaitingFadeInStart = false
+                                startTransitionFadeIn()
+                            } else {
+                                awaitingFadeInStart = true
+                            }
                         } else {
                             resetTransitionFade()
                         }
@@ -201,8 +216,13 @@ class PlaybackEngine(private val g: Graph) {
                     accountListening()
                     listeningRunning = isPlaying && owner == "music"
                     advancing.value = isPlaying
-                    if (isPlaying) scheduleTransitionFadeOut(force = true)
-                    else {
+                    if (isPlaying) {
+                        if (owner == "music" && awaitingFadeInStart && crossfadeMs > 0) {
+                            awaitingFadeInStart = false
+                            startTransitionFadeIn()
+                        }
+                        scheduleTransitionFadeOut(force = true)
+                    } else {
                         transitionFadeOutJob?.cancel()
                         transitionFadeOutJob = null
                         fadeOutScheduledFor = null
@@ -360,12 +380,15 @@ class PlaybackEngine(private val g: Graph) {
                 // a user selection made during disk loading takes precedence over saved playback
                 if (local.entries.isEmpty()) {
                     val restored = restoreQueue(p.queue, indexed)
-                    local = restored.copy(position = g.prefs.loadPosition(restored))
-                    persistedEntries = local.entries
-                    persistedShuffle = local.shuffleOrder
-                    persistedIndex = local.index
-                    persistedContext = local.context
-                    restoreLocal(false)
+                    val prebuilt = withContext(Dispatchers.Default) { restored.entries.map(::item) }
+                    if (local.entries.isEmpty()) {
+                        local = restored.copy(position = g.prefs.loadPosition(restored))
+                        persistedEntries = local.entries
+                        persistedShuffle = local.shuffleOrder
+                        persistedIndex = local.index
+                        persistedContext = local.context
+                        restoreLocal(false, prebuilt)
+                    }
                 }
                 ready.complete(Unit)
             } catch (e: Exception) {
@@ -500,6 +523,8 @@ class PlaybackEngine(private val g: Graph) {
     }
 
     private fun resetTransitionFade() {
+        pendingSelectFadeIn = false
+        awaitingFadeInStart = false
         transitionFadeJob?.cancel()
         transitionFadeJob = null
         transitionFadeOutJob?.cancel()
@@ -586,7 +611,13 @@ class PlaybackEngine(private val g: Graph) {
 
     private fun updateTransitionFadeOut() {
         if (owner != "music" || crossfadeMs <= 0 || !player.isPlaying) {
-            if (transitionFadeJob == null && transitionFadeOutJob == null && !pendingAutoFadeIn && transitionGain != 1f)
+            if (
+                transitionFadeJob == null &&
+                    transitionFadeOutJob == null &&
+                    !awaitingFadeInStart &&
+                    !pendingSelectFadeIn &&
+                    transitionGain != 1f
+            )
                 resetTransitionFade()
             return
         }
@@ -604,13 +635,25 @@ class PlaybackEngine(private val g: Graph) {
         if (player.playbackParameters != parameters) player.playbackParameters = parameters
     }
 
-    /** drain the old audio before a different song effect can reach the output */
+    /** drain the old audio before a different song effect or transition fade can reach the output */
     private fun updateTransitionBoundary() {
         val current = currentTrack()
         val next = if (owner == "music" && mode != 1)
             local.entries.getOrNull(player.nextMediaItemIndex)?.track else current
-        player.setPauseAtEndOfMediaItems(owner == "music" && current != null && next != null &&
-            (current.speed != next.speed || current.nightcore != next.nightcore || current.volumePercent != next.volumePercent))
+        player.setPauseAtEndOfMediaItems(
+            current != null &&
+                next != null &&
+                shouldPauseAtMediaBoundary(
+                    owner,
+                    crossfadeMs,
+                    current.speed,
+                    current.nightcore,
+                    current.volumePercent,
+                    next.speed,
+                    next.nightcore,
+                    next.volumePercent,
+                )
+        )
     }
 
     private fun selectMusic(index: Int, position: Long, play: Boolean, fadeIn: Boolean = false) {
@@ -623,6 +666,7 @@ class PlaybackEngine(private val g: Graph) {
                     (prevTrack.speed != track.speed ||
                         prevTrack.nightcore != track.nightcore ||
                         prevTrack.volumePercent != track.volumePercent))
+        val shouldFadeIn = fadeIn && play && crossfadeMs > 0
         player.pause()
         fade?.cancel()
         fade = null
@@ -632,10 +676,11 @@ class PlaybackEngine(private val g: Graph) {
         transitionFadeOutJob?.cancel()
         transitionFadeOutJob = null
         fadeOutScheduledFor = null
-        pendingAutoFadeIn = fadeIn
-        transitionGain = if (fadeIn && crossfadeMs > 0) 0f else 1f
-        // full stop+prepare when speed, pitch, or song volume changed so SonicAudioProcessor and AudioTrack flush completely before the next song starts
-        if (modifierChanged) {
+        pendingSelectFadeIn = shouldFadeIn
+        awaitingFadeInStart = shouldFadeIn
+        transitionGain = if (shouldFadeIn) 0f else 1f
+        // stop+prepare flushes SonicAudioProcessor and AudioTrack so fade-in volume 0 applies before the first frame of the next song
+        if (modifierChanged || shouldFadeIn) {
             player.stop()
         }
         applyParameters(track)
@@ -643,10 +688,6 @@ class PlaybackEngine(private val g: Graph) {
         player.seekTo(index, position)
         if (player.playbackState == Player.STATE_IDLE) player.prepare()
         player.playWhenReady = play
-        if (pendingAutoFadeIn && play && crossfadeMs > 0) {
-            pendingAutoFadeIn = false
-            startTransitionFadeIn()
-        }
         updateTransitionBoundary()
         publish()
     }
@@ -764,7 +805,7 @@ class PlaybackEngine(private val g: Graph) {
                 local.copy(index = player.currentMediaItemIndex, position = player.currentPosition)
     }
 
-    private fun restoreLocal(play: Boolean) {
+    private fun restoreLocal(play: Boolean, precomputedItems: List<MediaItem>? = null) {
         if (local.entries.isEmpty()) return
         state.value = state.value.copy(error = "")
         // pause callbacks checkpoint the old player queue, retain the requested selection
@@ -784,17 +825,13 @@ class PlaybackEngine(private val g: Graph) {
         writeVolume(targetTrack)
         changingQueue = true
         try {
-            player.setMediaItems(local.entries.map(::item), index, local.position)
+            player.setMediaItems(precomputedItems ?: local.entries.map(::item), index, local.position)
             applyShuffleOrder(savedShuffle)
         } finally { changingQueue = false }
         refreshQueueOrder()
         player.prepare()
         updateTransitionBoundary()
         player.playWhenReady = play
-        if (pendingAutoFadeIn && play && crossfadeMs > 0) {
-            pendingAutoFadeIn = false
-            startTransitionFadeIn()
-        }
         publish()
     }
 

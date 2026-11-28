@@ -18,7 +18,10 @@ const QStringList kSlotNames = {".sillyplayer-library-0.sqlite3", ".sillyplayer-
 const QStringList kPortableSettings = {
     "palette",
     "light",
+    "language",
     "cropArtwork",
+    "globalHotkeysEnabled",
+    "globalHotkeys",
     "pauseFadeEnabled",
     "pauseFadeMs",
     "crossfadeMs",

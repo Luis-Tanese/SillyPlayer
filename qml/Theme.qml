@@ -3,6 +3,11 @@ import QtQuick
 
 QtObject {
     readonly property bool light: app.settings.light
+    // reactive translation helper: reading i18n.revision re-evaluates bindings instantly on language switch
+    function t(key, args) {
+        void i18n.revision;
+        return i18n.t(key, args || ({}));
+    }
     readonly property var palettes: ({
         "Graphite": [
                 "#181818",

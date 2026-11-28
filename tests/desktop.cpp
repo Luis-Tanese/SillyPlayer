@@ -366,6 +366,7 @@ int main(int argc, char **argv) {
     qmlRegisterUncreatableType<Player>("SillyPlayer",1,0,"MediaBackend","Provided by app");
     QQmlApplicationEngine scene;
     scene.rootContext()->setContextProperty("app",&app);
+    scene.rootContext()->setContextProperty("i18n",&app.i18n);
     scene.rootContext()->setContextProperty("library",&app.library);
     scene.rootContext()->setContextProperty("music",&app.music);
     scene.rootContext()->setContextProperty("youtubePlayer",&app.youtube);
@@ -902,6 +903,100 @@ int main(int argc, char **argv) {
         CHECK(store.exec("DELETE FROM likes WHERE track='cov1'"));
         CHECK(store.exec("DELETE FROM track_listens WHERE track='cov1'"));
         CHECK(store.exec("DELETE FROM tracks WHERE id='cov1'"));
+      }
+      {
+        // GlobalHotkeys parsing, validation, deduplication, and settings persistence
+        Qt::KeyboardModifiers mods = Qt::NoModifier;
+        int key = 0;
+        QString canon;
+        CHECK(GlobalHotkeys::parseShortcut("ctrl+alt+space", &mods, &key, &canon));
+        CHECK(mods == (Qt::ControlModifier | Qt::AltModifier));
+        CHECK(key == Qt::Key_Space);
+        CHECK(canon == "Ctrl+Alt+Space");
+        CHECK(!GlobalHotkeys::parseShortcut("A", &mods, &key, &canon)); // bare typing key rejected
+        CHECK(!GlobalHotkeys::parseShortcut("Shift+A", &mods, &key, &canon));
+        CHECK(GlobalHotkeys::parseShortcut("F9", &mods, &key, &canon));
+        CHECK(canon == "F9");
+        CHECK(app.hotkeys.formatKeyEvent(Qt::Key_Right, int(Qt::ControlModifier | Qt::AltModifier)) == "Ctrl+Alt+Right");
+        CHECK(app.hotkeys.formatKeyEvent(Qt::Key_Control, int(Qt::ControlModifier)).isEmpty());
+
+        app.hotkeys.setBinding("stop", "Ctrl+Alt+Right");
+        // moving Ctrl+Alt+Right to stop must clear it from next
+        CHECK(app.settings()["globalHotkeys"].toMap()["stop"].toString() == "Ctrl+Alt+Right");
+        CHECK(app.settings()["globalHotkeys"].toMap()["next"].toString().isEmpty());
+        app.hotkeys.resetDefaults();
+        CHECK(app.settings()["globalHotkeys"].toMap()["next"].toString() == "Ctrl+Alt+Right");
+        CHECK(app.settings()["globalHotkeys"].toMap()["stop"].toString().isEmpty());
+
+        // I18n resolution, interpolation, live custom locale preview, and settings persistence
+        CHECK(I18n::resolveCode("pt_BR", "en-US", {"en", "pt-BR"}) == "pt-BR");
+        CHECK(I18n::resolveCode("system", "pt-BR", {"en", "pt"}) == "pt");
+        CHECK(I18n::resolveCode("ja", "ja-JP", {"en"}) == "en");
+        CHECK(I18n::interpolate("Hello {name}", {{"name", "Silly"}}) == "Hello Silly");
+        CHECK(app.i18n.t("settings.title") == "Settings");
+        const QString localesDir = dir.path() + "/locales";
+        CHECK(QDir().mkpath(localesDir));
+        {
+          QFile customLocale(localesDir + "/xx-TEST.json");
+          CHECK(customLocale.open(QIODevice::WriteOnly));
+          customLocale.write(R"({"_meta":{"name":"Test Lang","nativeName":"Test Lang"},"settings.title":"Configurações"})");
+        }
+        app.i18n.setCustomDir(localesDir);
+        app.i18n.reload();
+        app.setSetting("language", "xx-TEST");
+        CHECK(app.i18n.resolvedLanguage() == "xx-TEST");
+        CHECK(app.i18n.t("settings.title") == "Configurações");
+        CHECK(app.i18n.t("nav.music") == "Music"); // falls back to en.json for untranslated keys
+        app.setSetting("language", "system");
+
+        // Malformed MP3 recovery (>64KiB leading junk) and clear error on truncated ID3-only MP3
+        const QString baseMp3 = dir.path() + "/recovery-valid.mp3";
+        {
+          QProcess gen;
+          gen.start("/usr/bin/ffmpeg", {"-y", "-f", "lavfi", "-i", "sine=f=440:d=1", "-c:a", "libmp3lame", baseMp3});
+          if (gen.waitForFinished(10000) && gen.exitCode() == 0 && QFileInfo(baseMp3).size() > 1000) {
+            QFile validFile(baseMp3);
+            CHECK(validFile.open(QIODevice::ReadOnly));
+            const QByteArray validMp3 = validFile.readAll();
+            auto makeId3 = [](int payloadBytes) {
+              QByteArray out("ID3\x03\x00\x00", 6);
+              out.append(char((payloadBytes >> 21) & 0x7F));
+              out.append(char((payloadBytes >> 14) & 0x7F));
+              out.append(char((payloadBytes >> 7) & 0x7F));
+              out.append(char(payloadBytes & 0x7F));
+              out.append(QByteArray(payloadBytes, '\0'));
+              return out;
+            };
+            const QString paddedMp3 = dir.path() + "/padded-70k.mp3";
+            {
+              QFile f(paddedMp3);
+              CHECK(f.open(QIODevice::WriteOnly));
+              f.write(makeId3(4096) + QByteArray(70000, '\0') + validMp3);
+            }
+            Player probePlayer;
+            probePlayer.load(paddedMp3, {}, {}, 0, true);
+            QElapsedTimer wt; wt.start();
+            while (!probePlayer.loaded() && probePlayer.error().isEmpty() && wt.elapsed() < 5000) {
+              gui.processEvents(); QThread::msleep(10);
+            }
+            CHECK(probePlayer.loaded());
+            CHECK(probePlayer.error().isEmpty());
+
+            const QString brokenMp3 = dir.path() + "/id3-only-corrupt.mp3";
+            {
+              QFile f(brokenMp3);
+              CHECK(f.open(QIODevice::WriteOnly));
+              f.write(makeId3(4096) + QByteArray(200, '\0'));
+            }
+            probePlayer.load(brokenMp3, {}, {}, 0, true);
+            wt.restart();
+            while (!probePlayer.loaded() && probePlayer.error().isEmpty() && wt.elapsed() < 5000) {
+              gui.processEvents(); QThread::msleep(10);
+            }
+            CHECK(!probePlayer.loaded());
+            CHECK(probePlayer.error().contains("corrupted or incomplete"));
+          }
+        }
       }
     }
 

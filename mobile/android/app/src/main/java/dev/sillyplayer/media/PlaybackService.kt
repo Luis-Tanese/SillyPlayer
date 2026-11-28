@@ -1,5 +1,6 @@
 package dev.sillyplayer.media
 
+import android.app.ActivityOptions
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -433,9 +434,16 @@ class PlaybackService : MediaLibraryService() {
             } catch (e: Exception) {
                 return@launch
             }
-            combine(engine.state, graph.prefs.state) { state, prefs ->
-                    val palette = Palettes[canonicalPalette(prefs.palette)] ?: Palettes.getValue("Catppuccin")
-                    val offset = if (prefs.light) 6 else 0
+            @OptIn(FlowPreview::class)
+            combine(
+                engine.state.map { s ->
+                    listOf<Any?>(s.music?.title, s.music?.artist, s.music?.art, s.music != null, s.owner, engine.player.playWhenReady)
+                }.distinctUntilChanged(),
+                graph.prefs.state.map { p -> p.palette to p.light }.distinctUntilChanged(),
+            ) { _, (paletteName, isLight) ->
+                    val state = engine.state.value
+                    val palette = Palettes[canonicalPalette(paletteName)] ?: Palettes.getValue("Catppuccin")
+                    val offset = if (isLight) 6 else 0
                     fun color(index: Int) =
                         (0xff000000L or palette[offset + index].toLong(16)).toInt()
                     WidgetState(
@@ -452,6 +460,7 @@ class PlaybackService : MediaLibraryService() {
                     )
                 }
                 .distinctUntilChanged()
+                .debounce(150)
                 .collect { state ->
                     withContext(Dispatchers.IO) {
                         PlayerWidget.publish(this@PlaybackService, state)
@@ -460,15 +469,29 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private fun openPlayer(): PendingIntent =
-        PendingIntent.getActivity(
-            this,
-            0,
+    private fun openPlayer(): PendingIntent {
+        val intent =
             Intent(this, dev.sillyplayer.MainActivity::class.java)
                 .setAction(PlayerWidget.OPEN_PLAYER)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+                .addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+                )
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return if (Build.VERSION.SDK_INT >= 34) {
+            val options =
+                ActivityOptions.makeBasic()
+                    .setPendingIntentCreatorBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                    .toBundle()
+            PendingIntent.getActivity(this, 0, intent, flags, options)
+        } else {
+            PendingIntent.getActivity(this, 0, intent, flags)
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val result = super.onStartCommand(intent, flags, startId)
