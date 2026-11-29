@@ -8,7 +8,7 @@ AppDialog {
     parent: Overlay.overlay
     anchors.centerIn: parent
     width: Math.min(parent.width - 40, 400)
-    title: "Song volume"
+    title: Theme.t("player.songVolume")
     standardButtons: Dialog.Close
     property string trackId: ""
     property string trackTitle: ""
@@ -17,7 +17,7 @@ AppDialog {
         if (!track.id) return;
         commit();
         trackId = track.id;
-        trackTitle = track.title || "Unknown title";
+        trackTitle = track.title || Theme.t("common.unknownTitle");
         level.value = track.volumePercent === undefined ? 100 : track.volumePercent;
         dirty = false;
         open();
@@ -68,7 +68,7 @@ AppDialog {
             objectName: "songVolumeSlider"
             from: 0; to: 300; stepSize: 1; value: 100; suffix: "%"
             Layout.fillWidth: true
-            Accessible.name: "Song volume adjustment"
+            Accessible.name: Theme.t("player.songVolume.adjustment")
             onMoved: {
                 dialog.dirty = true;
                 if (pressed) { if (!preview.running) preview.start(); }
@@ -83,7 +83,7 @@ AppDialog {
                 text: Math.round(level.value).toString()
                 validator: IntValidator { bottom: 0; top: 300 }
                 Layout.preferredWidth: 85
-                Accessible.name: "Song volume percent"
+                Accessible.name: Theme.t("player.songVolume.percent")
                 onEditingFinished: {
                     const n = Number(text);
                     if (text.trim() && Number.isInteger(n) && n >= 0 && n <= 300) dialog.choose(n);
@@ -94,19 +94,19 @@ AppDialog {
             Item { Layout.fillWidth: true }
             FlatButton {
                 objectName: "resetSongVolume"
-                text: "Reset to 100%"
+                text: Theme.t("player.songVolume.reset")
                 onClicked: dialog.choose(100)
             }
         }
         Label {
             objectName: "songVolumeOutput"
-            text: "Main " + Math.round(music.volume) + "% · Output " + Math.round(Math.min(300, music.volume * level.value / 100)) + "%"
+            text: Theme.t("player.songVolume.output", {main: Math.round(music.volume), output: Math.round(Math.min(300, music.volume * level.value / 100))})
             color: Theme.text
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
         }
         Label {
-            text: "Saved for this song. 100% is unchanged. Scales from your main volume slider up to 300%; boost can distort peaks."
+            text: Theme.t("player.songVolume.note")
             color: Theme.muted
             font.pixelSize: 12
             wrapMode: Text.WordWrap

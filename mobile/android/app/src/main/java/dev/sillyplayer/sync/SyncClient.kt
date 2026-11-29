@@ -833,7 +833,7 @@ class SyncClient(private val g: Graph) {
         } catch (e: Exception) {
             connectedPeer.value = null
             state.value = SyncState(
-                message = e.message ?: "Synchronization failed",
+                message = e.message ?: "Sync failed",
                 stage = if (e is SyncPausedException) "Paused" else "Failed",
             )
             throw e
@@ -1643,7 +1643,7 @@ class SyncWorker(context: Context, parameters: WorkerParameters) :
     CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result {
         setForeground(
-            workNotification(applicationContext, 43817, "SillyPlayer sync", "Synchronizing library")
+            workNotification(applicationContext, 43817, "SillyPlayer Sync", "Syncing library")
         )
         return try {
             applicationContext.graph.sync.synchronize(

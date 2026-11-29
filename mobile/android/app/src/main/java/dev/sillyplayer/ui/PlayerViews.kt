@@ -49,7 +49,7 @@ private fun SleepTimerAction(end: Long, onClick: () -> Unit) {
             }
         }
     }
-    Action("Sleep timer · " + time(remaining), "clock", onClick=onClick)
+    Action(tr("player.sleepTimer.active", "time" to time(remaining)), "clock", onClick=onClick)
 }
 
 @Composable
@@ -62,7 +62,7 @@ private fun SongLikeButton(g: Graph, id: String?) {
     val liked by changes.collectAsStateWithLifecycle(false)
     IconAction(
         icon = if (liked) "heart-filled" else "heart",
-        label = if (liked) "Unlike" else "Like",
+        label = if (liked) tr("player.likeRemove") else tr("player.likeAdd"),
         enabled = id != null,
         tint = if (liked) MaterialTheme.colorScheme.primary else LocalContentColor.current,
     ) {
@@ -132,7 +132,7 @@ fun CompactPlayer(
             Spacer(Modifier.width(8.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    track?.title ?: "Choose a song",
+                    track?.title ?: tr("player.chooseSong"),
                     fontSize = 13.sp,
                     lineHeight = 17.sp,
                     maxLines = 1,
@@ -145,7 +145,7 @@ fun CompactPlayer(
                                 .takeIf { label -> label.isNotBlank() }
                                 ?.let { label -> " · $label" }
                                 .orEmpty()
-                    } ?: "Your local library",
+                    } ?: tr("player.localLibrary"),
                     fontSize = 11.sp,
                     lineHeight = 15.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -154,7 +154,7 @@ fun CompactPlayer(
                 )
                 if (track != null)
                     Text(
-                        "From: " + state.context,
+                        tr("player.from", "name" to state.context),
                         fontSize = 10.sp,
                         lineHeight = 14.sp,
                         maxLines = 1,
@@ -163,20 +163,20 @@ fun CompactPlayer(
                     )
             }
             IconButton({ engine?.previous() }, Modifier.size(36.dp), enabled = track != null) {
-                Glyph("skip-back", "Previous", Modifier.size(20.dp))
+                Glyph("skip-back", tr("player.previous"), Modifier.size(20.dp))
             }
             IconButton({ engine?.toggleMusic() }, Modifier.size(42.dp), enabled = track != null) {
                 Glyph(
                     if (state.owner == "music" && state.playing) "pause" else "play",
-                    "Play / pause",
+                    tr("player.playPause"),
                     Modifier.size(24.dp),
                 )
             }
             IconButton({ engine?.next() }, Modifier.size(36.dp), enabled = track != null) {
-                Glyph("skip-forward", "Next", Modifier.size(20.dp))
+                Glyph("skip-forward", tr("player.next"), Modifier.size(20.dp))
             }
             IconButton(onQueue, Modifier.size(36.dp)) {
-                Glyph("list-music", "Queue", Modifier.size(20.dp))
+                Glyph("list-music", tr("player.queue"), Modifier.size(20.dp))
             }
             IconButton({ engine?.cycleMode() }, Modifier.size(32.dp)) {
                 Glyph(
@@ -186,9 +186,9 @@ fun CompactPlayer(
                         else -> "repeat"
                     },
                     when (state.mode) {
-                        1 -> "Repeat one"
-                        2 -> "Shuffle"
-                        else -> "Repeat queue"
+                        1 -> tr("player.repeatOne")
+                        2 -> tr("player.shuffle")
+                        else -> tr("player.repeatQueue")
                     },
                     Modifier.size(20.dp),
                     tint = if (state.mode != 0) MaterialTheme.colorScheme.primary else LocalContentColor.current,
@@ -229,14 +229,14 @@ fun ExpandedPlayer(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            IconAction("arrow-left", "Back") { onBack() }
+            IconAction("arrow-left", tr("common.back")) { onBack() }
             Spacer(Modifier.weight(1f))
-            IconAction("list-music", "Queue") { onQueue() }
+            IconAction("list-music", tr("player.queue")) { onQueue() }
             Box {
-                IconAction("ellipsis", "Player actions") { menu = true }
+                IconAction("ellipsis", tr("player.options")) { menu = true }
                 DropdownMenu(menu, { menu = false }) {
                     DropdownMenuItem(
-                        text = { Text("Sleep timer") },
+                        text = { Text(tr("player.sleepTimer")) },
                         leadingIcon = { Glyph("clock") },
                         onClick = {
                             sleep = true
@@ -245,13 +245,13 @@ fun ExpandedPlayer(
                     )
                     for ((label, action, icon) in
                         listOf(
-                            Triple("Playback speed", "speed", "play"),
-                            Triple("Song volume", "volume", "volume-2"),
-                            Triple("Equalizer", "eq", "settings"),
-                            Triple("Add to playlist", "add", "list-music"),
-                            Triple("Edit metadata", "metadata", "pencil"),
-                            Triple("Information", "info", "info"),
-                            Triple("Link", "link", "external-link"),
+                            Triple(tr("player.speed"), "speed", "play"),
+                            Triple(tr("player.songVolume"), "volume", "volume-2"),
+                            Triple(tr("player.eq"), "eq", "settings"),
+                            Triple(tr("music.bulk.addToPlaylist"), "add", "list-music"),
+                            Triple(tr("player.metadata.title"), "metadata", "pencil"),
+                            Triple(tr("player.songInfo"), "info", "info"),
+                            Triple(tr("player.sourceLink"), "link", "external-link"),
                         )) DropdownMenuItem(
                         text = { Text(label) },
                         leadingIcon = { Glyph(icon) },
@@ -272,7 +272,7 @@ fun ExpandedPlayer(
         }
         Spacer(Modifier.height(22.dp))
         Text(
-            track?.title ?: "Choose a song",
+            track?.title ?: tr("player.chooseSong"),
             fontSize = 22.sp,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
@@ -290,7 +290,7 @@ fun ExpandedPlayer(
                 Text(time(position), fontSize = 12.sp)
                 Spacer(Modifier.weight(1f))
                 Text(
-                    if (duration > 0) time(duration) else "Duration unavailable",
+                    if (duration > 0) time(duration) else tr("common.unknownDuration"),
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -308,34 +308,34 @@ fun ExpandedPlayer(
                     else -> "repeat"
                 },
                 when (state.mode) {
-                    1 -> "Repeat one"
-                    2 -> "Shuffle"
-                    else -> "Repeat queue"
+                    1 -> tr("player.repeatOne")
+                    2 -> tr("player.shuffle")
+                    else -> tr("player.repeatQueue")
                 },
                 tint = if (state.mode != 0) MaterialTheme.colorScheme.primary else LocalContentColor.current,
             ) {
                 engine?.cycleMode()
             }
-            IconAction("skip-back", "Previous", track != null) { engine?.previous() }
+            IconAction("skip-back", tr("player.previous"), track != null) { engine?.previous() }
             IconButton({ engine?.toggleMusic() }, Modifier.size(64.dp), enabled = track != null) {
                 Glyph(
                     if (state.owner == "music" && state.playing) "pause" else "play",
-                    "Play / pause",
+                    tr("player.playPause"),
                     Modifier.size(40.dp),
                 )
             }
-            IconAction("skip-forward", "Next", track != null) { engine?.next() }
+            IconAction("skip-forward", tr("player.next"), track != null) { engine?.next() }
             SongLikeButton(g,track?.id)
         }
         Hint(
             when (state.mode) {
-                1 -> "Repeat one"
-                2 -> "Shuffle"
-                else -> "Repeat queue"
+                1 -> tr("player.repeatOne")
+                2 -> tr("player.shuffle")
+                else -> tr("player.repeatQueue")
             }
         )
         MasterVolume(g, false)
-        if (state.owner == "online") Hint("Local music paused · Browse audio is playing")
+        if (state.owner == "online") Hint(tr("player.pausedForBrowseMobile"))
         if (state.error.isNotBlank()) Hint(state.error)
         if (state.sleepEnd > 0)
             SleepTimerAction(state.sleepEnd) {
@@ -358,7 +358,7 @@ fun MasterVolume(g: Graph, online: Boolean) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Glyph(if (draft <= 0) "volume-x" else "volume-2")
             Spacer(Modifier.width(8.dp))
-            Text("Volume ${draft.roundToInt()}%", fontSize = 13.sp)
+            Text(tr("player.volumePercent", "percent" to draft.roundToInt()), fontSize = 13.sp)
         }
         Slider(
             draft,
@@ -418,30 +418,30 @@ fun QueuePanel(g: Graph, state: PlaybackState, onDismiss: () -> Unit) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        "Playback queue",
+                        tr("player.queue"),
                         fontSize = 18.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        "${state.context} · ${rows.size} ${if (rows.size == 1) "song" else "songs"}",
+                        "${state.context} · " + tr(if (rows.size == 1) "common.songs.one" else "common.songs.other", "count" to rows.size),
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                ToolPillButton("Clear upcoming", "trash-2", enabled = state.queue.size > 1) {
+                ToolPillButton(tr("player.clearUpcoming"), "trash-2", enabled = state.queue.size > 1) {
                     engine?.clearUpcoming()
                 }
             }
             ModalSectionCard {
                 Text(
                     when (state.mode) {
-                        1 -> "Repeat one · the current song repeats. Other queued songs are kept."
-                        2 -> "Shuffle · shown in playback order"
-                        else -> "Repeat queue · shown in upcoming order"
+                        1 -> tr("player.queue.repeatOneDesc")
+                        2 -> tr("player.queue.shuffleDesc")
+                        else -> tr("player.queue.repeatQueueDesc")
                     },
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -480,14 +480,14 @@ fun QueuePanel(g: Graph, state: PlaybackState, onDismiss: () -> Unit) {
                                 color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                             )
                             Text(
-                                if (isCurrent) "Playing now · " + entry.track.artist else entry.track.artist,
+                                if (isCurrent) tr("player.playingPrefix") + entry.track.artist else entry.track.artist,
                                 fontSize = 12.sp,
                                 color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        IconAction("x", "Remove from queue", !isCurrent) {
+                        IconAction("x", tr("player.removeFromQueue"), !isCurrent) {
                             engine?.removeQueue(entry.id)
                         }
                     }
@@ -504,27 +504,27 @@ fun SleepDialog(g: Graph, onDismiss: () -> Unit) {
     val engine by g.engine.collectAsStateWithLifecycle()
     AppModalDialog(
         onDismissRequest = onDismiss,
-        title = "Sleep timer",
-        subtitle = "Pause playback automatically",
+        title = tr("player.sleepTimer"),
+        subtitle = tr("player.sleepTimer.pauseAfter"),
         icon = "clock",
         actions = {
-            ModalTonalButton("Turn off") {
+            ModalTonalButton(tr("player.sleepTimer.cancel")) {
                 engine?.sleep(0)
                 onDismiss()
             }
-            ModalTonalButton("Cancel", onClick = onDismiss)
-            ModalPrimaryButton("Start", icon = "check", enabled = minutes.toIntOrNull() in 1..1440) {
+            ModalTonalButton(tr("common.cancel"), onClick = onDismiss)
+            ModalPrimaryButton(tr("common.start"), icon = "check", enabled = minutes.toIntOrNull() in 1..1440) {
                 engine?.sleep(minutes.toInt())
                 onDismiss()
             }
         },
     ) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (n in listOf(15, 30, 45, 60)) {
+            for (n in listOf(15, 30, 60)) {
                 ToolPillButton("${n}m", active = minutes == n.toString()) { minutes = n.toString() }
             }
         }
-        Input(minutes, { minutes = it }, "Minutes (1–1440)")
+        Input(minutes, { minutes = it }, tr("player.sleepTimer.minutesRange"))
     }
 }
 
@@ -556,36 +556,37 @@ fun SongActionDialog(
                     val target = if (id == "liked") "Liked Songs" else "playlist"
                     g.message.value =
                         if (res.added > 0) "Added to $target"
-                        else "Already in $target (skipped)"
+                        else "Already in $target"
                 }
             }
         "trash" ->
             Confirmation(
-                if (track.available && track.uri.isNotBlank()) "Move song to Trash?" else "Remove song from library?",
-                if (track.available && track.uri.isNotBlank()) "${track.title}\n\nThe file remains recoverable until Trash is emptied."
-                else "${track.title}\n\nThis removes its library entry and syncs the removal. No audio file is deleted on this device.",
-                if (track.available && track.uri.isNotBlank()) "Move to Trash" else "Remove entry",
+                if (track.available && track.uri.isNotBlank()) tr("music.bulk.trashSongTitle") else tr("player.trash.removeTitle"),
+                if (track.available && track.uri.isNotBlank()) tr("player.trash.mobileNote", "title" to track.title)
+                else tr("player.trash.removeNote", "title" to track.title),
+                if (track.available && track.uri.isNotBlank()) tr("music.bulk.moveToTrash") else tr("music.removeEntry"),
                 onDismiss,
             ) {
                 g.task { g.library.trash(listOf(track.id)) }
             }
         "metadata" -> MetadataDialog(g, pickers, track, onDismiss)
-        "link" ->
+        "link" -> {
+            val shareChooserTitle = tr("player.sourceLink.shareChooser")
             AppModalDialog(
                 onDismissRequest = onDismiss,
-                title = "Source link",
+                title = tr("player.sourceLink"),
                 subtitle = track.title,
                 icon = "external-link",
                 actions = {
-                    ModalTonalButton("Close", onClick = onDismiss)
-                    ModalPrimaryButton("Share", icon = "external-link", enabled = track.sourceUrl.startsWith("http")) {
+                    ModalTonalButton(tr("common.close"), onClick = onDismiss)
+                    ModalPrimaryButton(tr("player.sourceLink.share"), icon = "external-link", enabled = track.sourceUrl.startsWith("http")) {
                         g.context.startActivity(
                             Intent.createChooser(
                                     Intent(Intent.ACTION_SEND).apply {
                                         type = "text/plain"
                                         putExtra(Intent.EXTRA_TEXT, track.sourceUrl)
                                     },
-                                    "Share song link",
+                                    shareChooserTitle,
                                 )
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         )
@@ -593,33 +594,34 @@ fun SongActionDialog(
                 },
             ) {
                 Text(
-                    track.sourceUrl.ifBlank { "No source link is saved for this song" },
+                    track.sourceUrl.ifBlank { tr("player.sourceLink.none") },
                     fontSize = 14.sp,
                     color = if (track.sourceUrl.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                 )
             }
+        }
         "info" ->
             AppModalDialog(
                 onDismissRequest = onDismiss,
-                title = "Song information",
+                title = tr("player.songInfo"),
                 subtitle = track.title,
                 icon = "info",
-                actions = { ModalPrimaryButton("Close", onClick = onDismiss) },
+                actions = { ModalPrimaryButton(tr("common.close"), onClick = onDismiss) },
             ) {
                 Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     for ((label, value) in
                         listOf(
-                            "Title" to track.title,
-                            "Artist" to track.artist,
-                            "Album" to track.album,
-                            "Album artist" to track.albumArtist,
-                            "Duration" to time((track.duration * 1000).toLong()),
-                            "Source uploader" to track.uploader,
-                            "Source title" to track.videoTitle,
-                            "Source URL" to track.sourceUrl,
-                            "File" to track.uri,
-                            "Song ID" to track.id,
-                            "Modifiers" to modifierLabel(track),
+                            tr("common.title") to track.title,
+                            tr("common.artistCreator") to track.artist,
+                            tr("common.album") to track.album,
+                            tr("common.albumArtist") to track.albumArtist,
+                            tr("common.duration") to time((track.duration * 1000).toLong()),
+                            tr("player.songInfo.sourceUploader") to track.uploader,
+                            tr("player.songInfo.sourceTitle") to track.videoTitle,
+                            tr("player.songInfo.sourceUrl") to track.sourceUrl,
+                            tr("common.file") to track.uri,
+                            tr("player.songInfo.songId") to track.id,
+                            tr("player.songInfo.modifiers") to modifierLabel(track),
                         ).filter { it.second.isNotBlank() }) {
                         ModalSectionCard {
                             Text(label, fontSize = 11.sp, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
@@ -671,18 +673,18 @@ private fun ModifierDialog(g: Graph, track: Track, volume: Boolean, onDismiss: (
     }
     AppModalDialog(
         onDismissRequest = ::dismiss,
-        title = if (volume) "Song volume" else "Song playback speed",
+        title = if (volume) tr("player.songVolume") else tr("player.speed"),
         subtitle = track.title,
         icon = if (volume) "volume-2" else "play",
         actions = {
-            ModalTonalButton(if (volume) "Reset 100%" else "Reset 1.00×", icon = "rotate-ccw") {
+            ModalTonalButton(if (volume) tr("player.songVolume.reset") else tr("player.speed.reset"), icon = "rotate-ccw") {
                 value = if (volume) 100f else 1f
                 number = value.toString()
                 pitch = false
                 changed = true
                 commit()
             }
-            ModalPrimaryButton("Done", icon = "check", onClick = ::dismiss)
+            ModalPrimaryButton(tr("common.done"), icon = "check", onClick = ::dismiss)
         },
     ) {
         Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -732,19 +734,23 @@ private fun ModifierDialog(g: Graph, track: Track, volume: Boolean, onDismiss: (
                             changed = true
                         }
                     },
-                    if (volume) "Song volume percent" else "Speed (0.50–2.00×)",
+                    if (volume) tr("player.songVolume.percent") else tr("player.speed.range"),
                 )
                 if (!volume)
-                    Choice("${pitchEffectLabel(value)} · pitch follows speed", pitch) {
+                    Choice(if (value < 1f) tr("player.speed.daycore") else tr("player.speed.nightcore"), pitch) {
                         pitch = it
                         changed = true
                         commit()
                     }
             }
-            Hint("Saved for this song only")
+            Hint(tr("player.speed.note"))
             if (volume)
                 Hint(
-                    "Main ${prefs.master.toInt()}% · Signal ${(songOutputGain(prefs.master,value) * 100).toInt()}%\nSignal caps at 300%; boost can distort peaks. Both settings keep their values."
+                    tr(
+                        "player.songVolume.outputMobile",
+                        "main" to prefs.master.toInt(),
+                        "output" to (songOutputGain(prefs.master, value) * 100).toInt(),
+                    )
                 )
         }
     }
@@ -856,19 +862,19 @@ fun EqualizerDialog(g: Graph, onDismiss: () -> Unit) {
     }
     AppModalDialog(
         onDismissRequest = onDismiss,
-        title = "Equalizer",
-        subtitle = if (enabled) "Active · ${prefs.eqPreset}" else "Disabled",
+        title = tr("player.eq"),
+        subtitle = if (enabled) tr("player.eq.activePreset", "preset" to prefs.eqPreset) else tr("common.disabled"),
         icon = "settings",
         actions = {
-            ModalTonalButton("Reset", icon = "rotate-ccw") {
+            ModalTonalButton(tr("common.reset"), icon = "rotate-ccw") {
                 gains = List(10) { 0f }
                 apply("Flat")
             }
-            ModalPrimaryButton("Done", icon = "check", onClick = onDismiss)
+            ModalPrimaryButton(tr("common.done"), icon = "check", onClick = onDismiss)
         },
     ) {
         ModalSectionCard {
-            Choice("Enable equalizer", enabled) {
+            Choice(tr("common.enabled"), enabled) {
                 enabled = it
                 apply(prefs.eqPreset)
             }
@@ -893,24 +899,24 @@ fun EqualizerDialog(g: Graph, onDismiss: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.weight(1f))
-                ToolPillButton(if (activeCustom != null) "Update" else "Save preset", "plus") {
+                ToolPillButton(if (activeCustom != null) tr("player.eq.updatePreset") else tr("player.eq.savePreset"), "plus") {
                     presetName = activeCustom?.name.orEmpty()
                     presetError = ""
                     savingPreset = true
                 }
                 if (activeCustom != null) {
-                    IconAction("trash-2", "Delete saved preset", tint = MaterialTheme.colorScheme.error) {
+                    IconAction("trash-2", tr("player.eq.deletePreset"), tint = MaterialTheme.colorScheme.error) {
                         deleteCustomPreset(activeCustom)
                     }
                 }
             }
             if (savingPreset) {
                 ModalSectionCard(highlighted = true) {
-                    Input(presetName, { presetName = it; presetError = "" }, "Preset name (syncs with desktop)")
+                    Input(presetName, { presetName = it; presetError = "" }, tr("player.eq.presetNameDesktopPlaceholder"))
                     if (presetError.isNotBlank()) Text(presetError, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                        ModalTonalButton("Cancel") { savingPreset = false; presetError = "" }
-                        ModalPrimaryButton("Save", icon = "check", enabled = presetName.isNotBlank()) { saveCustomPreset() }
+                        ModalTonalButton(tr("common.cancel")) { savingPreset = false; presetError = "" }
+                        ModalPrimaryButton(tr("common.save"), icon = "check", enabled = presetName.isNotBlank()) { saveCustomPreset() }
                     }
                 }
             }
@@ -938,7 +944,7 @@ fun EqualizerDialog(g: Graph, onDismiss: () -> Unit) {
                 }
             }
         }
-        Hint("Automatic preamp reduction limits clipping.")
+        Hint(tr("player.eq.preampNote"))
     }
 }
 
@@ -953,37 +959,37 @@ private fun MetadataDialog(g: Graph, pickers: Pickers, track: Track, onDismiss: 
     var candidates by remember { mutableStateOf(listOf<Pair<String, String>>()) }
     AppModalDialog(
         onDismissRequest = onDismiss,
-        title = "Edit metadata",
+        title = tr("player.metadata.title"),
         subtitle = track.title,
         icon = "pencil",
         actions = {
-            ModalTonalButton("Cancel", onClick = onDismiss)
-            ModalPrimaryButton("Save", icon = "check") {
+            ModalTonalButton(tr("common.cancel"), onClick = onDismiss)
+            ModalPrimaryButton(tr("common.save"), icon = "check") {
                 g.task { g.library.editTags(track.id, title, artist, album, albumArtist, cover) }
                 onDismiss()
             }
         },
     ) {
         Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Input(title, { title = it }, "Title")
+            Input(title, { title = it }, tr("common.title"))
             val cleanedTitle = remember(title) { cleanSongTitle(title) }
             if (cleanedTitle != title) {
-                ModalOptionRow("Clean title", cleanedTitle, icon = "check", selected = true) { title = cleanedTitle }
+                ModalOptionRow(tr("player.metadata.cleanTitle"), cleanedTitle, icon = "check", selected = true) { title = cleanedTitle }
             }
-            Input(artist, { artist = it }, "Artist / creator")
-            Input(album, { album = it }, "Album")
-            Input(albumArtist, { albumArtist = it }, "Album artist")
+            Input(artist, { artist = it }, tr("common.artistCreator"))
+            Input(album, { album = it }, tr("common.album"))
+            Input(albumArtist, { albumArtist = it }, tr("common.albumArtist"))
             ModalOptionRow(
-                title = if (cover.isNotBlank()) "Artwork selected" else "Change cover artwork",
-                subtitle = if (cover.isNotBlank()) "Tap to choose another image" else "Pick an image from device storage",
+                title = if (cover.isNotBlank()) tr("music.bulk.artworkSelected") else tr("player.metadata.changeArtwork"),
+                subtitle = if (cover.isNotBlank()) tr("music.bulk.artworkReplaceHint") else tr("player.metadata.changeArtworkDesc"),
                 icon = "image",
                 selected = cover.isNotBlank(),
             ) {
                 pickers.image { cover = it }
             }
             ModalOptionRow(
-                title = if (searching) "Searching MusicBrainz…" else "Look up metadata",
-                subtitle = "Match title and artist online",
+                title = if (searching) tr("player.metadata.searching") else tr("player.metadata.findTags"),
+                subtitle = tr("player.metadata.findTagsDesc"),
                 icon = "search",
             ) {
                 if (!searching) {
@@ -1008,7 +1014,7 @@ private fun MetadataDialog(g: Graph, pickers: Pickers, track: Track, onDismiss: 
                     }
                 }
             }
-            Hint("Writes embedded tags when the file and provider are writable.")
+            Hint(tr("player.metadata.writeHint"))
         }
     }
 }

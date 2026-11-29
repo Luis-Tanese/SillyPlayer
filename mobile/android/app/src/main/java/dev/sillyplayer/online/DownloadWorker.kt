@@ -53,7 +53,7 @@ fun workNotification(
     manager.createNotificationChannel(
         NotificationChannel(
             "transfers",
-            "Downloads and synchronization",
+            "Downloads & Sync",
             NotificationManager.IMPORTANCE_LOW,
         )
     )

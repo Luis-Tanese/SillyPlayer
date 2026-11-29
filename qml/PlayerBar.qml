@@ -51,7 +51,7 @@ FocusScope {
                     spacing: 6
                     Label {
                         Layout.fillWidth: true
-                        text: app.current.title || "Nothing playing"
+                        text: app.current.title || Theme.t("player.chooseSong")
                         color: Theme.text
                         elide: Text.ElideRight
                         font.pixelSize: 13
@@ -71,7 +71,7 @@ FocusScope {
                 }
                 Label {
                     Layout.fillWidth: true
-                    text: music.error ? "Playback error: " + music.error : youtubePlayer.loaded && !youtubePlayer.paused ? "Music paused · " + online.providerName + " playing" : (app.current.artist || "Choose something from your library")
+                    text: music.error ? Theme.t("player.error", {error: music.error}) : youtubePlayer.loaded && !youtubePlayer.paused ? Theme.t("player.pausedForBrowse", {provider: online.providerName}) : (app.current.artist || Theme.t("player.localLibrary"))
                     color: music.error ? Theme.danger : Theme.muted
                     elide: Text.ElideRight
                     font.pixelSize: 11
@@ -80,7 +80,7 @@ FocusScope {
                     objectName: "playlistContext"
                     Layout.fillWidth: true
                     visible: app.sourceContext.kind === "playlist"
-                    text: "From Playlist: " + (app.sourceContext.name || "")
+                    text: Theme.t("player.from", {name: app.sourceContext.name || ""})
                     color: Theme.muted; font.pixelSize: 10; elide: Text.ElideRight
                     ToolTip.visible: contextHover.hovered
                     ToolTip.text: text
@@ -92,19 +92,19 @@ FocusScope {
             spacing: 3
             FlatButton {
                 glyph: app.mode === 2 ? "shuffle" : app.mode === 1 ? "repeat-1" : "repeat"
-                hint: ["Repeat queue", "Repeat one", "Shuffle"][app.mode]
+                hint: [Theme.t("player.repeatQueue"), Theme.t("player.repeatOne"), Theme.t("player.shuffle")][app.mode]
                 onClicked: app.cycleMode()
             }
             FlatButton {
                 enabled: !!app.current.id
                 glyph: "skip-back"
-                hint: "Previous"
+                hint: Theme.t("player.previous")
                 onClicked: app.previous()
             }
             FlatButton {
                 enabled: !!app.current.id
                 glyph: (music.paused || music.pausing) ? "play" : "pause"
-                hint: "Play / Pause music"
+                hint: Theme.t("player.playPause")
                 primary: true
                 implicitWidth: 42
                 implicitHeight: 42
@@ -113,19 +113,19 @@ FocusScope {
             FlatButton {
                 enabled: !!app.current.id
                 glyph: "skip-forward"
-                hint: "Next"
+                hint: Theme.t("player.next")
                 onClicked: app.next()
             }
             FlatButton {
                 enabled: !!app.current.id
                 glyph: "heart"
-                hint: app.currentLiked ? "Remove from Liked Songs" : "Add to Liked Songs"
+                hint: app.currentLiked ? Theme.t("player.likeRemove") : Theme.t("player.likeAdd")
                 checked: app.currentLiked
                 onClicked: app.like(app.current.id)
             }
             FlatButton {
                 glyph: "list-music"
-                hint: "Playback queue"
+                hint: Theme.t("player.queue")
                 onClicked: shell.toggleQueue()
             }
         }
@@ -148,12 +148,12 @@ FocusScope {
                 visible: app.sleepTimer.active
                 text: app.time(app.sleepTimer.remainingSeconds)
                 glyph: "clock"
-                hint: "Sleep timer"
+                hint: Theme.t("player.sleepTimer")
                 onClicked: shell.showSleepTimer()
             }
             FlatButton {
                 glyph: music.volume > 0 ? "volume-2" : "volume-x"
-                hint: "Mute music"
+                hint: Theme.t("player.mute")
                 onClicked: music.volume = music.volume > 0 ? 0 : 70
             }
             VolumeSlider {
@@ -163,7 +163,7 @@ FocusScope {
                 from: 0
                 to: 100
                 backend: music
-                Accessible.name: "Music volume"
+                Accessible.name: Theme.t("player.volume")
             }
         }
     }

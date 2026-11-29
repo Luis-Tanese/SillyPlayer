@@ -36,29 +36,44 @@ ColumnLayout {
             app.sync.resolveMany(snapshot, usePhone);
         } else app.sync.resolve(row.id, usePhone, row.revision, row.remote);
     }
+    function fieldLabels() {
+        return {
+            entries: Theme.t("sync.field.playlistOrder"),
+            volumePercent: Theme.t("sync.field.songVolume"),
+            audioHash: Theme.t("sync.field.audioFile"),
+            artHash: Theme.t("sync.field.artwork"),
+            position: Theme.t("sync.field.playlistOrder"),
+            deletion: Theme.t("sync.field.removal"),
+            title: Theme.t("common.title"),
+            artist: Theme.t("common.artist"),
+            album: Theme.t("common.album"),
+            speed: Theme.t("player.speed"),
+            nightcore: Theme.t("sync.field.nightcoreDaycore")
+        };
+    }
     function details(row) {
         try {
             var desktop = JSON.parse(row.local), phone = JSON.parse(row.remote), fields = JSON.parse(row.fields)
-            var labels = {entries: "Playlist order", volumePercent: "Song volume", audioHash: "Audio file", artHash: "Artwork", position: "Playlist order", deletion: "Removal", title: "Title", artist: "Artist", album: "Album", speed: "Playback speed", nightcore: "Nightcore/Daycore"}
+            var labels = fieldLabels()
             return fields.map(function(field) {
-                function value(record) { if (field === "entries") return (record === desktop ? row.localOrder : row.remoteOrder).join(" → "); if (!record) return "Removed"; if (field === "audioHash" || field === "artHash") return "Changed"; return record[field] === undefined ? "Unchanged" : String(record[field]) }
-                return (labels[field] || field) + "\nDesktop: " + value(desktop) + "\nPhone: " + value(phone)
+                function value(record) { if (field === "entries") return (record === desktop ? row.localOrder : row.remoteOrder).join(" → "); if (!record) return Theme.t("sync.value.removed"); if (field === "audioHash" || field === "artHash") return Theme.t("sync.value.changed"); return record[field] === undefined ? Theme.t("sync.value.unchanged") : String(record[field]) }
+                return (labels[field] || field) + "\n" + Theme.t("sync.deviceDesktop") + ": " + value(desktop) + "\n" + Theme.t("sync.devicePhone") + ": " + value(phone)
             }).join("\n\n")
-        } catch (error) { return "Review this library change on either device." }
+        } catch (error) { return Theme.t("sync.reviewChangeFallback") }
     }
     function title(row) {
-        if (row.label) return "Review: " + row.label
-        try { var value = JSON.parse(row.local) || JSON.parse(row.remote); return "Review: " + (value.title || value.name || (row.entity === "members" ? "Playlist entry" : "Library change")) }
-        catch (error) { return "Review library change" }
+        if (row.label) return Theme.t("sync.reviewTitle", {label: row.label})
+        try { var value = JSON.parse(row.local) || JSON.parse(row.remote); return Theme.t("sync.reviewTitle", {label: value.title || value.name || (row.entity === "members" ? Theme.t("sync.playlistEntry") : Theme.t("sync.libraryChange"))}) }
+        catch (error) { return Theme.t("sync.reviewFallback") }
     }
     function consequence(row, phone) {
         try {
             var value = JSON.parse(phone ? row.remote : row.local)
             if (!value) return "Remove this song from the synced libraries. Audio files stay on disk."
-            return "Use the " + (phone ? "phone" : "desktop") + " song metadata and audio reference on both devices. Changed audio transfers after the choice reaches the phone."
-        } catch (error) { return "Apply this version on the paired devices." }
+            return "Use the " + (phone ? "phone" : "desktop") + " version on both devices."
+        } catch (error) { return "Apply this version on both devices." }
     }
-    Label { text: "Phone sync"; color: Theme.text; font.pixelSize: 20; font.weight: Font.DemiBold }
+    Label { text: Theme.t("settings.category.sync"); color: Theme.text; font.pixelSize: 20; font.weight: Font.DemiBold }
     Rectangle {
         Layout.fillWidth: true
         implicitHeight: syncMainCard.implicitHeight + 36
@@ -74,7 +89,7 @@ ColumnLayout {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 10
-                AppCheck { text: "Enable local Wi-Fi sync"; checked: app.sync.enabled; onToggled: app.sync.setEnabled(checked); Layout.fillWidth: true }
+                AppCheck { text: Theme.t("sync.enableWifi"); checked: app.sync.enabled; onToggled: app.sync.setEnabled(checked); Layout.fillWidth: true }
                 Label { text: app.sync.status; color: app.sync.enabled ? Theme.accent : Theme.muted; font.pixelSize: 12 }
             }
             RowLayout {
@@ -82,8 +97,8 @@ ColumnLayout {
                 spacing: 10
                 visible: app.sync.enabled
                 AppCombo { id: address; model: app.sync.addresses; Layout.fillWidth: true }
-                FlatButton { text: "Pair phone"; glyph: "plus"; primary: true; onClicked: app.sync.pair(address.currentText) }
-                FlatButton { text: "Prepare library"; outlined: true; enabled: !app.sync.busy; onClicked: app.sync.prepare() }
+                FlatButton { text: Theme.t("sync.pairPhone"); glyph: "plus"; primary: true; onClicked: app.sync.pair(address.currentText) }
+                FlatButton { text: Theme.t("sync.prepareLibrary"); outlined: true; enabled: !app.sync.busy; onClicked: app.sync.prepare() }
             }
             AppProgress {
                 visible: app.sync.busy
@@ -91,9 +106,9 @@ ColumnLayout {
                 indeterminate: app.sync.progress < 0
                 value: Math.max(0, app.sync.progress)
             }
-            Label { visible: app.sync.enabled; text: "Pairing grants access to this library. Start a sync from the phone to connect. While its app stays open, shared choices update on both devices. Resolve a change here or on the phone; unresolved audio stays untouched."; color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            Label { visible: app.sync.enabled; text: Theme.t("sync.hint"); color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             Image { visible: !!app.sync.pairingQr; source: app.sync.pairingQr; sourceSize: Qt.size(300,300); Layout.preferredWidth: 300; Layout.preferredHeight: visible ? 300 : 0; fillMode: Image.PreserveAspectFit; smooth: false }
-            FlatButton { visible: !!app.sync.pairingLink; text: "Copy pairing link · expires in 5 minutes"; glyph: "external-link"; outlined: true; onClicked: app.sync.copyLink() }
+            FlatButton { visible: !!app.sync.pairingLink; text: Theme.t("sync.copyPairingLink"); glyph: "external-link"; outlined: true; onClicked: app.sync.copyLink() }
         }
     }
     Rectangle {
@@ -109,7 +124,7 @@ ColumnLayout {
             anchors.fill: parent
             anchors.margins: 18
             spacing: 10
-            Label { text: "Paired devices"; color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
+            Label { text: Theme.t("sync.pairedDevices"); color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
             Repeater {
                 model: app.sync.devices
                 RowLayout {
@@ -117,8 +132,8 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 8
                     Label { text: modelData.name; color: Theme.text; Layout.fillWidth: true; elide: Text.ElideRight }
-                    FlatButton { text: "Pair again"; outlined: true; enabled: app.sync.enabled; onClicked: app.sync.pair(address.currentText, modelData.id) }
-                    FlatButton { text: "Unpair"; glyph: "x"; outlined: true; danger: true; onClicked: app.sync.revoke(modelData.id) }
+                    FlatButton { text: Theme.t("sync.pairAgain"); outlined: true; enabled: app.sync.enabled; onClicked: app.sync.pair(address.currentText, modelData.id) }
+                    FlatButton { text: Theme.t("sync.unpair"); glyph: "x"; outlined: true; danger: true; onClicked: app.sync.revoke(modelData.id) }
                 }
             }
         }
@@ -143,20 +158,20 @@ ColumnLayout {
     function fieldDiffs(row) {
         try {
             var desktop = JSON.parse(row.local), phone = JSON.parse(row.remote), fields = JSON.parse(row.fields);
-            var labels = {entries: "Playlist order", volumePercent: "Song volume", audioHash: "Audio file", artHash: "Artwork", position: "Playlist order", deletion: "Removal", title: "Title", artist: "Artist", album: "Album", speed: "Playback speed", nightcore: "Nightcore/Daycore"};
+            var labels = fieldLabels();
             return fields.map(function(field) {
                 function value(record) {
                     if (field === "entries") return (record === desktop ? row.localOrder : row.remoteOrder).join(" → ");
-                    if (!record) return "Removed";
-                    if (field === "audioHash" || field === "artHash") return "Changed";
-                    return record[field] === undefined ? "Unchanged" : String(record[field]);
+                    if (!record) return Theme.t("sync.value.removed");
+                    if (field === "audioHash" || field === "artHash") return Theme.t("sync.value.changed");
+                    return record[field] === undefined ? Theme.t("sync.value.unchanged") : String(record[field]);
                 }
                 return {label: labels[field] || field, desktop: value(desktop), phone: value(phone)};
             });
         } catch (error) { return []; }
     }
     FlatButton {
-        text: "Cancel remaining choices"
+        text: Theme.t("sync.cancelRemaining")
         visible: app.sync.busy && app.sync.resolutionSummary.total > 0
         onClicked: app.sync.cancelResolutions()
     }
@@ -174,13 +189,13 @@ ColumnLayout {
                 anchors.margins: 10
                 spacing: 8
                 Label {
-                    text: modelData.items.length + " pending song changes"
+                    text: Theme.t("sync.songConflicts", {count: modelData.items.length})
                     color: Theme.text
                     font.weight: Font.Medium
                     Layout.fillWidth: true
                 }
                 Label {
-                    text: "Review each song individually below, or resolve all " + modelData.items.length + " current song conflicts at once."
+                    text: Theme.t("sync.songConflictsDesc", {count: modelData.items.length})
                     color: Theme.muted
                     font.pixelSize: 12
                     wrapMode: Text.WordWrap
@@ -189,13 +204,13 @@ ColumnLayout {
                 RowLayout {
                     spacing: 8
                     FlatButton {
-                        text: "Keep desktop for all (" + modelData.items.length + ")"
+                        text: Theme.t("sync.conflict.keepDesktopAll") + " (" + modelData.items.length + ")"
                         primary: true
                         enabled: !app.sync.busy
                         onClicked: app.sync.resolveMany(modelData.items, false)
                     }
                     FlatButton {
-                        text: "Keep phone for all (" + modelData.items.length + ")"
+                        text: Theme.t("sync.conflict.keepPhoneAll") + " (" + modelData.items.length + ")"
                         outlined: true
                         enabled: !app.sync.busy
                         onClicked: app.sync.resolveMany(modelData.items, true)
@@ -234,13 +249,13 @@ ColumnLayout {
                     spacing: 8
                     Label { text: syncSettings.title(conflictCard.modelData); color: Theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; Layout.fillWidth: true; wrapMode: Text.WordWrap }
                     FlatButton {
-                        text: syncSettings.appliesToAll(conflictCard.modelData) ? "Keep desktop for all" : "Keep desktop"
+                        text: syncSettings.appliesToAll(conflictCard.modelData) ? Theme.t("sync.conflict.keepDesktopAll") : Theme.t("sync.conflict.keepDesktop")
                         primary: true
                         enabled: !app.sync.busy
                         onClicked: syncSettings.choose(conflictCard.modelData, false)
                     }
                     FlatButton {
-                        text: syncSettings.appliesToAll(conflictCard.modelData) ? "Keep phone for all" : "Keep phone"
+                        text: syncSettings.appliesToAll(conflictCard.modelData) ? Theme.t("sync.conflict.keepPhoneAll") : Theme.t("sync.conflict.keepPhone")
                         outlined: true
                         enabled: !app.sync.busy
                         onClicked: syncSettings.choose(conflictCard.modelData, true)
@@ -248,14 +263,14 @@ ColumnLayout {
                 }
                 AppCheck {
                     visible: conflictCard.modelData.entity === "tracks" && (syncSettings.songConflictCounts[conflictCard.modelData.peer] || 0) > 1
-                    text: "Apply choice to all " + (syncSettings.appliesToAll(conflictCard.modelData) ? syncSettings.bulkSnapshot.length : (syncSettings.songConflictCounts[conflictCard.modelData.peer] || 0)) + " songs"
+                    text: Theme.t("sync.applyToAll", {count: syncSettings.appliesToAll(conflictCard.modelData) ? syncSettings.bulkSnapshot.length : (syncSettings.songConflictCounts[conflictCard.modelData.peer] || 0)})
                     checked: syncSettings.appliesToAll(conflictCard.modelData)
                     enabled: !app.sync.busy
                     onToggled: syncSettings.chooseAll(conflictCard.modelData, checked)
                 }
                 Label {
                     visible: syncSettings.appliesToAll(conflictCard.modelData)
-                    text: "The same device wins for these songs, including removals. New or changed conflicts remain for review."
+                    text: Theme.t("sync.applyToAllNote")
                     color: Theme.muted
                     font.pixelSize: 12
                     wrapMode: Text.WordWrap
@@ -278,7 +293,7 @@ ColumnLayout {
                                 anchors.fill: parent
                                 anchors.margins: 6
                                 spacing: 2
-                                Label { text: modelData.label + " · Desktop"; color: Theme.accent; font.pixelSize: 10; font.weight: Font.Medium }
+                                Label { text: modelData.label + " · " + Theme.t("sync.deviceDesktop"); color: Theme.accent; font.pixelSize: 10; font.weight: Font.Medium }
                                 Label { text: modelData.desktop; color: Theme.text; font.pixelSize: 12; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true }
                             }
                         }
@@ -293,14 +308,14 @@ ColumnLayout {
                                 anchors.fill: parent
                                 anchors.margins: 6
                                 spacing: 2
-                                Label { text: modelData.label + " · Phone"; color: Theme.muted; font.pixelSize: 10; font.weight: Font.Medium }
+                                Label { text: modelData.label + " · " + Theme.t("sync.devicePhone"); color: Theme.muted; font.pixelSize: 10; font.weight: Font.Medium }
                                 Label { text: modelData.phone; color: Theme.text; font.pixelSize: 12; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true }
                             }
                         }
                     }
                 }
                 Label { visible: conflictCard.parsedDiffs.length === 0; text: visible ? syncSettings.details(conflictCard.modelData) : ""; color: Theme.muted; font.pixelSize: 11; Layout.fillWidth: true; wrapMode: Text.WrapAnywhere }
-                Label { text: "Choosing a version updates both paired devices. Audio files on disk stay untouched on removals."; color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                Label { text: Theme.t("sync.conflict.desktopNote"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             }
         }
     }

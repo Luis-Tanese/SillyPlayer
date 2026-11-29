@@ -42,6 +42,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.sillyplayer.data.tr
 import dev.sillyplayer.sync.PairingQrDecoder
 import dev.sillyplayer.sync.validPairingQr
 import java.util.concurrent.Executors
@@ -83,11 +84,11 @@ fun PairingQrScanner(onDismiss: () -> Unit, onScanned: (String) -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "Scan desktop QR",
+                        tr("qr.scanDesktop"),
                         Modifier.weight(1f),
                         style = MaterialTheme.typography.titleLarge,
                     )
-                    IconAction("x", "Close scanner", onClick = onDismiss)
+                    IconAction("x", tr("qr.closeScanner"), onClick = onDismiss)
                 }
                 if (permission) LivePairingCamera(Modifier.weight(1f), onScanned)
                 else
@@ -96,9 +97,9 @@ fun PairingQrScanner(onDismiss: () -> Unit, onScanned: (String) -> Unit) {
                         verticalArrangement = Arrangement.Center,
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Text("Allow camera access to scan the desktop pairing QR.")
+                        Text(tr("qr.allowCameraDesc"))
                         TextButton({ request.launch(Manifest.permission.CAMERA) }) {
-                            Text("Allow camera")
+                            Text(tr("qr.allowCamera"))
                         }
                         TextButton({
                             context.startActivity(
@@ -108,16 +109,16 @@ fun PairingQrScanner(onDismiss: () -> Unit, onScanned: (String) -> Unit) {
                                 )
                             )
                         }) {
-                            Text("Open app permissions")
+                            Text(tr("qr.appPermissions"))
                         }
                     }
                 Text(
-                    "Point at the QR in desktop Settings → Phone sync. Pinch or tap 2× to zoom; tap anywhere to refocus.",
+                    tr("qr.instructions"),
                     Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 TextButton(onDismiss, Modifier.align(Alignment.CenterHorizontally)) {
-                    Text("Paste link instead")
+                    Text(tr("qr.pasteLinkInstead"))
                 }
             }
         }
@@ -347,7 +348,7 @@ private fun LivePairingCamera(modifier: Modifier, onScanned: (String) -> Unit) {
                 torch = false
                 zoomRatio = 1f
             }) {
-                Text("Retry camera")
+                Text(tr("qr.retryCamera"))
             }
             if (maxZoom >= 1.5f)
                 TextButton({
@@ -355,14 +356,14 @@ private fun LivePairingCamera(modifier: Modifier, onScanned: (String) -> Unit) {
                     zoomRatio = target
                     camera?.cameraControl?.setZoomRatio(target)
                 }) {
-                    Text(if (zoomRatio < 1.5f) "Zoom 2×" else "Zoom 1×")
+                    Text(if (zoomRatio < 1.5f) tr("qr.zoom2x") else tr("qr.zoom1x"))
                 }
             if (camera?.cameraInfo?.hasFlashUnit() == true)
                 TextButton({
                     torch = !torch
                     camera?.cameraControl?.enableTorch(torch)
                 }) {
-                    Text(if (torch) "Light off" else "Light on")
+                    Text(if (torch) tr("qr.lightOff") else tr("qr.lightOn"))
                 }
         }
     }

@@ -39,7 +39,7 @@ FocusScope {
             Layout.fillWidth: true
             spacing: 6
             Repeater {
-                model: [{id: "youtube", name: "YouTube"}, {id: "soundcloud", name: "SoundCloud"}, {id: "direct", name: "Direct Link"}]
+                model: [{id: "youtube", name: "YouTube"}, {id: "soundcloud", name: "SoundCloud"}, {id: "direct", name: Theme.t("browse.directLink")}]
                 FlatButton {
                     required property var modelData
                     objectName: "provider_" + modelData.id
@@ -56,7 +56,7 @@ FocusScope {
             spacing: 10
             FlatButton {
                 glyph: "arrow-left"
-                hint: "Back to results"
+                hint: Theme.t("common.back")
                 visible: shell.videoOpen
                 onClicked: shell.closeVideo()
             }
@@ -65,15 +65,15 @@ FocusScope {
                 objectName: "youtubeSearch"
                 Layout.fillWidth: true
                 search: true
-                placeholderText: online.activeProvider === "direct" ? "Paste an audio file URL" : "Search " + online.providerName + " or paste a URL"
+                placeholderText: online.activeProvider === "direct" ? Theme.t("browse.directPlaceholder") : Theme.t("browse.searchPlaceholder", {provider: online.providerName})
                 onAccepted: pane.submitSearch()
             }
             FlatButton {
                 objectName: "downloadYouTubePlaylist"
                 visible: online.activeProvider === "youtube"
-                text: pane.width > 650 ? "Playlist / mix" : ""
+                text: pane.width > 650 ? Theme.t("browse.playlistMix") : ""
                 glyph: "list-music"
-                hint: "Choose songs from a YouTube playlist or mix to download"
+                hint: Theme.t("browse.playlistMixHint")
                 onClicked: online.playlist.show()
             }
         }
@@ -86,7 +86,7 @@ FocusScope {
                 implicitHeight: 24
             }
             Label {
-                text: "Searching " + online.providerName + "…"
+                text: Theme.t("browse.searching", {provider: online.providerName})
                 color: Theme.muted
                 font.pixelSize: 12
             }
@@ -96,7 +96,7 @@ FocusScope {
             Layout.fillWidth: true
             spacing: 6
             Label {
-                text: online.history.length ? "Recent searches" : "Search for a song or an artist."
+                text: online.history.length ? Theme.t("browse.recentSearches") : Theme.t("browse.searchEmpty")
                 color: Theme.muted
                 Layout.topMargin: 12
                 Layout.bottomMargin: 8
@@ -117,20 +117,20 @@ FocusScope {
                     }
                     FlatButton {
                         glyph: "x"
-                        hint: "Remove search"
+                        hint: Theme.t("browse.removeSearch")
                         onClicked: online.removeHistory(modelData.query)
                     }
                 }
             }
             FlatButton {
-                text: "Clear history"
+                text: Theme.t("browse.clearHistory")
                 visible: online.history.length > 0
                 onClicked: online.clearHistory()
             }
         }
         Label {
             visible: online.activeProvider === "direct"
-            text: "Paste a link to an audio file and press Enter to download.\nOriginal files only. Web pages, live radio and playlists are unsupported."
+            text: Theme.t("browse.directHelp")
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
             color: Theme.muted
@@ -214,7 +214,7 @@ FocusScope {
                         Layout.fillWidth: true
                         spacing: 7
                         Label {
-                            text: result.record.title || "Untitled track"
+                            text: result.record.title || Theme.t("common.unknownTitle")
                             color: Theme.text
                             font.pixelSize: pane.width > 650 ? 15 : 13
                             font.weight: Font.Medium
@@ -224,7 +224,7 @@ FocusScope {
                             Layout.fillWidth: true
                         }
                         Label {
-                            text: result.record.channel || result.record.uploader || "Unknown creator"
+                            text: result.record.channel || result.record.uploader || Theme.t("common.unknownArtist")
                             color: Theme.muted
                             font.pixelSize: 12
                             elide: Text.ElideRight
@@ -234,15 +234,15 @@ FocusScope {
                     FlatButton {
                         objectName: "downloadResult"
                         glyph: result.lookingUp ? "" : "download"
-                        text: result.lookingUp ? "Loading…" : pane.width > 750 ? "Download" : ""
-                        hint: result.lookingUp ? "Getting audio" : "Download audio"
+                        text: result.lookingUp ? Theme.t("common.loading") : pane.width > 750 ? Theme.t("browse.download") : ""
+                        hint: result.lookingUp ? Theme.t("common.loading") : Theme.t("browse.download")
                         enabled: !result.lookingUp
                         onClicked: shell.download(result.record)
                     }
                 }
             }
             footer: FlatButton {
-                text: "Load more results"
+                text: Theme.t("common.loadMore")
                 visible: results.count > 0
                 enabled: !online.busy
                 onClicked: online.search(query.text, true)
@@ -276,7 +276,7 @@ FocusScope {
                 maximumLineCount: 3
                 elide: Text.ElideRight
             }
-            FlatButton { text: "Retry audio"; glyph: "rotate-ccw"; visible: !online.resolving && !!(online.lookupError || youtubePlayer.error); onClicked: online.retryVideo() }
+            FlatButton { text: Theme.t("common.retry"); glyph: "rotate-ccw"; visible: !online.resolving && !!(online.lookupError || youtubePlayer.error); onClicked: online.retryVideo() }
             SeekBar {
                 id: youtubeSeek
                 objectName: "videoSeek"
@@ -289,7 +289,7 @@ FocusScope {
                 FlatButton {
                     objectName: "videoToggle"
                     glyph: (youtubePlayer.paused || youtubePlayer.pausing) ? "play" : "pause"
-                    hint: "Play / Pause " + online.providerName + " audio"
+                    hint: Theme.t("player.playPause")
                     implicitWidth: 32
                     leftPadding: 7
                     rightPadding: 7
@@ -306,7 +306,7 @@ FocusScope {
                 }
                 FlatButton {
                     glyph: youtubePlayer.volume > 0 ? "volume-2" : "volume-x"
-                    hint: "Mute " + online.providerName + " audio"
+                    hint: Theme.t("player.mute")
                     onClicked: youtubePlayer.volume = youtubePlayer.volume > 0 ? 0 : 70
                 }
                 VolumeSlider {
@@ -315,7 +315,7 @@ FocusScope {
                     from: 0
                     to: 100
                     backend: youtubePlayer
-                    Accessible.name: online.providerName + " volume"
+                    Accessible.name: Theme.t("player.volume")
                 }
 
             }
@@ -329,7 +329,7 @@ FocusScope {
                     spacing: 5
                     Label {
                         objectName: "videoTitle"
-                        text: online.details.track || online.details.title || (online.resolving ? "Loading audio…" : "")
+                        text: online.details.track || online.details.title || (online.resolving ? Theme.t("browse.loadingAudio") : "")
                         color: Theme.text
                         font.pixelSize: pane.width > 650 ? 19 : 16
                         font.weight: Font.DemiBold
@@ -339,7 +339,7 @@ FocusScope {
                         Layout.fillWidth: true
                     }
                     Label {
-                        text: (online.details.artist || online.details.creator || "Unknown artist") + ((online.details.uploader || online.details.channel) ? " · Uploader: " + (online.details.uploader || online.details.channel) : "")
+                        text: (online.details.artist || online.details.creator || Theme.t("common.unknownArtist")) + ((online.details.uploader || online.details.channel) ? " · " + Theme.t("browse.uploader", {name: online.details.uploader || online.details.channel}) : "")
                         color: Theme.muted
                         font.pixelSize: 12
                         elide: Text.ElideRight
@@ -349,7 +349,7 @@ FocusScope {
                 FlatButton {
                     objectName: "downloadVideo"
                     glyph: online.downloadResolving ? "" : "download"
-                    text: online.downloadResolving ? "Loading…" : pane.width > 500 ? "Download" : ""
+                    text: online.downloadResolving ? Theme.t("common.loading") : pane.width > 500 ? Theme.t("browse.download") : ""
                     enabled: !!shell.videoDetails.id && !online.resolving && !online.downloadResolving
                     onClicked: shell.download(online.details)
                 }

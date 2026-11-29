@@ -44,5 +44,5 @@ Slider {
     }
     ToolTip.visible: hovered && enabled
     ToolTip.text: hovered ? (app.time(displayedPosition) + " / " + app.time(backend.duration)) : ""
-    Accessible.name: "Seek position"
+    Accessible.name: Theme.t("player.seek")
 }

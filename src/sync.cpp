@@ -1319,7 +1319,7 @@ QVariantMap SyncManager::resolveConflict(const QString &id, bool usePhone,
 }
 
 void SyncManager::resolve(const QString &id, bool usePhone, qint64 expectedRevision, const QString &expectedPhone) {
-  if (maintenance() || exchanging || resolving) { emit error("Wait for the current library operation to finish"); return; }
+  if (maintenance() || exchanging || resolving) { emit error("Wait for the current task to finish"); return; }
   if (preparing || !s->rows("SELECT key FROM sync_dirty LIMIT 1").isEmpty()) {
     prepare(); emit error("Preparing the latest library changes; review this choice again shortly"); return;
   }
@@ -1332,7 +1332,7 @@ void SyncManager::resolve(const QString &id, bool usePhone, qint64 expectedRevis
 
 void SyncManager::resolveMany(const QVariantList &snapshots, bool usePhone) {
   if (snapshots.isEmpty()) return;
-  if (maintenance() || busy()) { emit error("Wait for the current library operation to finish"); return; }
+  if (maintenance() || busy()) { emit error("Wait for the current task to finish"); return; }
   if (!s->rows("SELECT key FROM sync_dirty LIMIT 1").isEmpty()) {
     prepare(); emit error("Preparing the latest library changes; review these choices again shortly"); return;
   }
@@ -1867,7 +1867,7 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
       }
       if (fi.size() != blob["size"].toLongLong() ||
           fi.lastModified().toMSecsSinceEpoch() != blob["mtime"].toLongLong()) {
-        reply(socket, 409, {{"error", "File changed; synchronize again"}});
+        reply(socket, 409, {{"error", "File changed; sync again"}});
         return;
       }
       if (method == "HEAD") {
@@ -1922,7 +1922,7 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
         const auto data = file.read(count);
         const QFileInfo after(fi.filePath());
         if (data.size() != count || after.size() != fi.size() || after.lastModified() != fi.lastModified())
-          return QVariantMap{{"error", "File changed; synchronize again"}, {"status", 409}};
+          return QVariantMap{{"error", "File changed; sync again"}, {"status", 409}};
         return QVariantMap{{"data", data}};
       }));
       return;

@@ -21,4 +21,4 @@ Drop your `<code >.json` file into `<AppData>/locales/` (for example `~/.local/s
 
 ### Submitting a translation
 
-Once added to `i18n/<code >.json`, register the locale in `i18n/languages.json` and open a pull request. Missing keys automatically fall back to the base language (e.g. `pt-BR` → `pt`) and then to `en.json`.
+Once added to `i18n/<code>.json`, register the locale in `i18n/languages.json`, run `python3 scripts/check-i18n.py` to verify JSON syntax and `{placeholder}` parity, and open a pull request. Both Desktop (CMake) and Android (Gradle) automatically bundle all `i18n/*.json` catalogs on build — no changes to `resources.qrc` are needed. Missing keys automatically fall back to the base language (e.g. `pt-BR` → `pt`) and then to `en.json`.

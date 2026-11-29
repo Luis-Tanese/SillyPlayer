@@ -87,6 +87,21 @@ ApplicationWindow {
     property bool playerKeyboard: expanded || compactPlayer.activeFocus || videoKeyboard
     // track settingsPane modals too so global shortcuts stay paused when clear/reset dialogs are open
     property bool modalActive: libraryToolsDialog.opened || playlistDownloadDialog.opened || sleepDialog.opened || musicPane.bulkModalActive || settingsPane.modalActive || errorDialog.opened || nameDialog.opened || deleteDialog.opened || removeDuplicatesDialog.opened || addDialog.opened || metadataDialog.opened || catalogueDialog.opened || infoDialog.opened || speedDialog.opened || songVolumeDialog.opened || eqDialog.opened || downloadDialog.opened || duplicateDialog.opened || addSongsDialog.opened || detailsDialog.opened || trashDialog.opened || linkDialog.opened || songMenu.opened || expandedMenu.opened || collectionActions.opened
+    // map internal persisted job state enums to localized display labels
+    function displayJobState(state) {
+        const map = {
+            "Active": "downloads.state.active",
+            "Resolving": "downloads.state.resolving",
+            "Post-processing": "downloads.state.postProcessing",
+            "Queued": "downloads.state.queued",
+            "Paused": "downloads.state.paused",
+            "Interrupted": "downloads.state.interrupted",
+            "Failed": "downloads.state.failed",
+            "Completed": "downloads.state.completed",
+            "Cancelled": "downloads.state.canceled"
+        };
+        return map[state] ? Theme.t(map[state]) : (state || "");
+    }
     property var orderedJobs: root.page !== "Downloads" ? [] : online.jobs.slice().sort((a, b) => {
             const states = ["Active", "Resolving", "Post-processing", "Queued", "Paused", "Interrupted", "Failed", "Completed", "Cancelled"];
             return states.indexOf(a.state) - states.indexOf(b.state);
@@ -384,8 +399,7 @@ ApplicationWindow {
             anchors.rightMargin: 28
             spacing: 5
             Image {
-                source: "qrc:/assets/sillyplayer.png"
-                sourceSize: Qt.size(128, 128)
+                source: "qrc:/assets/brand/silly-cat.png"
                 smooth: true
                 mipmap: true
                 Layout.preferredWidth: 44
@@ -401,13 +415,13 @@ ApplicationWindow {
                 visible: root.width > 820
             }
             Repeater {
-                model: ["Music", "Browse", "Split", "Downloads"]
+                model: [{ id: "Music", key: "nav.music" }, { id: "Browse", key: "nav.browse" }, { id: "Split", key: "nav.split" }, { id: "Downloads", key: "nav.downloads" }]
                 FlatButton {
-                    required property string modelData
-                    text: modelData
+                    required property var modelData
+                    text: Theme.t(modelData.key)
                     navigation: true
-                    checked: root.page === modelData
-                    onClicked: root.navigate(modelData)
+                    checked: root.page === modelData.id
+                    onClicked: root.navigate(modelData.id)
                 }
             }
             Item {
@@ -415,14 +429,14 @@ ApplicationWindow {
             }
             FlatButton {
                 objectName: "meNavigation"
-                text: "Me!"
+                text: Theme.t("nav.me")
                 navigation: true
                 checked: root.page === "Me!"
                 onClicked: root.navigate("Me!")
             }
             FlatButton {
                 glyph: "settings"
-                hint: "Settings"
+                hint: Theme.t("nav.settings")
                 checked: root.page === "Settings"
                 onClicked: root.navigate("Settings")
             }
@@ -442,21 +456,21 @@ ApplicationWindow {
                 anchors.rightMargin: 20
                 spacing: 10
                 Label {
-                    text: "SillyPlayer v" + (app.updateInfo.version || "") + " is available"
+                    text: Theme.t("update.available", {version: app.updateInfo.version || ""})
                     color: Theme.text
                     font.pixelSize: 12
                     font.weight: Font.Medium
                     Layout.fillWidth: true
                 }
                 FlatButton {
-                    text: "View release"
+                    text: Theme.t("update.viewRelease")
                     glyph: "external-link"
                     primary: true
                     onClicked: app.openReleasePage()
                 }
                 FlatButton {
                     glyph: "x"
-                    hint: "Dismiss update notice"
+                    hint: Theme.t("common.dismiss")
                     onClicked: root.updateBannerDismissed = true
                 }
             }
@@ -474,17 +488,17 @@ ApplicationWindow {
                     visible: parent.narrow
                     Layout.alignment: Qt.AlignHCenter
                     FlatButton {
-                        text: "Music"
+                        text: Theme.t("nav.music")
                         checked: narrowPane.currentIndex === 0
                         onClicked: narrowPane.currentIndex = 0
                     }
                     FlatButton {
-                        text: "Browse"
+                        text: Theme.t("nav.browse")
                         checked: narrowPane.currentIndex === 1
                         onClicked: narrowPane.currentIndex = 1
                     }
                     Label {
-                        text: "Widen window for both panels"
+                        text: Theme.t("split.widenHint")
                         color: Theme.muted
                         font.pixelSize: 11
                     }
@@ -545,7 +559,7 @@ ApplicationWindow {
                 RowLayout {
                     Layout.fillWidth: true
                     Label {
-                        text: "Downloads"
+                        text: Theme.t("nav.downloads")
                         color: Theme.text
                         font.pixelSize: 22
                     }
@@ -553,12 +567,12 @@ ApplicationWindow {
                         Layout.fillWidth: true
                     }
                     FlatButton {
-                        text: root.width > 750 ? "Clear failed" : "Failed"; glyph: "trash-2"
+                        text: Theme.t("downloads.clearFailed"); glyph: "trash-2"
                         enabled: online.jobs.some(j => j.state === "Failed")
                         onClicked: online.clearFailed()
                     }
                     FlatButton {
-                        text: root.width > 750 ? "Clear completed" : "Completed"
+                        text: Theme.t("downloads.clearDone")
                         enabled: online.jobs.some(j => j.state === "Completed" || j.state === "Cancelled")
                         onClicked: online.clearCompleted()
                     }
@@ -577,7 +591,7 @@ ApplicationWindow {
                     Label {
                         anchors.centerIn: parent
                         visible: jobsView.count === 0
-                        text: "Downloads you start appear here."
+                        text: Theme.t("downloads.empty")
                         color: Theme.muted
                     }
                     delegate: ColumnLayout {
@@ -588,7 +602,7 @@ ApplicationWindow {
                         spacing: 6
                         Label {
                             visible: index === 0 || (index > 0 && index < root.orderedJobs.length && root.orderedJobs[index - 1] !== undefined && root.orderedJobs[index - 1].state !== modelData.state)
-                            text: modelData.state
+                            text: root.displayJobState(modelData.state)
                             color: Theme.muted
                             font.pixelSize: 12
                             Layout.topMargin: 8
@@ -605,7 +619,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                 }
                                 Label {
-                                    text: (modelData.provider === "soundcloud" ? "SoundCloud · " : modelData.provider === "direct" ? "Direct Link · " : "YouTube · ") + modelData.kind + " · " + modelData.destination
+                                    text: (modelData.provider === "soundcloud" ? "SoundCloud · " : modelData.provider === "direct" ? Theme.t("browse.directLink") + " · " : "YouTube · ") + modelData.kind + " · " + modelData.destination
                                     color: Theme.muted
                                     elide: Text.ElideMiddle
                                     font.pixelSize: 11
@@ -614,36 +628,36 @@ ApplicationWindow {
                             }
                             FlatButton {
                                 glyph: "pause"
-                                hint: "Pause transfer"
+                                hint: Theme.t("downloads.pause")
                                 visible: modelData.state === "Active" || modelData.state === "Resolving"
                                 onClicked: online.pause(modelData.id)
                             }
                             FlatButton {
                                 glyph: "x"
-                                hint: "Cancel download"
+                                hint: Theme.t("common.cancel")
                                 visible: ["Queued", "Active", "Resolving", "Post-processing", "Paused"].includes(modelData.state)
                                 onClicked: online.cancel(modelData.id)
                             }
                             FlatButton {
                                 glyph: "rotate-ccw"
-                                hint: modelData.state === "Paused" ? "Resume" : "Retry"
+                                hint: modelData.state === "Paused" ? Theme.t("downloads.resume") : Theme.t("common.retry")
                                 visible: modelData.kind !== "Video" && ["Paused", "Interrupted", "Failed", "Cancelled"].includes(modelData.state)
                                 onClicked: online.retry(modelData.id)
                             }
                             FlatButton {
-                                glyph: "trash-2"; hint: "Remove history entry (keep media)"
+                                glyph: "trash-2"; hint: Theme.t("downloads.removeHistory")
                                 visible: ["Failed", "Completed", "Cancelled", "Interrupted", "Paused"].includes(modelData.state)
                                 onClicked: online.removeJob(modelData.id)
                             }
                             FlatButton {
                                 glyph: "external-link"
-                                hint: "Open file"
+                                hint: Theme.t("downloads.openFile")
                                 visible: modelData.state === "Completed"
                                 onClicked: app.openFile(modelData.path)
                             }
                             FlatButton {
                                 glyph: "folder"
-                                hint: "Open containing folder"
+                                hint: Theme.t("downloads.openFolder")
                                 visible: modelData.state === "Completed"
                                 onClicked: app.openFile(modelData.path, true)
                             }
@@ -667,10 +681,10 @@ ApplicationWindow {
                             visible: !!modelData.error || (modelData.kind === "Video" && modelData.state !== "Completed")
                             Label {
                                 Layout.fillWidth: true
-                                text: modelData.kind === "Video" ? "Video downloads are no longer supported" : (modelData.error || "").split("\n").filter(l => l.includes("ERROR:")).slice(-1)[0] || (modelData.error || "Download failed").split("\n")[0]
+                                text: modelData.kind === "Video" ? Theme.t("downloads.videoUnsupported") : (modelData.error || "").split("\n").filter(l => l.includes("ERROR:")).slice(-1)[0] || (modelData.error || Theme.t("downloads.failedFallback")).split("\n")[0]
                                 color: Theme.danger; elide: Text.ElideRight; font.pixelSize: 11
                             }
-                            FlatButton { text: "Details"; glyph: "info"; onClicked: { technicalDetails.text = modelData.error || "Video history is preserved. Existing files can still be opened."; detailsDialog.open(); } }
+                            FlatButton { text: Theme.t("common.details"); glyph: "info"; onClicked: { technicalDetails.text = modelData.error || Theme.t("downloads.videoHistoryNote"); detailsDialog.open(); } }
                         }
                     }
                 }
@@ -698,14 +712,14 @@ ApplicationWindow {
             RowLayout {
                 Layout.fillWidth: true
                 Label {
-                    text: "Playback queue"
+                    text: Theme.t("player.queue")
                     color: Theme.text
                     font.pixelSize: 19
                     Layout.fillWidth: true
                 }
                 FlatButton {
                     glyph: "x"
-                    hint: "Close queue"
+                    hint: Theme.t("player.closeQueue")
                     onClicked: queueDrawer.close()
                 }
             }
@@ -716,7 +730,7 @@ ApplicationWindow {
                 elide: Text.ElideRight
             }
             FlatButton {
-                text: "Clear upcoming"
+                text: Theme.t("player.clearUpcoming")
                 enabled: app.hasUpcoming
                 onClicked: app.clearUpcoming()
             }
@@ -746,7 +760,7 @@ ApplicationWindow {
                             id: dragGrip
                             objectName: "queueGrip-" + index
                             glyph: "grip-vertical"
-                            hint: "Drag to reorder"
+                            hint: Theme.t("common.dragToReorder")
                             property int origin: -1
                             DragHandler {
                                 id: reorder
@@ -775,14 +789,14 @@ ApplicationWindow {
                                 spacing: 3
                                 Label {
                                     width: parent.width
-                                    text: (modelData.isCurrent ? "Playing · " : "") + modelData.title
+                                    text: (modelData.isCurrent ? Theme.t("player.playingPrefix") : "") + modelData.title
                                     elide: Text.ElideRight
                                     color: modelData.isCurrent ? Theme.accent : Theme.text
                                     font.pixelSize: 12
                                 }
                                 Label {
                                     width: parent.width
-                                    text: modelData.artist || "Unknown artist"
+                                    text: modelData.artist || Theme.t("common.unknownArtist")
                                     elide: Text.ElideRight
                                     color: Theme.muted
                                     font.pixelSize: 11
@@ -791,7 +805,7 @@ ApplicationWindow {
                         }
                         FlatButton {
                             glyph: "x"
-                            hint: "Remove from queue"
+                            hint: Theme.t("player.removeFromQueue")
                             enabled: !modelData.isCurrent
                             onClicked: app.removeQueue(modelData.entryId)
                         }
@@ -803,101 +817,101 @@ ApplicationWindow {
     AppMenu {
         id: songMenu
         AppMenuItem {
-            text: "Play Next"
+            text: Theme.t("music.bulk.playNext")
             glyph: "skip-forward"
             onTriggered: app.playNext(root.selectedTrack.id)
         }
         AppMenuItem {
-            text: "Playback Speed"; glyph: "play"
+            text: Theme.t("player.speed"); glyph: "play"
             objectName: "songSpeedAction"
             onTriggered: root.editSpeed(root.selectedTrack)
         }
         AppMenuItem {
             objectName: "songVolumeAction"
-            text: "Song volume"; glyph: "volume-2"
+            text: Theme.t("player.songVolume"); glyph: "volume-2"
             onTriggered: root.editVolume(root.selectedTrack)
         }
         AppMenuItem {
             objectName: "songEqualizerAction"
-            text: "Equalizer"; glyph: "settings"
+            text: Theme.t("player.eq"); glyph: "settings"
             onTriggered: eqDialog.open()
         }
         AppMenuItem {
-            text: "Add to Playlist"
+            text: Theme.t("music.bulk.addToPlaylist")
             glyph: "list-music"
             onTriggered: addDialog.open()
         }
         AppMenuItem {
             glyph: "heart"
-            text: root.selectedTrack.liked ? "Remove from Liked Songs" : "Add to Liked Songs"
+            text: root.selectedTrack.liked ? Theme.t("player.likeRemove") : Theme.t("player.likeAdd")
             onTriggered: app.like(root.selectedTrack.id)
         }
         AppMenuItem {
-            text: "Remove from collection"
+            text: Theme.t("music.bulk.removeFromCollection")
             glyph: "x"
             visible: root.page !== "Me!" && !!musicPane.collectionId && musicPane.collectionId !== "liked" && musicPane.collectionId !== "recent" && !musicPane.collectionId.startsWith("album:") && !musicPane.collectionId.startsWith("artist:") && !musicPane.collectionId.startsWith("folder:")
             height: visible ? implicitHeight : 0
             onTriggered: app.removeMember(musicPane.collectionId, root.selectedTrack.memberId)
         }
         AppMenuItem {
-            text: "Edit Metadata"
+            text: Theme.t("player.metadata.title")
             glyph: "pencil"
             onTriggered: root.editMetadata()
         }
         AppMenuItem {
-            text: "Information"
+            text: Theme.t("player.songInfo")
             glyph: "info"
             onTriggered: root.showInfo()
         }
         AppMenuItem {
             objectName: "songLinkAction"
-            text: "Link"; glyph: "external-link"
+            text: Theme.t("player.sourceLink"); glyph: "external-link"
             onTriggered: linkDialog.open()
         }
         AppMenuItem {
-            text: "Move to Trash"; glyph: "trash-2"
+            text: Theme.t("music.bulk.moveToTrash"); glyph: "trash-2"
             onTriggered: trashDialog.open()
         }
     }
     AppMenu {
         id: expandedMenu
-        AppMenuItem { text: "Sleep timer"; glyph: "clock"; onTriggered: root.showSleepTimer() }
+        AppMenuItem { text: Theme.t("player.sleepTimer"); glyph: "clock"; onTriggered: root.showSleepTimer() }
         AppMenuItem {
-            text: "Link"; glyph: "external-link"
+            text: Theme.t("player.sourceLink"); glyph: "external-link"
             onTriggered: { root.selectedTrack = app.current; linkDialog.open(); }
         }
         AppMenuItem {
-            text: "Playback Speed"
+            text: Theme.t("player.speed")
             glyph: "play"
             onTriggered: root.editSpeed(app.current)
         }
         AppMenuItem {
             objectName: "expandedSongVolumeAction"
-            text: "Song volume"; glyph: "volume-2"
+            text: Theme.t("player.songVolume"); glyph: "volume-2"
             onTriggered: root.editVolume(app.current)
         }
         AppMenuItem {
-            text: "Equalizer"
+            text: Theme.t("player.eq")
             glyph: "settings"
             onTriggered: eqDialog.open()
         }
         AppMenuItem {
-            text: "Add to Playlist"
+            text: Theme.t("music.bulk.addToPlaylist")
             glyph: "list-music"
             onTriggered: addDialog.open()
         }
         AppMenuItem {
-            text: "Edit Metadata"
+            text: Theme.t("player.metadata.title")
             glyph: "pencil"
             onTriggered: root.editMetadata()
         }
         AppMenuItem {
-            text: "Information"
+            text: Theme.t("player.songInfo")
             glyph: "info"
             onTriggered: root.showInfo()
         }
         AppMenuItem {
-            text: "Move to Trash"; glyph: "trash-2"
+            text: Theme.t("music.bulk.moveToTrash"); glyph: "trash-2"
             onTriggered: { root.selectedTrack = app.current; trashDialog.open(); }
         }
     }
@@ -905,15 +919,15 @@ ApplicationWindow {
         id: collectionActions
         AppMenuItem {
             text: root.selectedCollection.kind === "artist"
-                ? (root.selectedCollection.pinned ? "Unpin Artist" : "Pin Artist")
-                : (root.selectedCollection.pinned ? "Unpin Playlist" : "Pin Playlist")
+                ? (root.selectedCollection.pinned ? Theme.t("music.unpinArtist") : Theme.t("music.pinArtist"))
+                : (root.selectedCollection.pinned ? Theme.t("music.unpinPlaylist") : Theme.t("music.pinPlaylist"))
             glyph: "pin"
             visible: root.selectedCollection.kind === "playlist" || root.selectedCollection.kind === "artist"
             height: visible ? implicitHeight : 0
             onTriggered: app.togglePin(root.selectedCollection.kind, root.selectedCollection.id)
         }
         AppMenuItem {
-            text: root.selectedCollection.kind === "custom" ? "Edit Custom Album" : "Edit Playlist"
+            text: root.selectedCollection.kind === "custom" ? Theme.t("music.editAlbum") : Theme.t("music.editPlaylist")
             glyph: "pencil"
             visible: root.selectedCollection.kind !== "artist"
             height: visible ? implicitHeight : 0
@@ -924,14 +938,14 @@ ApplicationWindow {
             }
         }
         AppMenuItem {
-            text: "Change Cover"
+            text: Theme.t("music.changeCover")
             glyph: "image"
             visible: root.selectedCollection.kind !== "artist"
             height: visible ? implicitHeight : 0
             onTriggered: app.coverCollection(root.selectedCollection.id)
         }
         AppMenuItem {
-            text: root.selectedCollection.kind === "custom" ? "Export album (.m3u8)" : "Export playlist (.m3u8)"
+            text: root.selectedCollection.kind === "custom" ? Theme.t("music.exportAlbum") : Theme.t("music.exportPlaylist")
             glyph: "download"
             visible: root.selectedCollection.kind !== "artist"
             height: visible ? implicitHeight : 0
@@ -942,14 +956,14 @@ ApplicationWindow {
         }
         AppMenuItem {
             objectName: "removePlaylistDuplicatesAction"
-            text: "Remove duplicate songs"
+            text: Theme.t("music.removeDuplicates")
             glyph: "list-checks"
             visible: root.selectedCollection.kind === "playlist" || root.selectedCollection.kind === "custom"
             height: visible ? implicitHeight : 0
             onTriggered: {
                 const count = app.countPlaylistDuplicates(root.selectedCollection.id);
                 if (count <= 0) {
-                    musicPane.resultMessage = root.selectedCollection.kind === "custom" ? "No duplicate songs in this album" : "No duplicate songs in this playlist";
+                    musicPane.resultMessage = root.selectedCollection.kind === "custom" ? Theme.t("music.removeDuplicates.noneAlbum") : Theme.t("music.removeDuplicates.nonePlaylist");
                     return;
                 }
                 removeDuplicatesDialog.duplicateCount = count;
@@ -957,7 +971,7 @@ ApplicationWindow {
             }
         }
         AppMenuItem {
-            text: root.selectedCollection.kind === "custom" ? "Delete Custom Album" : "Delete Playlist"
+            text: root.selectedCollection.kind === "custom" ? Theme.t("music.deleteAlbum") : Theme.t("music.deletePlaylist")
             glyph: "trash-2"
             visible: root.selectedCollection.kind !== "artist"
             height: visible ? implicitHeight : 0
@@ -969,27 +983,27 @@ ApplicationWindow {
         objectName: "removeDuplicatesDialog"
         anchors.centerIn: parent
         width: Math.min(root.width - 40, 440)
-        title: "Remove duplicate songs?"
+        title: Theme.t("music.removeDuplicates.title")
         standardButtons: Dialog.Cancel
         property int duplicateCount: 0
         ColumnLayout {
             width: parent.width; spacing: 14
             Label {
-                text: 'Remove ' + removeDuplicatesDialog.duplicateCount + (removeDuplicatesDialog.duplicateCount === 1 ? ' duplicate entry' : ' duplicate entries') + ' from "' + (root.selectedCollection.name || "") + '"?'
+                text: Theme.t(removeDuplicatesDialog.duplicateCount === 1 ? "music.removeDuplicates.confirm.one" : "music.removeDuplicates.confirm.other", {count: removeDuplicatesDialog.duplicateCount, name: root.selectedCollection.name || ""})
                 color: Theme.text; Layout.fillWidth: true; wrapMode: Text.WordWrap
             }
             Label {
-                text: "The first occurrence of each song is kept in playlist order."
+                text: Theme.t("music.removeDuplicates.keepOrder")
                 color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.WordWrap
             }
             FlatButton {
                 objectName: "confirmRemovePlaylistDuplicates"
-                text: "Remove duplicates"; glyph: "list-checks"; primary: true; Layout.alignment: Qt.AlignRight
+                text: Theme.t("music.removeDuplicates"); glyph: "list-checks"; primary: true; Layout.alignment: Qt.AlignRight
                 onClicked: {
                     const res = app.removePlaylistDuplicates(root.selectedCollection.id);
                     removeDuplicatesDialog.close();
                     if (res.status === "done")
-                        musicPane.resultMessage = "Removed " + res.removed + (res.removed === 1 ? " duplicate song" : " duplicate songs");
+                        musicPane.resultMessage = Theme.t(res.removed === 1 ? "music.removeDuplicates.done.one" : "music.removeDuplicates.done.other", {count: res.removed});
                     else if (res.message) {
                         errorLabel.text = res.message; errorDialog.open();
                     }
@@ -1002,7 +1016,7 @@ ApplicationWindow {
         objectName: "linkDialog"
         anchors.centerIn: parent
         width: Math.min(root.width - 40, 480)
-        title: "Link"
+        title: Theme.t("player.sourceLink")
         standardButtons: Dialog.Close
         property string url: ""
         property bool copied: false
@@ -1014,17 +1028,17 @@ ApplicationWindow {
                 objectName: "songLinkField"
                 Layout.fillWidth: true
                 text: linkDialog.url; readOnly: true; visible: !!linkDialog.url
-                Accessible.name: "Source link"
+                Accessible.name: Theme.t("player.sourceLink")
             }
             Label {
-                text: "No source link is saved for this song."
+                text: Theme.t("player.sourceLink.none")
                 color: Theme.muted; visible: !linkDialog.url
                 Layout.fillWidth: true; wrapMode: Text.WordWrap
             }
             RowLayout {
                 Layout.alignment: Qt.AlignRight
-                FlatButton { objectName: "copySongLink"; text: linkDialog.copied ? "Copied" : "Copy"; enabled: !!linkDialog.url; onClicked: linkDialog.copied = app.copyLink(root.selectedTrack.id) }
-                FlatButton { text: "Open"; glyph: "external-link"; enabled: !!linkDialog.url; onClicked: app.openLink(root.selectedTrack.id) }
+                FlatButton { objectName: "copySongLink"; text: linkDialog.copied ? Theme.t("common.copied") : Theme.t("common.copy"); enabled: !!linkDialog.url; onClicked: linkDialog.copied = app.copyLink(root.selectedTrack.id) }
+                FlatButton { text: Theme.t("common.open"); glyph: "external-link"; enabled: !!linkDialog.url; onClicked: app.openLink(root.selectedTrack.id) }
             }
         }
     }
@@ -1033,14 +1047,14 @@ ApplicationWindow {
         objectName: "trashSongDialog"
         anchors.centerIn: parent
         width: Math.min(root.width - 40, 450)
-        title: "Move song to Trash?"
+        title: Theme.t("music.bulk.trashSongTitle")
         standardButtons: Dialog.Cancel
         ColumnLayout {
             width: parent.width; spacing: 14
             Label { text: root.selectedTrack.title || ""; color: Theme.text; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-            Label { text: "The audio file stays in the system Trash until you empty it. Restore it there to recover it."; color: Theme.muted; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            Label { text: Theme.t("music.bulk.trashSongNote"); color: Theme.muted; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             FlatButton {
-                objectName: "confirmTrashSong"; text: "Move to Trash"; glyph: "trash-2"
+                objectName: "confirmTrashSong"; text: Theme.t("music.bulk.moveToTrash"); glyph: "trash-2"
                 Layout.alignment: Qt.AlignRight
                 onClicked: { app.trashTrack(root.selectedTrack.id); trashDialog.close(); if (!app.current.id) root.expanded = false; }
             }
@@ -1050,7 +1064,7 @@ ApplicationWindow {
         id: errorDialog
         anchors.centerIn: parent
         width: Math.min(root.width - 60, 540)
-        title: "Could not complete that action"
+        title: Theme.t("common.actionFailed")
         standardButtons: Dialog.Ok
         Label {
             id: errorLabel
@@ -1063,12 +1077,12 @@ ApplicationWindow {
         id: nameDialog
         anchors.centerIn: parent
         width: 360
-        title: root.renameMode ? "Rename collection" : root.collectionKind === "custom" ? "New custom album" : "New playlist"
+        title: root.renameMode ? Theme.t("music.renameCollection") : root.collectionKind === "custom" ? Theme.t("music.newAlbum") : Theme.t("music.newPlaylist")
         standardButtons: Dialog.Save | Dialog.Cancel
         AppField {
             id: nameInput
             width: parent.width
-            placeholderText: "Name"
+            placeholderText: Theme.t("common.name")
             selectByMouse: true
         }
         onAccepted: {
@@ -1083,10 +1097,10 @@ ApplicationWindow {
     AppDialog {
         id: deleteDialog
         anchors.centerIn: parent
-        title: "Delete collection?"
+        title: Theme.t("music.deleteCollection.title")
         standardButtons: Dialog.Yes | Dialog.No
         Label {
-            text: "Audio files will be kept."
+            text: Theme.t("music.deleteCollection.desc")
             color: Theme.text
         }
         onAccepted: {
@@ -1103,8 +1117,8 @@ ApplicationWindow {
         const result = app.addTracksToCollection(collection, [root.selectedTrack.id], again ? "duplicates" : "auto");
         if (result.status === "done") {
             addDialog.close();
-            if (result.added > 0) musicPane.resultMessage = "Added to playlist";
-            else if (result.skipped > 0) musicPane.resultMessage = "Already in playlist (skipped)";
+            if (result.added > 0) musicPane.resultMessage = Theme.t("music.addedToPlaylist");
+            else if (result.skipped > 0) musicPane.resultMessage = Theme.t("music.alreadyInPlaylist");
         } else if (result.message) {
             errorLabel.text = result.message; errorDialog.open();
         }
@@ -1113,7 +1127,7 @@ ApplicationWindow {
     AppDialog {
         id: detailsDialog
         anchors.centerIn: parent; width: Math.min(root.width - 40, 600)
-        title: "Download details"; standardButtons: Dialog.Close
+        title: Theme.t("downloads.detailsTitle"); standardButtons: Dialog.Close
         ScrollView {
             width: parent.width; height: Math.min(300, root.height - 200); clip: true; contentWidth: availableWidth
             Label { id: technicalDetails; width: parent.width; wrapMode: Text.WrapAnywhere; color: Theme.text; font.pixelSize: 12 }
@@ -1123,7 +1137,7 @@ ApplicationWindow {
         id: addDialog
         objectName: "addToPlaylistDialog"
         anchors.centerIn: parent; width: Math.min(root.width - 40, 460)
-        title: "Add to Playlist"; standardButtons: Dialog.Close
+        title: Theme.t("music.bulk.addToPlaylist"); standardButtons: Dialog.Close
         property string pendingCreateName: ""
         property bool enteringCustomName: false
         onOpened: {
@@ -1136,14 +1150,14 @@ ApplicationWindow {
             width: parent.width; spacing: 10
             Label { text: root.selectedTrack.title || ""; color: Theme.muted; elide: Text.ElideRight; Layout.fillWidth: true }
             AppField {
-                id: playlistSearch; search: true; placeholderText: "Find or name a playlist"; Layout.fillWidth: true
+                id: playlistSearch; search: true; placeholderText: Theme.t("music.bulk.findOrNamePlaylist"); Layout.fillWidth: true
                 onTextChanged: if (addDialog.pendingCreateName) addDialog.pendingCreateName = ""
             }
             CollectionRow {
                 Layout.fillWidth: true
                 visible: !addDialog.pendingCreateName && !addDialog.enteringCustomName
-                title: playlistSearch.text.trim() ? 'Create playlist "' + playlistSearch.text.trim() + '"' : "Create playlist"
-                subtitle: playlistSearch.text.trim() ? "Use this name & add song" : "Type a name above or tap to enter"
+                title: playlistSearch.text.trim() ? Theme.t("music.bulk.createPlaylistNamed", {name: playlistSearch.text.trim()}) : Theme.t("music.bulk.createPlaylist")
+                subtitle: playlistSearch.text.trim() ? Theme.t("music.bulk.createPlaylistUseNameSingle") : Theme.t("music.bulk.createPlaylistHint")
                 glyph: "plus"
                 onClicked: {
                     const typed = playlistSearch.text.trim();
@@ -1160,15 +1174,15 @@ ApplicationWindow {
                     id: inlineConfirmCol
                     anchors.fill: parent; anchors.margins: 12; spacing: 10
                     Label {
-                        text: 'Create playlist "' + addDialog.pendingCreateName + '" and add this song?'
+                        text: Theme.t("music.bulk.createPlaylistConfirmSingle", {name: addDialog.pendingCreateName})
                         color: Theme.text; wrapMode: Text.WordWrap; Layout.fillWidth: true; font.weight: Font.Medium
                     }
                     RowLayout {
                         Layout.alignment: Qt.AlignRight; spacing: 8
-                        FlatButton { text: "Edit name"; onClicked: { inlinePlaylistName.text = addDialog.pendingCreateName; addDialog.pendingCreateName = ""; addDialog.enteringCustomName = true; inlinePlaylistName.forceActiveFocus(); } }
-                        FlatButton { text: "Cancel"; onClicked: addDialog.pendingCreateName = "" }
+                        FlatButton { text: Theme.t("music.bulk.editName"); onClicked: { inlinePlaylistName.text = addDialog.pendingCreateName; addDialog.pendingCreateName = ""; addDialog.enteringCustomName = true; inlinePlaylistName.forceActiveFocus(); } }
+                        FlatButton { text: Theme.t("common.cancel"); onClicked: addDialog.pendingCreateName = "" }
                         FlatButton {
-                            text: "Create & add"; glyph: "check"; primary: true
+                            text: Theme.t("music.bulk.createAndAdd"); glyph: "check"; primary: true
                             onClicked: {
                                 const id = app.createCollection(addDialog.pendingCreateName, "playlist");
                                 addDialog.pendingCreateName = "";
@@ -1187,7 +1201,7 @@ ApplicationWindow {
                     id: inlineCreateCol
                     anchors.fill: parent; anchors.margins: 12; spacing: 10
                     AppField {
-                        id: inlinePlaylistName; placeholderText: "New playlist name"; Layout.fillWidth: true
+                        id: inlinePlaylistName; placeholderText: Theme.t("music.bulk.newPlaylistName"); Layout.fillWidth: true
                         onAccepted: if (text.trim().length > 0) {
                             const id = app.createCollection(text.trim(), "playlist");
                             addDialog.enteringCustomName = false;
@@ -1196,9 +1210,9 @@ ApplicationWindow {
                     }
                     RowLayout {
                         Layout.alignment: Qt.AlignRight; spacing: 8
-                        FlatButton { text: "Cancel"; onClicked: addDialog.enteringCustomName = false }
+                        FlatButton { text: Theme.t("common.cancel"); onClicked: addDialog.enteringCustomName = false }
                         FlatButton {
-                            text: "Create & add"; glyph: "check"; primary: true
+                            text: Theme.t("music.bulk.createAndAdd"); glyph: "check"; primary: true
                             enabled: inlinePlaylistName.text.trim().length > 0
                             onClicked: {
                                 const id = app.createCollection(inlinePlaylistName.text.trim(), "playlist");
@@ -1217,7 +1231,7 @@ ApplicationWindow {
                     const editable = app.collections.filter(c => c.kind === "playlist" || c.kind === "custom");
                     const pinned = editable.filter(c => !!c.pinned);
                     const rest = editable.filter(c => !c.pinned);
-                    return pinned.concat([{id:"liked", name:"Liked Songs", kind:"liked", count:library.likedCount}], rest)
+                    return pinned.concat([{id:"liked", name:Theme.t("music.likedSongs"), kind:"liked", count:library.likedCount}], rest)
                         .filter(c => c.name.toLowerCase().includes(playlistSearch.text.toLowerCase()));
                 }
                 ScrollBar.vertical: ScrollBar {}
@@ -1226,10 +1240,10 @@ ApplicationWindow {
                     width: ListView.view.width
                     title: modelData.name; cover: modelData.cover || ""; glyph: modelData.kind === "liked" ? "heart" : ""
                     pinned: !!modelData.pinned
-                    subtitle: (modelData.count || 0) + " songs" + (app.collectionContains(modelData.id, root.selectedTrack.id) ? " · Already added" : "")
+                    subtitle: Theme.t((modelData.count || 0) === 1 ? "common.songs.one" : "common.songs.other", {count: modelData.count || 0}) + (app.collectionContains(modelData.id, root.selectedTrack.id) ? " · " + Theme.t("music.alreadyAdded") : "")
                     onClicked: root.insertTrack(modelData.id)
                 }
-                Label { anchors.centerIn: parent; text: "No matching playlists"; visible: parent.count === 0; color: Theme.muted }
+                Label { anchors.centerIn: parent; text: Theme.t("music.empty.noMatchPlaylists"); visible: parent.count === 0; color: Theme.muted }
             }
         }
     }
@@ -1237,7 +1251,7 @@ ApplicationWindow {
         id: addSongsDialog
         objectName: "addSongsDialog"
         anchors.centerIn: parent; width: Math.min(root.width - 40, 540)
-        title: "Add songs"; standardButtons: Dialog.Cancel
+        title: Theme.t("music.addSongs"); standardButtons: Dialog.Cancel
         property var selectedIds: ({})
         property int anchorIndex: -1
         property string feedback: ""
@@ -1264,7 +1278,7 @@ ApplicationWindow {
         }
         ColumnLayout {
             width: parent.width; spacing: 10
-            AppField { id: addSongSearch; objectName: "addSongSearch"; search: true; placeholderText: "Search your library"; Layout.fillWidth: true; onTextChanged: { addSongsDialog.anchorIndex = -1; addSongsSearchDelay.restart(); } }
+            AppField { id: addSongSearch; objectName: "addSongSearch"; search: true; placeholderText: Theme.t("music.search.library"); Layout.fillWidth: true; onTextChanged: { addSongsDialog.anchorIndex = -1; addSongsSearchDelay.restart(); } }
             ListView {
                 id: songChoices
                 Layout.fillWidth: true; Layout.preferredHeight: Math.max(80, Math.min(360, root.height - 330)); clip: true
@@ -1286,24 +1300,28 @@ ApplicationWindow {
                     required property int index
                     width: ListView.view.width; title: record.title; cover: record.art || ""
                     selectable: true; selected: !!addSongsDialog.selectedIds[record.id]
-                    subtitle: record.artist || "Unknown artist"
+                    subtitle: record.artist || Theme.t("common.unknownArtist")
                     onClicked: { songChoices.forceActiveFocus(); addSongsDialog.toggle(index, 0); }
                     MouseArea {
                         anchors.fill: parent
                         onClicked: mouse => { songChoices.forceActiveFocus(); addSongsDialog.toggle(index, mouse.modifiers); }
                     }
                 }
-                Label { anchors.centerIn: parent; text: library.trackCount ? "No matching songs" : "Your library is empty"; visible: parent.count === 0; color: Theme.muted }
+                Label { anchors.centerIn: parent; text: library.trackCount ? Theme.t("music.empty.noMatchSongs") : Theme.t("music.empty.library"); visible: parent.count === 0; color: Theme.muted }
             }
-            Label { text: Object.keys(addSongsDialog.selectedIds).length + " songs selected"; color: Theme.muted }
+            Label {
+                readonly property int count: Object.keys(addSongsDialog.selectedIds).length
+                text: Theme.t(count === 1 ? "common.songsSelected.one" : "common.songsSelected.other", {count: count})
+                color: Theme.muted
+            }
             Label { text: addSongsDialog.feedback; visible: !!text; color: Theme.muted; Layout.fillWidth: true; wrapMode: Text.Wrap }
             FlatButton {
-                objectName: "confirmAddSongs"; text: "Add selected"; glyph: "plus"; primary: true; Layout.alignment: Qt.AlignRight
+                objectName: "confirmAddSongs"; text: Theme.t("music.addSelected"); glyph: "plus"; primary: true; Layout.alignment: Qt.AlignRight
                 enabled: Object.keys(addSongsDialog.selectedIds).length > 0
                 onClicked: {
                     const ids = library.tracks.filter(t => !!addSongsDialog.selectedIds[t.id]).map(t => t.id);
                     const result = app.addTracksToCollection(root.addSongsCollection, ids, "auto");
-                    addSongsDialog.feedback = result.status === "error" ? result.message : result.added + " added · " + result.skipped + " skipped";
+                    addSongsDialog.feedback = result.status === "error" ? result.message : Theme.t("music.addedSkipped", {added: result.added, skipped: result.skipped});
                     if (result.status === "done") addSongsDialog.selectedIds = ({});
                 }
             }
@@ -1315,14 +1333,14 @@ ApplicationWindow {
         objectName: "metadataDialog"
         anchors.centerIn: parent
         width: Math.min(root.width - 60, 440)
-        title: "Edit embedded metadata"
+        title: Theme.t("player.metadata.title")
         standardButtons: Dialog.Save | Dialog.Cancel
         property string coverPath: ""
         ColumnLayout {
             width: parent.width
             spacing: 8
             Label {
-                text: "Title"
+                text: Theme.t("common.title")
                 color: Theme.muted
             }
             RowLayout {
@@ -1334,14 +1352,14 @@ ApplicationWindow {
                     Layout.fillWidth: true
                 }
                 FlatButton {
-                    text: "Clean"
-                    hint: "Strip (Official Audio), (Official Video), [Lyrics], etc."
+                    text: Theme.t("player.metadata.clean")
+                    hint: Theme.t("music.bulk.cleanTitlesHint")
                     enabled: app.cleanTitle(titleInput.text) !== titleInput.text
                     onClicked: titleInput.text = app.cleanTitle(titleInput.text)
                 }
             }
             Label {
-                text: "Artist / Creator"
+                text: Theme.t("common.artistCreator")
                 color: Theme.muted
             }
             AppField {
@@ -1350,7 +1368,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
             }
             Label {
-                text: "Album"
+                text: Theme.t("common.album")
                 color: Theme.muted
             }
             AppField {
@@ -1359,7 +1377,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
             }
             Label {
-                text: "Album artist"
+                text: Theme.t("common.albumArtist")
                 color: Theme.muted
             }
             AppField {
@@ -1368,7 +1386,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
             }
             FlatButton {
-                text: metadataDialog.coverPath ? "Artwork selected" : "Change artwork"
+                text: metadataDialog.coverPath ? Theme.t("music.bulk.artworkSelected") : Theme.t("player.metadata.changeArtwork")
                 glyph: "image"
                 onClicked: {
                     let path = app.chooseImage();
@@ -1378,11 +1396,11 @@ ApplicationWindow {
             }
             FlatButton {
                 objectName: "findMetadata"
-                text: "Find tags on MusicBrainz"
+                text: Theme.t("player.metadata.findTags")
                 glyph: "search"
                 onClicked: {
                     catalogueTitle.text = titleInput.text;
-                    catalogueArtist.text = artistInput.text === "Unknown artist" ? "" : artistInput.text;
+                    catalogueArtist.text = (artistInput.text === "Unknown artist" || artistInput.text === "Unknown Artist") ? "" : artistInput.text;
                     catalogueDialog.open();
                     catalogue.search(catalogueTitle.text, catalogueArtist.text);
                 }
@@ -1405,7 +1423,7 @@ ApplicationWindow {
         objectName: "catalogueDialog"
         anchors.centerIn: parent
         width: Math.min(root.width - 60, 660)
-        title: "Find tags · MusicBrainz"
+        title: Theme.t("player.metadata.dialogTitle")
         standardButtons: Dialog.Close
         onClosed: catalogue.cancel()
         ColumnLayout {
@@ -1415,7 +1433,7 @@ ApplicationWindow {
                 id: catalogueTitle
                 objectName: "catalogueTitle"
                 Layout.fillWidth: true
-                placeholderText: "Song title"
+                placeholderText: Theme.t("player.metadata.songTitlePlaceholder")
                 onAccepted: catalogue.search(text, catalogueArtist.text)
             }
             RowLayout {
@@ -1424,12 +1442,12 @@ ApplicationWindow {
                     id: catalogueArtist
                     objectName: "catalogueArtist"
                     Layout.fillWidth: true
-                    placeholderText: "Artist (optional)"
+                    placeholderText: Theme.t("player.metadata.artistOptionalPlaceholder")
                     onAccepted: catalogue.search(catalogueTitle.text, text)
                 }
                 FlatButton {
                     objectName: "catalogueSearch"
-                    text: "Search"
+                    text: Theme.t("common.search")
                     glyph: "search"
                     onClicked: catalogue.search(catalogueTitle.text, catalogueArtist.text)
                 }
@@ -1463,7 +1481,7 @@ ApplicationWindow {
                         spacing: 3
                         Label { width: parent.width; text: match.modelData.title + (match.modelData.version ? " · " + match.modelData.version : ""); color: Theme.text; elide: Text.ElideRight }
                         Label { width: parent.width; text: match.modelData.artist; color: Theme.muted; elide: Text.ElideRight; font.pixelSize: 12 }
-                        Label { width: parent.width; text: (match.modelData.album || "Album not specified") + (match.modelData.duration > 0 ? " · " + app.time(match.modelData.duration) : ""); color: Theme.muted; elide: Text.ElideRight; font.pixelSize: 12 }
+                        Label { width: parent.width; text: (match.modelData.album || Theme.t("player.metadata.albumNotSpecified")) + (match.modelData.duration > 0 ? " · " + app.time(match.modelData.duration) : ""); color: Theme.muted; elide: Text.ElideRight; font.pixelSize: 12 }
                     }
                     onClicked: {
                         titleInput.text = modelData.title;
@@ -1475,7 +1493,7 @@ ApplicationWindow {
                 }
             }
             Label {
-                text: "Review the fields, then Save to write tags."
+                text: Theme.t("player.metadata.reviewHint")
                 color: Theme.muted
                 font.pixelSize: 12
             }
@@ -1485,29 +1503,29 @@ ApplicationWindow {
         id: infoDialog
         anchors.centerIn: parent
         width: Math.min(root.width - 60, 560)
-        title: "Track information"
+        title: Theme.t("player.songInfo")
         standardButtons: Dialog.Close
         ColumnLayout {
             width: parent.width
             spacing: 10
             Repeater {
                 model: [{
-                        "label": "File",
+                        "label": Theme.t("common.file"),
                         "key": "path"
                     }, {
-                        "label": "Album",
+                        "label": Theme.t("common.album"),
                         "key": "album"
                     }, {
-                        "label": "Artist / Creator",
+                        "label": Theme.t("common.artistCreator"),
                         "key": "artist"
                     }, {
-                        "label": "Source uploader",
+                        "label": Theme.t("player.songInfo.sourceUploader"),
                         "key": "uploader"
                     }, {
-                        "label": "Original source title",
+                        "label": Theme.t("player.songInfo.sourceTitle"),
                         "key": "videoTitle"
                     }, {
-                        "label": "Source URL",
+                        "label": Theme.t("player.songInfo.sourceUrl"),
                         "key": "sourceUrl"
                     }]
                 Label {
@@ -1540,13 +1558,13 @@ ApplicationWindow {
             onTriggered: app.previewTrackSpeed(speedDialog.trackId, rate.value, nightcore.checked)
         }
         onClosed: commit()
-        title: "Song playback speed"
+        title: Theme.t("player.speed")
         standardButtons: Dialog.Close
         ColumnLayout {
             width: parent.width
             spacing: 12
             Label {
-                text: "Saved for this song only"; color: Theme.muted; font.pixelSize: 12
+                text: Theme.t("player.speed.note"); color: Theme.muted; font.pixelSize: 12
                 Layout.fillWidth: true
             }
             GridLayout {
@@ -1604,11 +1622,11 @@ ApplicationWindow {
                         text = rate.value.toFixed(2);
                 }
                 Layout.preferredWidth: 90
-                Accessible.name: "Playback speed"
+                Accessible.name: Theme.t("player.speed")
             }
             AppCheck {
                 id: nightcore
-                text: (rate.value < 1 ? "Daycore" : "Nightcore") + " · pitch follows speed"
+                text: rate.value < 1 ? Theme.t("player.speed.daycore") : Theme.t("player.speed.nightcore")
                 checked: false
                 onToggled: { speedDialog.dirty = true; speedDialog.commit(); }
             }
@@ -1619,7 +1637,7 @@ ApplicationWindow {
         objectName: "eqDialog"
         anchors.centerIn: parent
         width: Math.min(root.width - 50, 620)
-        title: "Equalizer"
+        title: Theme.t("player.eq")
         standardButtons: Dialog.Close
         property var gains: app.settings.eqGains
         property bool savingPreset: false
@@ -1689,7 +1707,7 @@ ApplicationWindow {
                 spacing: 8
                 AppCheck {
                     id: eqEnabled
-                    text: "Enabled"
+                    text: Theme.t("common.enabled")
                     checked: app.settings.eqEnabled
                     onToggled: app.applyEq(checked, eqDialog.gains, eqPreset.currentText)
                 }
@@ -1711,7 +1729,7 @@ ApplicationWindow {
                 }
                 FlatButton {
                     objectName: "saveEqPresetButton"
-                    text: eqDialog.activeCustomPreset ? "Update preset" : "Save preset"
+                    text: eqDialog.activeCustomPreset ? Theme.t("player.eq.updatePreset") : Theme.t("player.eq.savePreset")
                     glyph: "plus"
                     outlined: true
                     onClicked: {
@@ -1725,7 +1743,7 @@ ApplicationWindow {
                     objectName: "deleteEqPresetButton"
                     visible: !!eqDialog.activeCustomPreset
                     glyph: "trash-2"
-                    hint: "Delete saved preset"
+                    hint: Theme.t("player.eq.deletePreset")
                     danger: true
                     onClicked: {
                         if (eqDialog.activeCustomPreset) app.deleteEqPreset(eqDialog.activeCustomPreset.id);
@@ -1733,7 +1751,7 @@ ApplicationWindow {
                     }
                 }
                 FlatButton {
-                    text: "Reset"
+                    text: Theme.t("common.reset")
                     onClicked: {
                         eqPreset.currentIndex = 0;
                         eqDialog.apply([0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "Flat");
@@ -1754,27 +1772,27 @@ ApplicationWindow {
                             id: eqPresetName
                             objectName: "eqPresetNameField"
                             Layout.fillWidth: true
-                            placeholderText: "Preset name (syncs with phone)"
+                            placeholderText: Theme.t("player.eq.presetNamePlaceholder")
                             onAccepted: {
                                 if (text.trim().length > 0) {
                                     const res = app.saveEqPreset(text.trim(), eqDialog.gains);
                                     if (res.ok) { eqDialog.savingPreset = false; eqDialog.presetError = ""; eqDialog.syncCombo(); }
-                                    else eqDialog.presetError = res.error || "Could not save preset";
+                                    else eqDialog.presetError = res.error || Theme.t("player.eq.saveFailed");
                                 }
                             }
                         }
                         FlatButton {
-                            text: "Cancel"
+                            text: Theme.t("common.cancel")
                             onClicked: { eqDialog.savingPreset = false; eqDialog.presetError = ""; }
                         }
                         FlatButton {
                             objectName: "confirmSaveEqPreset"
-                            text: "Save"; glyph: "check"; primary: true
+                            text: Theme.t("common.save"); glyph: "check"; primary: true
                             enabled: eqPresetName.text.trim().length > 0
                             onClicked: {
                                 const res = app.saveEqPreset(eqPresetName.text.trim(), eqDialog.gains);
                                 if (res.ok) { eqDialog.savingPreset = false; eqDialog.presetError = ""; eqDialog.syncCombo(); }
-                                else eqDialog.presetError = res.error || "Could not save preset";
+                                else eqDialog.presetError = res.error || Theme.t("player.eq.saveFailed");
                             }
                         }
                     }
@@ -1803,7 +1821,7 @@ ApplicationWindow {
                                 eqPreset.currentIndex = eqDialog.presetNames.length - 1;
                                 eqDialog.preview(g);
                             }
-                            Accessible.name: modelData + " Hz gain"
+                            Accessible.name: Theme.t("player.eq.bandGain", {band: modelData})
                         }
                         Label {
                             text: modelData
@@ -1821,7 +1839,7 @@ ApplicationWindow {
         objectName: "downloadDialog"
         anchors.centerIn: parent
         width: Math.min(root.width - 60, 510)
-        title: "Download"
+        title: Theme.t("browse.download")
         standardButtons: Dialog.Cancel
         ColumnLayout {
             width: parent.width
@@ -1837,17 +1855,17 @@ ApplicationWindow {
                 visible: root.downloadDetails.provider !== "direct"
                 objectName: "downloadFormat"
                 Layout.fillWidth: true
-                model: ["Original audio", "MP3"]
+                model: [Theme.t("browse.format.original"), "MP3"]
             }
             Label {
                 readonly property string streamQuality: online.streamQualityLabel(root.downloadDetails)
                 text: {
                     if (root.downloadDetails.provider === "direct")
-                        return "Original file · existing audio and tags are preserved";
+                        return Theme.t("browse.format.directDesc");
                     const base = formatBox.currentIndex === 0
-                        ? "Best source audio · no extra lossy encoding"
-                        : "Best source audio · high-quality MP3 conversion";
-                    return streamQuality ? ("Source stream: " + streamQuality + "\n" + base) : base;
+                        ? Theme.t("browse.format.originalDesc")
+                        : Theme.t("browse.format.mp3Desc");
+                    return streamQuality ? (Theme.t("browse.format.source", {quality: streamQuality}) + "\n" + base) : base;
                 }
                 color: Theme.muted; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true
             }
@@ -1856,11 +1874,11 @@ ApplicationWindow {
                 AppField {
                     id: destination
                     Layout.fillWidth: true
-                    placeholderText: "Destination folder"
+                    placeholderText: Theme.t("browse.downloadFolder")
                 }
                 FlatButton {
                     glyph: "folder"
-                    hint: "Choose destination"
+                    hint: Theme.t("browse.downloadFolderChoose")
                     onClicked: {
                         let p = app.chooseFolder(destination.text);
                         if (p)
@@ -1878,12 +1896,12 @@ ApplicationWindow {
                 anchors.topMargin: 8
                 spacing: 8
                 FlatButton {
-                    text: "Cancel"
+                    text: Theme.t("common.cancel")
                     onClicked: downloadDialog.close()
                 }
                 FlatButton {
                     objectName: "startDownload"
-                    text: "Start download"
+                    text: Theme.t("browse.download")
                     glyph: "download"
                     primary: true
                     onClicked: root.startDownload(false)
@@ -1894,16 +1912,16 @@ ApplicationWindow {
     AppDialog {
         id: duplicateDialog
         anchors.centerIn: parent
-        title: "Already downloaded"
+        title: Theme.t("browse.duplicate.title")
         standardButtons: Dialog.Cancel
         ColumnLayout {
             Label {
-                text: "A matching completed file already exists."
+                text: Theme.t("browse.duplicate.desc")
                 color: Theme.text
             }
             RowLayout {
                 FlatButton {
-                    text: "Open"
+                    text: Theme.t("common.open")
                     onClicked: {
                         app.openFile(root.duplicatePath);
                         duplicateDialog.close();
@@ -1911,14 +1929,14 @@ ApplicationWindow {
                     }
                 }
                 FlatButton {
-                    text: "Skip"
+                    text: Theme.t("common.skip")
                     onClicked: {
                         duplicateDialog.close();
                         downloadDialog.close();
                     }
                 }
                 FlatButton {
-                    text: "Download again"
+                    text: Theme.t("browse.duplicate.again")
                     onClicked: {
                         duplicateDialog.close();
                         root.startDownload(true);

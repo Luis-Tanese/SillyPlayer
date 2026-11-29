@@ -12,6 +12,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QImageReader>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QLockFile>
@@ -64,11 +65,15 @@ int main(int argc, char **argv) {
   application.setDesktopFileName("sillyplayer");
   application.setOrganizationName("SillyPlayer");
   application.setApplicationVersion(SILLYPLAYER_VERSION);
-  // explicit raster sizes also work with GTK platform icon engines that do not expose sizes for resource-backed filename icons
+  // render high-res logo at exact raster sizes (including 16-24px taskbar/tray sizes) for crisp edges
   QIcon appIcon;
-  const QImage logo(":/assets/sillyplayer.png");
-  for (const int size : {32,48,64,128,256,512})
-    appIcon.addPixmap(QPixmap::fromImage(logo.scaled(size,size,Qt::KeepAspectRatio,Qt::SmoothTransformation)));
+  const QImage brandLogo(":/assets/brand/silly-cat.png");
+  if (!brandLogo.isNull()) {
+    for (const int size : {16, 20, 24, 32, 48, 64, 128, 256, 512}) {
+      appIcon.addPixmap(QPixmap::fromImage(
+          brandLogo.scaled(size, size, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+    }
+  }
   application.setWindowIcon(appIcon);
   QCommandLineParser parser;
   parser.setApplicationDescription(
@@ -230,8 +235,8 @@ int main(int argc, char **argv) {
                        pendingUpdateUrl = url;
                        if (trayAvailable) {
                          tray.showMessage(
-                             "SillyPlayer v" + version + " is out",
-                             "Click to view the release page on GitHub.",
+                             "SillyPlayer v" + version + " Available",
+                             "Click to view on GitHub",
                              QSystemTrayIcon::Information, 8000);
                        }
                      });

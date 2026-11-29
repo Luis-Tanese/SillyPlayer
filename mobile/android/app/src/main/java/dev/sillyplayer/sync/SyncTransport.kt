@@ -34,7 +34,7 @@ internal fun nextSyncBatch(pending: List<Outbox>): SyncBatch {
         }
         val size = wire.toString().toByteArray(Charsets.UTF_8).size
         require(size + 32 <= SYNC_REQUEST_BYTES) {
-            "A ${entry.entity} change is too large to synchronize. Reduce its playlist size and retry."
+            "A ${entry.entity} change is too large to sync. Reduce its playlist size and retry."
         }
         val next = bytes + size + if (entries.isEmpty()) 0 else 1
         if (entries.isNotEmpty() && next > SYNC_BATCH_BYTES) break

@@ -42,11 +42,11 @@ void Catalogue::search(const QString &title, const QString &artist) {
   const auto name = title.trimmed().left(250);
   if (name.isEmpty()) { message = "Enter a song title"; emit changed(); return; }
   query = "recording:" + quoted(name);
-  if (!artist.trimmed().isEmpty() && artist.trimmed() != "Unknown artist")
+  if (!artist.trimmed().isEmpty() && artist.trimmed() != "Unknown artist" && artist.trimmed() != "Unknown Artist")
     query += " AND artist:" + quoted(artist.trimmed().left(250));
   if (auto hit = cache.object(query)) {
     matches = *hit;
-    message = matches.isEmpty() ? "No catalogue matches" : "Choose a match to fill the editor";
+    message = matches.isEmpty() ? "No catalog matches" : "Choose a match to fill the editor";
     emit changed();
     return;
   }
@@ -85,7 +85,7 @@ void Catalogue::send() {
       matches = parse(current->readAll(), &valid);
       if (valid) cache.insert(requestedQuery, new QVariantList(matches));
       message = !valid ? "MusicBrainz returned an invalid response"
-                      : matches.isEmpty() ? "No catalogue matches" : "Choose a match to fill the editor";
+                      : matches.isEmpty() ? "No catalog matches" : "Choose a match to fill the editor";
     } else {
       const auto status = current->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
       message = status == 429 || status == 503 ? "MusicBrainz is busy. Try again later."

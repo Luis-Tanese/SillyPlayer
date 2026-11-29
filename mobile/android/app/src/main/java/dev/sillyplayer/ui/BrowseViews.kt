@@ -45,7 +45,7 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                 listOf(
                     "youtube" to "YouTube",
                     "soundcloud" to "SoundCloud",
-                    "direct" to "Direct link",
+                    "direct" to tr("browse.directLink"),
                 )) {
                 val active = provider == key
                 Column(
@@ -100,8 +100,8 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                         value = query,
                         onChange = { query = it },
                         placeholder =
-                            if (provider == "direct") "Paste an audio link"
-                            else "Search or paste a link",
+                            if (provider == "direct") tr("browse.directPlaceholder")
+                            else tr("browse.searchGenericPlaceholder"),
                         modifier = Modifier.weight(1f),
                         trailing = {
                             IconButton(
@@ -111,7 +111,7 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                             ) {
                                 Glyph(
                                     "arrow-right",
-                                    "Search",
+                                    tr("common.search"),
                                     Modifier.size(18.dp),
                                     tint = if (query.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -126,7 +126,7 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         ) {
                             IconButton(onClick = { collectionInput = true }, modifier = Modifier.size(44.dp)) {
-                                Glyph("list-music", "Playlist or mix", Modifier.size(20.dp))
+                                Glyph("list-music", tr("browse.playlistMix"), Modifier.size(20.dp))
                             }
                         }
                     }
@@ -142,9 +142,9 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp)
                     ) {
                         Row(Modifier.fillMaxWidth()) {
-                            Action("Back", "arrow-left") { g.online.closePlayer() }
+                            Action(tr("common.back"), "arrow-left") { g.online.closePlayer() }
                             Spacer(Modifier.weight(1f))
-                            Action("Download", "download") { downloading = source }
+                            Action(tr("browse.download"), "download") { downloading = source }
                         }
                         if (
                             playback.owner == "online" &&
@@ -174,13 +174,13 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                             )
                         if (source.provider == "youtube")
                             Row {
-                                Action("Audio") { g.online.play(source) }
-                                Action("Video") { g.online.play(source, true) }
+                                Action(tr("browse.audio")) { g.online.play(source) }
+                                Action(tr("browse.video")) { g.online.play(source, true) }
                             }
                         Spacer(Modifier.height(14.dp))
                         Text(source.title, fontSize = 19.sp)
                         Hint(source.uploader)
-                        if (resolving) Progress("Loading audio")
+                        if (resolving) Progress(tr("browse.loadingAudio"))
                         else {
                             val matching = playback.online?.sourceUrl == source.url
                             val duration =
@@ -197,23 +197,23 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                                         if (matching && playback.owner == "online" && playback.playing)
                                             "pause"
                                         else "play",
-                                        "Play / pause",
+                                        tr("player.playPause"),
                                     ) {
                                         if (matching) engine?.toggleOnline() else g.online.retryPlayback()
                                     }
                                     Text(time(position), fontSize = 12.sp)
                                     Spacer(Modifier.weight(1f))
                                     Text(
-                                        if (duration > 0) time(duration) else "Duration unavailable",
+                                        if (duration > 0) time(duration) else tr("common.unknownDuration"),
                                         fontSize = 12.sp,
                                     )
                                 }
                             }
                             if (matching && playback.owner == "online" && playback.buffering)
-                                Progress("Buffering")
+                                Progress(tr("browse.buffering"))
                             if (matching && playback.owner == "online" && playback.error.isNotBlank()) {
                                 Hint(playback.error)
-                                Action("Retry", "rotate-ccw") {
+                                Action(tr("common.retry"), "rotate-ccw") {
                                     g.online.retryPlayback()
                                 }
                             }
@@ -226,8 +226,8 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                         item(contentType = "hint") {
                             Hint(
                                 if (provider == "direct")
-                                    "Use a link to an audio file. Local music remains available offline."
-                                else "Search for audio or paste a link."
+                                    tr("browse.directHelpMobile")
+                                else tr("browse.searchEmptyMobile")
                             )
                         }
                         items(providerHistory, key = { it.query }, contentType = { "history" }) {
@@ -245,14 +245,14 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                IconAction("x", "Remove search") {
+                                IconAction("x", tr("browse.removeSearch")) {
                                     g.task { g.dao.deleteSearch(provider, entry.query) }
                                 }
                             }
                         }
                         if (providerHistory.isNotEmpty())
                             item(contentType = "action") {
-                                Action("Clear search history", "trash-2") {
+                                Action(tr("browse.clearHistory"), "trash-2") {
                                     g.task { g.dao.clearSearches(provider) }
                                 }
                             }
@@ -262,7 +262,7 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                         state = list,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     ) {
-                        if (state.loading) item(contentType = "progress") { Progress("Searching") }
+                        if (state.loading) item(contentType = "progress") { Progress(tr("browse.searchingGeneric")) }
                         if (state.message.isNotBlank()) item(contentType = "hint") { Hint(state.message) }
                         itemsIndexed(state.rows, key = { i, row -> "$i:${row.url}" }, contentType = { _, _ -> "result" }) { _, source ->
                             Row(
@@ -293,14 +293,14 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                                         else source.reason
                                     )
                                 }
-                                IconAction("download", "Download", source.playable) {
+                                IconAction("download", tr("browse.download"), source.playable) {
                                     downloading = source
                                 }
                             }
                         }
                         if (state.more)
                             item {
-                                Action("Load more", enabled = !state.loading) {
+                                Action(tr("common.loadMore"), enabled = !state.loading) {
                                     g.online.search(provider, state.query, true)
                                 }
                             }
@@ -311,18 +311,18 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
     if (collectionInput)
         AppModalDialog(
             onDismissRequest = { collectionInput = false },
-            title = "YouTube playlist / mix",
-            subtitle = "Paste a YouTube or YouTube Music playlist link",
+            title = tr("browse.playlist.title"),
+            subtitle = tr("browse.playlist.subtitle"),
             icon = "list-music",
             actions = {
-                ModalTonalButton("Cancel") { collectionInput = false }
-                ModalPrimaryButton("Load", icon = "download", enabled = collectionUrl.isNotBlank()) {
+                ModalTonalButton(tr("common.cancel")) { collectionInput = false }
+                ModalPrimaryButton(tr("common.load"), icon = "download", enabled = collectionUrl.isNotBlank()) {
                     g.online.loadCollection(collectionUrl)
                     collectionInput = false
                 }
             },
         ) {
-            Input(collectionUrl, { collectionUrl = it }, "Playlist or mix URL")
+            Input(collectionUrl, { collectionUrl = it }, tr("browse.playlist.urlPlaceholder"))
         }
     if (collection != null) CollectionDownloadDialog(g, pickers)
     downloading?.let { source -> DownloadDialog(g, pickers, source) { downloading = null } }
@@ -344,14 +344,15 @@ fun DownloadDialog(g: Graph, pickers: Pickers, source: Source, onDismiss: () -> 
             // format information is optional here, the worker reports download errors
         }
     }
+    val originalAudioLabel = tr("browse.format.original")
     AppModalDialog(
         onDismissRequest = onDismiss,
-        title = "Download audio",
+        title = tr("browse.download"),
         subtitle = source.title,
         icon = "download",
         actions = {
-            ModalTonalButton("Cancel", onClick = onDismiss)
-            ModalPrimaryButton("Download", icon = "download", enabled = prefs.musicDir.isNotBlank()) {
+            ModalTonalButton(tr("common.cancel"), onClick = onDismiss)
+            ModalPrimaryButton(tr("browse.download"), icon = "download", enabled = prefs.musicDir.isNotBlank()) {
                 val existing =
                     jobs.firstOrNull {
                         it.url == source.url && it.kind == kind && it.state == "Completed"
@@ -366,29 +367,30 @@ fun DownloadDialog(g: Graph, pickers: Pickers, source: Source, onDismiss: () -> 
     ) {
         ModalSectionCard {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Format", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                Text(tr("browse.format"), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
                 PickMenu(
                     kind,
                     if (source.provider == "direct") listOf("Original")
                     else listOf("Original", "MP3"),
+                    label = { if (it == "Original") originalAudioLabel else it },
                 ) {
                     kind = it
                 }
             }
             Text(
                 info?.let {
-                    "Best source audio" +
-                        (if (it.bitrate > 0) " · ${it.bitrate} kbps" else "") +
-                        " · " +
-                        it.suffix.uppercase()
-                } ?: if (kind == "MP3") "Converts best source audio to MP3" else "Keeps original source audio format",
+                    tr(
+                        "browse.format.source",
+                        "quality" to ((if (it.bitrate > 0) "${it.bitrate} kbps · " else "") + it.suffix.uppercase()),
+                    )
+                } ?: if (kind == "MP3") tr("browse.format.mp3Desc") else tr("browse.format.originalDesc"),
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         ModalOptionRow(
-            title = "Download folder",
-            subtitle = prefs.musicDir.ifBlank { "No download folder selected — tap to choose" },
+            title = tr("browse.downloadFolder"),
+            subtitle = prefs.musicDir.ifBlank { tr("browse.downloadFolderTap") },
             icon = "folder",
             selected = prefs.musicDir.isNotBlank(),
         ) {
@@ -398,20 +400,20 @@ fun DownloadDialog(g: Graph, pickers: Pickers, source: Source, onDismiss: () -> 
     duplicate?.let { job ->
         AppModalDialog(
             onDismissRequest = { duplicate = null },
-            title = "Already downloaded",
+            title = tr("browse.duplicate.title"),
             subtitle = source.title,
             icon = "download",
             actions = {
-                ModalTonalButton("Skip") {
+                ModalTonalButton(tr("common.skip")) {
                     duplicate = null
                     onDismiss()
                 }
-                ModalTonalButton("Open", icon = "external-link") {
+                ModalTonalButton(tr("common.open"), icon = "external-link") {
                     openFile(g, job.output)
                     duplicate = null
                     onDismiss()
                 }
-                ModalPrimaryButton("Download again", icon = "download") {
+                ModalPrimaryButton(tr("browse.duplicate.again"), icon = "download") {
                     g.task { g.online.enqueue(source, kind, true) }
                     duplicate = null
                     onDismiss()
@@ -419,7 +421,7 @@ fun DownloadDialog(g: Graph, pickers: Pickers, source: Source, onDismiss: () -> 
             },
         ) {
             Text(
-                "Reuse the existing file, open it, or download another copy.",
+                tr("browse.duplicate.desc"),
                 fontSize = 13.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -438,6 +440,7 @@ private fun CollectionDownloadDialog(g: Graph, pickers: Pickers) {
     val prefs by g.prefs.state.collectAsStateWithLifecycle()
     LaunchedEffect(c.title) { if (name.isBlank()) name = c.title }
     val all = c.rows.indices.filter { c.rows[it].playable }.toSet()
+    val originalAudioLabel = tr("browse.format.original")
     AppModalSheet(onDismissRequest = { g.online.dismissCollection() }) {
         Column(
             Modifier.fillMaxWidth().fillMaxHeight(.94f).padding(horizontal = 16.dp, vertical = 6.dp),
@@ -450,20 +453,20 @@ private fun CollectionDownloadDialog(g: Graph, pickers: Pickers) {
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        c.title.ifBlank { "YouTube playlist / mix" },
+                        c.title.ifBlank { tr("browse.playlist.title") },
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        "${c.selected.size} selected · ${c.rows.size} loaded",
+                        tr("browse.playlist.counts", "selected" to c.selected.size, "loaded" to c.rows.size),
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 ToolPillButton(
-                    if (all.isNotEmpty() && c.selected == all) "Deselect all" else "Select all",
+                    if (all.isNotEmpty() && c.selected == all) tr("common.deselectAll") else tr("common.selectAll"),
                     "list-checks",
                     enabled = all.isNotEmpty(),
                 ) {
@@ -500,14 +503,14 @@ private fun CollectionDownloadDialog(g: Graph, pickers: Pickers) {
                     }
                 }
                 item {
-                    if (c.loading) Progress("Loading playlist")
+                    if (c.loading) Progress(tr("browse.loadingPlaylist"))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (c.more)
-                            ModalTonalButton("Load more", "plus", enabled = !c.loading) {
+                            ModalTonalButton(tr("common.loadMore"), "plus", enabled = !c.loading) {
                                 g.online.loadCollection(c.url, true)
                             }
                         if (c.loading)
-                            ModalTonalButton("Cancel loading", "x") {
+                            ModalTonalButton(tr("browse.playlist.cancelLoading"), "x") {
                                 g.online.cancelCollectionLoading()
                             }
                     }
@@ -520,15 +523,15 @@ private fun CollectionDownloadDialog(g: Graph, pickers: Pickers) {
             }
             ModalSectionCard {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PickMenu(kind, listOf("Original", "MP3")) { kind = it }
-                    Text("Best available source", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-                    ToolPillButton("Folder", "folder") { pickers.folder("destination") }
+                    PickMenu(kind, listOf("Original", "MP3"), label = { if (it == "Original") originalAudioLabel else it }) { kind = it }
+                    Text(tr("browse.format.bestSource"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                    ToolPillButton(tr("browse.folder"), "folder") { pickers.folder("destination") }
                 }
-                if (kind != "Video") Choice("Create a local playlist", create) { create = it }
-                if (create) Input(name, { name = it }, "Playlist name")
-                Choice("Download completed songs again", again) { again = it }
+                if (kind != "Video") Choice(tr("browse.playlist.createLocal"), create) { create = it }
+                if (create) Input(name, { name = it }, tr("browse.playlist.namePlaceholder"))
+                Choice(tr("browse.playlist.downloadCompletedAgain"), again) { again = it }
                 ModalPrimaryButton(
-                    label = if (create) "Download & create playlist" else "Download ${c.selected.size} selected",
+                    label = if (create) tr("browse.playlist.downloadAndCreate") else tr("browse.playlist.downloadSelected", "count" to c.selected.size),
                     icon = "download",
                     enabled =
                         !c.loading &&
@@ -546,7 +549,7 @@ private fun CollectionDownloadDialog(g: Graph, pickers: Pickers) {
                     }
                 }
             }
-            if (prefs.musicDir.isBlank()) Hint("Choose a download folder first")
+            if (prefs.musicDir.isBlank()) Hint(tr("browse.chooseFolderFirst"))
             Spacer(Modifier.height(8.dp))
         }
     }
@@ -573,9 +576,9 @@ fun DownloadsScreen(g: Graph) {
     val jobs by g.online.jobs.collectAsStateWithLifecycle()
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Downloads", Modifier.weight(1f), fontSize = 20.sp)
-            Action("Clear failed", "trash-2") { g.task { g.online.clearHistory(true) } }
-            Action("Clear history") { g.task { g.online.clearHistory(false) } }
+            Text(tr("nav.downloads"), Modifier.weight(1f), fontSize = 20.sp)
+            Action(tr("downloads.clearFailed"), "trash-2") { g.task { g.online.clearHistory(true) } }
+            Action(tr("downloads.clearDone")) { g.task { g.online.clearHistory(false) } }
         }
         val sorted =
             remember(jobs) {
@@ -600,7 +603,18 @@ fun DownloadsScreen(g: Graph) {
                 Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
                     if (i == 0 || sorted[i - 1].state != job.state)
                         Text(
-                            job.state,
+                            when (job.state) {
+                                "Active" -> tr("downloads.state.active")
+                                "Resolving" -> tr("downloads.state.resolving")
+                                "Post-processing" -> tr("downloads.state.postProcessing")
+                                "Queued" -> tr("downloads.state.queued")
+                                "Paused" -> tr("downloads.state.paused")
+                                "Interrupted" -> tr("downloads.state.interrupted")
+                                "Failed" -> tr("downloads.state.failed")
+                                "Completed" -> tr("downloads.state.completed")
+                                "Cancelled" -> tr("downloads.state.canceled")
+                                else -> job.state
+                            },
                             Modifier.padding(bottom = 7.dp),
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.primary,
@@ -621,26 +635,26 @@ fun DownloadsScreen(g: Graph) {
                             "Resolving",
                             "Active",
                             "Post-processing" -> {
-                                Action("Pause", "pause") { g.task { g.online.stop(job.id, true) } }
-                                Action("Cancel", "x") { g.task { g.online.stop(job.id, false) } }
+                                Action(tr("downloads.pause"), "pause") { g.task { g.online.stop(job.id, true) } }
+                                Action(tr("common.cancel"), "x") { g.task { g.online.stop(job.id, false) } }
                             }
                             "Paused",
                             "Interrupted",
                             "Failed" ->
-                                Action(if (job.state == "Paused") "Resume" else "Retry", "play") {
+                                Action(if (job.state == "Paused") tr("downloads.resume") else tr("common.retry"), "play") {
                                     g.task { g.online.retry(job.id) }
                                 }
                             "Completed" ->
-                                Action("Open", "external-link") { openFile(g, job.output) }
+                                Action(tr("common.open"), "external-link") { openFile(g, job.output) }
                         }
                         if (
                             job.state !in listOf("Queued", "Resolving", "Active", "Post-processing")
                         )
-                            Action("Remove", "trash-2") { g.task { g.online.remove(job.id) } }
+                            Action(tr("downloads.remove"), "trash-2") { g.task { g.online.remove(job.id) } }
                     }
                 }
             }
-            if (jobs.isEmpty()) item { Hint("Downloads and completed history appear here.") }
+            if (jobs.isEmpty()) item { Hint(tr("downloads.empty")) }
         }
     }
 }

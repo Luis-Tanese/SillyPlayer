@@ -90,8 +90,8 @@ class PlaybackService : MediaLibraryService() {
             .setMediaId("play:$contextKey:${track.id}")
             .setMediaMetadata(
                 MediaMetadata.Builder()
-                    .setTitle(track.title.ifBlank { "Untitled" })
-                    .setArtist(track.artist.ifBlank { "Unknown artist" })
+                    .setTitle(track.title.ifBlank { "Unknown Title" })
+                    .setArtist(track.artist.ifBlank { "Unknown Artist" })
                     .setAlbumTitle(track.album)
                     .setArtworkUri(track.art.takeIf { it.isNotBlank() }?.let { Uri.parse(it) })
                     .setIsBrowsable(false)
@@ -114,7 +114,7 @@ class PlaybackService : MediaLibraryService() {
                 val trackCount = withContext(Dispatchers.IO) { graph.dao.countAvailableTracks() }
                 slice(
                     listOf(
-                        browsableItem(SONGS_ID, "Songs", "$trackCount songs", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED),
+                        browsableItem(SONGS_ID, "Songs", if (trackCount == 1) "1 song" else "$trackCount songs", MediaMetadata.MEDIA_TYPE_FOLDER_MIXED),
                         browsableItem(LIKED_ID, "Liked Songs", "", MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS),
                         browsableItem(PLAYLISTS_ID, "Playlists", "", MediaMetadata.MEDIA_TYPE_FOLDER_PLAYLISTS),
                         browsableItem(ARTISTS_ID, "Artists", "", MediaMetadata.MEDIA_TYPE_FOLDER_ARTISTS),
@@ -447,10 +447,10 @@ class PlaybackService : MediaLibraryService() {
                     fun color(index: Int) =
                         (0xff000000L or palette[offset + index].toLong(16)).toInt()
                     WidgetState(
-                        state.music?.title?.ifBlank { "Untitled" } ?: "SillyPlayer",
+                        state.music?.title?.ifBlank { "Unknown Title" } ?: "SillyPlayer",
                         if (state.owner == "online" && state.music != null)
-                            "Music paused · Browse active"
-                        else state.music?.artist ?: "Select a song in the app",
+                            "Music Paused · Browse Playing"
+                        else state.music?.artist ?: "Choose a Song",
                         state.music?.art.orEmpty(),
                         state.music != null,
                         state.owner == "music" && engine.player.playWhenReady,

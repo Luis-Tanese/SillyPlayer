@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Window
 
 Item {
     id: pane
@@ -68,7 +69,7 @@ Item {
             visible: !!pane.category
             spacing: 12
             FlatButton {
-                text: "Settings"
+                text: Theme.t("settings.title")
                 glyph: "arrow-left"
                 outlined: true
                 visible: !pane.wide
@@ -217,7 +218,7 @@ Item {
                         }
                         FlatButton {
                             glyph: "rotate-ccw"
-                            hint: "Reload custom translation files"
+                            hint: Theme.t("settings.appearance.language.reload")
                             outlined: true
                             onClicked: i18n.reload()
                         }
@@ -245,7 +246,7 @@ Item {
         ColumnLayout {
             spacing: 16
             Label {
-                text: "Playback"
+                text: Theme.t("settings.category.playback")
                 color: Theme.text
                 font.pixelSize: 20
                 font.weight: Font.DemiBold
@@ -263,7 +264,7 @@ Item {
                     anchors.margins: 18
                     spacing: 14
                     Label {
-                        text: "Audio & transitions"
+                        text: Theme.t("settings.playback.audioTransitions")
                         color: Theme.text
                         font.pixelSize: 15
                         font.weight: Font.Medium
@@ -272,14 +273,14 @@ Item {
                         Layout.fillWidth: true
                         spacing: 10
                         FlatButton {
-                            text: "Equalizer"
+                            text: Theme.t("player.eq")
                             glyph: "settings"
                             outlined: true
                             checked: !!app.settings.eqEnabled
                             onClicked: pane.shell.openEqualizer()
                         }
                         FlatButton {
-                            text: app.sleepTimer.active ? "Sleep timer · " + app.time(app.sleepTimer.remainingSeconds) : "Sleep timer"
+                            text: app.sleepTimer.active ? Theme.t("player.sleepTimer.active", {time: app.time(app.sleepTimer.remainingSeconds)}) : Theme.t("player.sleepTimer")
                             glyph: "clock"
                             outlined: true
                             checked: app.sleepTimer.active
@@ -289,12 +290,12 @@ Item {
                     Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.separator }
                     AppCheck {
                         objectName: "smartShuffleEnabled"
-                        text: "Smart shuffle"
+                        text: Theme.t("settings.playback.smartShuffle")
                         checked: !!app.settings.smartShuffle
                         onToggled: app.setSetting("smartShuffle", checked)
                     }
                     Label {
-                        text: "Avoids playing the same artist back to back and favors songs you haven't heard recently."
+                        text: Theme.t("settings.playback.smartShuffle.desc")
                         color: Theme.muted
                         font.pixelSize: 12
                         Layout.fillWidth: true
@@ -303,7 +304,7 @@ Item {
                     Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.separator }
                     AppCheck {
                         objectName: "pauseFadeEnabled"
-                        text: "Fade out on pause"
+                        text: Theme.t("settings.playback.pauseFade")
                         checked: app.settings.pauseFadeEnabled
                         onToggled: app.setSetting("pauseFadeEnabled", checked)
                     }
@@ -312,15 +313,15 @@ Item {
                         spacing: 12
                         enabled: app.settings.pauseFadeEnabled
                         opacity: enabled ? 1 : 0.45
-                        Label { text: "Fade duration"; color: Theme.muted; Layout.preferredWidth: 110 }
+                        Label { text: Theme.t("settings.playback.fadeDuration"); color: Theme.muted; Layout.preferredWidth: 110 }
                         AppSlider {
                             objectName: "pauseFadeDuration"
-                            from: 0.05; to: 5; stepSize: 0.05; decimals: 2; suffix: " s"
+                            from: 0.05; to: 5; stepSize: 0.05; decimals: 2; suffix: " " + Theme.t("common.secondsShort")
                             value: app.settings.pauseFadeMs / 1000
                             Layout.fillWidth: true; Layout.maximumWidth: 260
                             onMoved: if (!pressed) app.setSetting("pauseFadeMs", Math.round(value * 1000))
                             onPressedChanged: if (!pressed) app.setSetting("pauseFadeMs", Math.round(value * 1000))
-                            Accessible.name: "Pause fade duration"
+                            Accessible.name: Theme.t("settings.playback.pauseFadeDuration")
                         }
                         AppField {
                             objectName: "pauseFadeSeconds"
@@ -332,14 +333,14 @@ Item {
                                 if (isFinite(value) && value >= 0.05 && value <= 5) app.setSetting("pauseFadeMs", Math.round(value * 1000));
                                 else text = (app.settings.pauseFadeMs / 1000).toFixed(2);
                             }
-                            Accessible.name: "Fade duration in seconds"
+                            Accessible.name: Theme.t("settings.playback.fadeDurationSeconds")
                         }
-                        Label { text: "s"; color: Theme.muted }
+                        Label { text: Theme.t("common.secondsShort"); color: Theme.muted }
                     }
                     Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.separator }
                     AppCheck {
                         objectName: "crossfadeEnabled"
-                        text: "Smooth transition fade between songs"
+                        text: Theme.t("settings.playback.crossfade")
                         checked: (app.settings.crossfadeMs || 0) > 0
                         onToggled: app.setSetting("crossfadeMs", checked ? 3000 : 0)
                     }
@@ -348,15 +349,15 @@ Item {
                         spacing: 12
                         enabled: (app.settings.crossfadeMs || 0) > 0
                         opacity: enabled ? 1 : 0.45
-                        Label { text: "Transition fade"; color: Theme.muted; Layout.preferredWidth: 110 }
+                        Label { text: Theme.t("settings.playback.transitionFade"); color: Theme.muted; Layout.preferredWidth: 110 }
                         AppSlider {
                             objectName: "crossfadeDuration"
-                            from: 1.0; to: 8.0; stepSize: 0.5; decimals: 1; suffix: " s"
+                            from: 1.0; to: 8.0; stepSize: 0.5; decimals: 1; suffix: " " + Theme.t("common.secondsShort")
                             value: Math.max(1.0, (app.settings.crossfadeMs || 3000) / 1000)
                             Layout.fillWidth: true; Layout.maximumWidth: 260
                             onMoved: if (!pressed) app.setSetting("crossfadeMs", Math.round(value * 1000))
                             onPressedChanged: if (!pressed) app.setSetting("crossfadeMs", Math.round(value * 1000))
-                            Accessible.name: "Song transition fade duration"
+                            Accessible.name: Theme.t("settings.playback.transitionFadeDuration")
                         }
                         AppField {
                             objectName: "crossfadeSeconds"
@@ -368,9 +369,9 @@ Item {
                                 if (isFinite(value) && value >= 1.0 && value <= 8.0) app.setSetting("crossfadeMs", Math.round(value * 1000));
                                 else text = (Math.max(1000, app.settings.crossfadeMs || 3000) / 1000).toFixed(1);
                             }
-                            Accessible.name: "Song transition fade in seconds"
+                            Accessible.name: Theme.t("settings.playback.transitionFadeSeconds")
                         }
-                        Label { text: "s"; color: Theme.muted }
+                        Label { text: Theme.t("common.secondsShort"); color: Theme.muted }
                     }
                 }
             }
@@ -390,7 +391,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: 10
                         Label {
-                            text: "Discord Rich Presence"
+                            text: Theme.t("settings.discord.title")
                             color: Theme.text
                             font.pixelSize: 15
                             font.weight: Font.Medium
@@ -404,20 +405,20 @@ Item {
                     }
                     AppCheck {
                         objectName: "discordRpcEnabled"
-                        text: "Show currently playing song on Discord"
+                        text: Theme.t("settings.discord.enable")
                         checked: !!app.settings.discordRpcEnabled
                         onToggled: app.setSetting("discordRpcEnabled", checked)
                     }
                     AppCheck {
                         objectName: "discordRpcLookupCovers"
-                        text: "Look up cover art online for local songs"
+                        text: Theme.t("settings.discord.lookupCovers")
                         enabled: !!app.settings.discordRpcEnabled
                         checked: app.settings.discordRpcLookupCovers !== false
                         onToggled: app.setSetting("discordRpcLookupCovers", checked)
                     }
                     AppCheck {
                         objectName: "discordRpcUploadCovers"
-                        text: "Upload embedded cover for unmatched local songs"
+                        text: Theme.t("settings.discord.uploadCovers")
                         enabled: !!app.settings.discordRpcEnabled
                         checked: !!app.settings.discordRpcUploadCovers
                         onToggled: app.setSetting("discordRpcUploadCovers", checked)
@@ -426,7 +427,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: 10
                         FlatButton {
-                            text: "Refresh cover cache"
+                            text: Theme.t("settings.discord.refreshCache")
                             glyph: "rotate-ccw"
                             outlined: true
                             enabled: !!app.settings.discordRpcEnabled
@@ -434,7 +435,7 @@ Item {
                         }
                     }
                     Label {
-                        text: "Uses YouTube thumbnails when available, otherwise looks up public covers via iTunes/Deezer and caches them in the database. Optional upload sends resized embedded art to a temporary 72h host only when lookup finds no match."
+                        text: Theme.t("settings.discord.desc")
                         color: Theme.muted
                         font.pixelSize: 12
                         Layout.fillWidth: true
@@ -454,7 +455,7 @@ Item {
             property string repairStatus: ""
             Component.onDestruction: pane.modalActive = false
             Label {
-                text: "Library and storage"
+                text: Theme.t("settings.category.library")
                 color: Theme.text
                 font.pixelSize: 20
                 font.weight: Font.DemiBold
@@ -472,7 +473,7 @@ Item {
                     anchors.margins: 18
                     spacing: 12
                     Label {
-                        text: "Watched music folders"
+                        text: Theme.t("settings.library.folders")
                         color: Theme.text
                         font.pixelSize: 15
                         font.weight: Font.Medium
@@ -508,26 +509,26 @@ Item {
                                 anchors.bottomMargin: 6
                                 spacing: 4
                                 Label {
-                                    text: modelData.path + (modelData.available ? "" : " · Unavailable")
+                                    text: modelData.path + (modelData.available ? "" : " · " + Theme.t("common.unavailable"))
                                     color: Theme.text
                                     Layout.fillWidth: true
                                     elide: Text.ElideMiddle
                                 }
                                 FlatButton {
                                     glyph: "folder"
-                                    hint: "Locate moved music folder"
+                                    hint: Theme.t("settings.library.locateFolder")
                                     enabled: !app.libraryTools.busy
                                     onClicked: app.libraryTools.chooseFolder(modelData.id)
                                 }
                                 FlatButton {
                                     glyph: "trash-2"
-                                    hint: "Move all songs in this folder to Trash"
+                                    hint: Theme.t("settings.library.trashFolder")
                                     enabled: modelData.available && !library.scanning && !library.trashing && !app.sync.busy && !app.backup.busy
                                     onClicked: { storageSection.pendingClearFolder = modelData.path; clearFolderDialog.open(); }
                                 }
                                 FlatButton {
                                     glyph: "x"
-                                    hint: "Remove watched folder (keep files)"
+                                    hint: Theme.t("settings.library.removeWatchedFolder")
                                     onClicked: library.removeFolder(modelData.id)
                                 }
                             }
@@ -535,7 +536,7 @@ Item {
                     }
                     Label {
                         visible: library.folders.length === 0
-                        text: "No music folders added yet."
+                        text: Theme.t("settings.library.foldersEmpty")
                         color: Theme.muted
                         font.pixelSize: 12
                     }
@@ -543,7 +544,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: 10
                         FlatButton {
-                            text: "Add folder"
+                            text: Theme.t("settings.library.addFolder")
                             glyph: "folder"
                             outlined: true
                             onClicked: {
@@ -553,13 +554,13 @@ Item {
                             }
                         }
                         FlatButton {
-                            text: "Add files"
+                            text: Theme.t("settings.library.addFiles")
                             glyph: "plus"
                             outlined: true
                             onClicked: app.addFiles()
                         }
                         FlatButton {
-                            text: "Rescan"
+                            text: Theme.t("settings.library.rescan")
                             glyph: "rotate-ccw"
                             outlined: true
                             enabled: !library.scanning
@@ -581,7 +582,7 @@ Item {
                     anchors.margins: 18
                     spacing: 12
                     Label {
-                        text: "Download folder"
+                        text: Theme.t("settings.library.downloadFolder")
                         color: Theme.text
                         font.pixelSize: 15
                         font.weight: Font.Medium
@@ -594,7 +595,7 @@ Item {
                         font.pixelSize: 12
                     }
                     Label {
-                        text: "Audio files and a portable SQLite database copy (.sillyplayer-library-*.sqlite3) are kept in this folder so your playlists, likes, listening history and settings can be recovered."
+                        text: Theme.t("settings.library.downloadFolderDesc")
                         color: Theme.muted
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
@@ -602,8 +603,8 @@ Item {
                     }
                     Label {
                         text: app.recovery.lastSaved > 0
-                            ? ("Database last saved: " + Qt.formatDateTime(new Date(app.recovery.lastSaved), Qt.DefaultLocaleShortDate))
-                            : "Database not saved to folder yet"
+                            ? Theme.t("settings.library.dbLastSaved", {date: Qt.formatDateTime(new Date(app.recovery.lastSaved), Qt.DefaultLocaleShortDate)})
+                            : Theme.t("settings.library.dbNotSaved")
                         color: Theme.muted
                         font.pixelSize: 12
                         Layout.fillWidth: true
@@ -620,7 +621,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: 10
                         FlatButton {
-                            text: "Change folder"
+                            text: Theme.t("settings.library.changeFolder")
                             glyph: "folder"
                             outlined: true
                             onClicked: {
@@ -630,14 +631,14 @@ Item {
                             }
                         }
                         FlatButton {
-                            text: app.recovery.saving ? "Saving database…" : "Save database now"
+                            text: app.recovery.saving ? Theme.t("settings.library.savingDb") : Theme.t("settings.library.saveDbNow")
                             glyph: "download"
                             outlined: true
                             enabled: !!app.settings.musicDir && !app.recovery.saving && !library.scanning && !app.backup.busy
                             onClicked: app.recovery.saveNow(false)
                         }
                         FlatButton {
-                            text: "Clear folder"
+                            text: Theme.t("settings.library.clearFolder")
                             glyph: "trash-2"
                             outlined: true
                             danger: true
@@ -668,7 +669,7 @@ Item {
                     anchors.margins: 18
                     spacing: 12
                     Label {
-                        text: "Library tools"
+                        text: Theme.t("settings.library.tools")
                         color: Theme.text
                         font.pixelSize: 15
                         font.weight: Font.Medium
@@ -676,10 +677,10 @@ Item {
                     Flow {
                         Layout.fillWidth: true
                         spacing: 10
-                        FlatButton { text: "Find missing files"; glyph: "folder"; outlined: true; enabled: !app.libraryTools.busy; onClicked: app.libraryTools.findMissing() }
-                        FlatButton { text: "Find exact duplicates"; glyph: "list-checks"; outlined: true; enabled: !app.libraryTools.busy; onClicked: app.libraryTools.findDuplicates() }
+                        FlatButton { text: Theme.t("settings.library.findMissing"); glyph: "folder"; outlined: true; enabled: !app.libraryTools.busy; onClicked: app.libraryTools.findMissing() }
+                        FlatButton { text: Theme.t("settings.library.findDuplicates"); glyph: "list-checks"; outlined: true; enabled: !app.libraryTools.busy; onClicked: app.libraryTools.findDuplicates() }
                         FlatButton {
-                            text: "Repair downloaded songs"
+                            text: Theme.t("settings.library.repairDownloads")
                             glyph: "rotate-ccw"
                             outlined: true
                             enabled: !library.scanning && !library.trashing && !app.sync.busy && !app.backup.busy
@@ -690,7 +691,7 @@ Item {
                         }
                         FlatButton {
                             objectName: "reinstateFolderBtn"
-                            text: "Reinstate folder"
+                            text: Theme.t("settings.library.reinstateFolder")
                             glyph: "folder"
                             outlined: true
                             enabled: !library.scanning && !library.trashing && !app.sync.busy && !app.backup.busy
@@ -702,7 +703,7 @@ Item {
                                 }
                             }
                         }
-                        FlatButton { text: "Open system Trash"; glyph: "trash-2"; outlined: true; onClicked: app.openTrash() }
+                        FlatButton { text: Theme.t("settings.library.openSystemTrash"); glyph: "trash-2"; outlined: true; onClicked: app.openTrash() }
                     }
                     Label {
                         visible: !!storageSection.repairStatus
@@ -727,19 +728,19 @@ Item {
                     anchors.margins: 18
                     spacing: 10
                     Label {
-                        text: "Playlists"
+                        text: Theme.t("settings.library.playlists")
                         color: Theme.text
                         font.pixelSize: 15
                         font.weight: Font.Medium
                     }
                     AppCheck {
                         objectName: "allowPlaylistDuplicates"
-                        text: "Allow duplicate songs in playlists"
+                        text: Theme.t("settings.library.allowDuplicates")
                         checked: !!app.settings.allowPlaylistDuplicates
                         onToggled: app.setSetting("allowPlaylistDuplicates", checked)
                     }
                     Label {
-                        text: "Off by default. When off, adding songs skips entries already in the playlist while keeping existing duplicates intact."
+                        text: Theme.t("settings.library.allowDuplicatesDesc")
                         color: Theme.muted
                         font.pixelSize: 12
                         Layout.fillWidth: true
@@ -751,7 +752,7 @@ Item {
                 id: clearFolderDialog
                 anchors.centerIn: Overlay.overlay
                 width: Math.min(pane.width - 40, 460)
-                title: "Clear music folder?"
+                title: Theme.t("settings.library.clearFolderTitle")
                 standardButtons: Dialog.Cancel
                 onOpenedChanged: pane.modalActive = opened
                 ColumnLayout {
@@ -764,13 +765,13 @@ Item {
                         Layout.fillWidth: true
                     }
                     Label {
-                        text: "All audio files inside this folder will be moved to the system Trash and their songs removed from the library."
+                        text: Theme.t("settings.library.clearFolderDesc")
                         color: Theme.muted
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
                     FlatButton {
-                        text: "Move all songs to Trash"
+                        text: Theme.t("settings.library.moveSongsToTrash")
                         glyph: "trash-2"
                         outlined: true
                         danger: true
@@ -818,7 +819,7 @@ Item {
             property string resetStatus: ""
             Component.onDestruction: pane.modalActive = false
             Label {
-                text: "About"
+                text: Theme.t("settings.category.about")
                 color: Theme.text
                 font.pixelSize: 20
                 font.weight: Font.DemiBold
@@ -836,20 +837,20 @@ Item {
                     anchors.margins: 18
                     spacing: 12
                     Label {
-                        text: "Updates"
+                        text: Theme.t("update.title")
                         color: Theme.text
                         font.pixelSize: 15
                         font.weight: Font.Medium
                     }
                     Label {
-                        text: "Checks GitHub releases for newer versions. Updates are never downloaded automatically."
+                        text: Theme.t("update.desc")
                         color: Theme.muted
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
                     AppCheck {
-                        text: "Notify about updates"
+                        text: Theme.t("update.notify")
                         checked: app.settings.updateNotifications !== false
                         onToggled: app.setSetting("updateNotifications", checked)
                     }
@@ -857,7 +858,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: 10
                         FlatButton {
-                            text: app.updateInfo.checking ? "Checking…" : "Check for updates"
+                            text: app.updateInfo.checking ? Theme.t("update.checking") : Theme.t("update.check")
                             glyph: "rotate-ccw"
                             outlined: true
                             enabled: !app.updateInfo.checking
@@ -865,7 +866,7 @@ Item {
                         }
                         FlatButton {
                             visible: !!app.updateInfo.available
-                            text: "View v" + (app.updateInfo.version || "")
+                            text: Theme.t("update.viewVersion", {version: app.updateInfo.version || ""})
                             glyph: "external-link"
                             primary: true
                             onClicked: app.openReleasePage()
@@ -898,7 +899,6 @@ Item {
                         spacing: 18
                         Image {
                             source: "qrc:/assets/brand/silly-cat.png"
-                            sourceSize: Qt.size(256, 256)
                             smooth: true
                             mipmap: true
                             Layout.preferredWidth: 80
@@ -920,7 +920,7 @@ Item {
                                 font.pixelSize: 13
                             }
                             Label {
-                                text: "Version " + Qt.application.version
+                                text: Theme.t("settings.about.version", {version: Qt.application.version})
                                 color: Theme.muted
                                 font.pixelSize: 12
                             }
@@ -929,7 +929,7 @@ Item {
                     Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.separator }
                     AppCheck {
                         objectName: "developerModeEnabled"
-                        text: "Developer mode"
+                        text: Theme.t("settings.about.developerMode")
                         checked: !!app.settings.developerMode
                         onToggled: app.setSetting("developerMode", checked)
                     }
@@ -937,7 +937,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: 10
                         FlatButton {
-                            text: "Exit SillyPlayer"
+                            text: Theme.t("settings.about.exit")
                             glyph: "x"
                             outlined: true
                             danger: true
@@ -960,13 +960,13 @@ Item {
                     anchors.margins: 18
                     spacing: 12
                     Label {
-                        text: "Developer tools"
+                        text: Theme.t("settings.about.devTools")
                         color: Theme.text
                         font.pixelSize: 15
                         font.weight: Font.Medium
                     }
                     Label {
-                        text: "Reset only this computer's local library records. Audio files on disk and paired phones are kept."
+                        text: Theme.t("settings.about.resetDesktopDesc")
                         color: Theme.muted
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
@@ -974,7 +974,7 @@ Item {
                     }
                     FlatButton {
                         objectName: "resetDesktopLibraryButton"
-                        text: "Reset desktop library"
+                        text: Theme.t("settings.about.resetDesktop")
                         glyph: "trash-2"
                         outlined: true
                         danger: true
@@ -1000,14 +1000,14 @@ Item {
                 objectName: "resetDesktopLibraryDialog"
                 anchors.centerIn: Overlay.overlay
                 width: Math.min(pane.width - 40, 460)
-                title: "Reset desktop library?"
+                title: Theme.t("settings.about.resetDesktopTitle")
                 standardButtons: Dialog.Cancel
                 onOpenedChanged: pane.modalActive = opened
                 ColumnLayout {
                     width: parent.width
                     spacing: 12
                     Label {
-                        text: "Removes songs, playlists, likes, listening and download history, watched folders, and the playback queue from this computer. Original audio files on disk are kept, and paired phones stay paired with reset sync cursors."
+                        text: Theme.t("settings.about.resetDesktopConfirmDesc")
                         color: Theme.muted
                         font.pixelSize: 12
                         wrapMode: Text.WordWrap
@@ -1015,16 +1015,16 @@ Item {
                     }
                     AppCheck {
                         id: resetRemoveCache
-                        text: "Also delete cached artwork and synced files"
+                        text: Theme.t("settings.about.resetDesktopCache")
                         checked: false
                     }
                     AppField {
                         id: resetConfirmField
-                        placeholderText: "Type RESET"
+                        placeholderText: Theme.t("settings.about.typeReset")
                         Layout.fillWidth: true
                     }
                     FlatButton {
-                        text: "Reset desktop library"
+                        text: Theme.t("settings.about.resetDesktop")
                         glyph: "trash-2"
                         danger: true
                         primary: true

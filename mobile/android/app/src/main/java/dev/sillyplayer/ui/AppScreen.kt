@@ -157,13 +157,13 @@ fun AppScreen(g: Graph, pickers: Pickers) {
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        "SillyPlayer v${update.latestVersion} is available",
+                                        tr("update.available", "version" to update.latestVersion),
                                         Modifier.weight(1f),
                                         fontSize = 12.sp,
                                         color = MaterialTheme.colorScheme.onSurface,
                                     )
-                                    Action("View", "external-link") { g.updates.openReleasePage() }
-                                    IconAction("x", "Dismiss") { updateBannerDismissed = true }
+                                    Action(tr("update.viewRelease"), "external-link") { g.updates.openReleasePage() }
+                                    IconAction("x", tr("common.dismiss")) { updateBannerDismissed = true }
                                 }
                             }
                         }
@@ -254,7 +254,7 @@ fun AppScreen(g: Graph, pickers: Pickers) {
                                         StatisticsScreen(
                                             g,
                                             onPlay = { t, list ->
-                                                engine?.playTrack(t, list, "Most played")
+                                                engine?.playTrack(t, list, "Most Played")
                                             },
                                         )
                                     "Settings" -> SettingsScreen(g, pickers)

@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import dev.sillyplayer.data.tr
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -40,13 +41,11 @@ fun PermissionNotice(pickers: Pickers, compact: Boolean = false) {
         onDispose { owner.lifecycle.removeObserver(observer) }
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = if (compact) 12.dp else 0.dp)) {
-        Hint(
-            "Allow folder access to save songs. Allow notifications for playback and download controls. Camera access is optional, only for scanning QR codes; you can paste a pairing link instead."
-        )
+        Hint(tr("permissions.notice"))
         FlowRow {
-            if (!compact) Action("Choose audio folder", "folder") { pickers.folder("destination") }
+            if (!compact) Action(tr("permissions.chooseAudioFolder"), "folder") { pickers.folder("destination") }
             Action(
-                if (notifications) "Notification settings" else "Allow notifications",
+                if (notifications) tr("permissions.notificationSettings") else tr("permissions.allowNotifications"),
                 "settings",
             ) {
                 if (
@@ -66,6 +65,6 @@ fun PermissionNotice(pickers: Pickers, compact: Boolean = false) {
             }
         }
         if (!compact)
-            Hint(if (notifications) "Notifications enabled" else "Notifications not allowed")
+            Hint(if (notifications) tr("permissions.notificationsEnabled") else tr("permissions.notificationsOff"))
     }
 }

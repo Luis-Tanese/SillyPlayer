@@ -1678,7 +1678,7 @@ class LibraryRepository(private val g: Graph) {
     }
 
     suspend fun reinstateFolder(treeUri: Uri): String {
-        if (g.resetting.value) return "Wait for library reset to finish first"
+        if (g.resetting.value) return "Wait for the current task to finish"
         val folder = DocumentFile.fromTreeUri(g.context, treeUri)
             ?: return "Could not open the selected folder"
         if (!folder.canRead()) return "Selected folder is not readable"

@@ -275,19 +275,25 @@ Item {
                     id: musicNavigation
                     spacing: 6
                     Repeater {
-                        model: ["Songs", "Playlists", "Artists", "Albums", "Folders"]
+                        model: [
+                            { id: "Songs", key: "music.tab.songs" },
+                            { id: "Playlists", key: "music.tab.playlists" },
+                            { id: "Artists", key: "music.tab.artists" },
+                            { id: "Albums", key: "music.tab.albums" },
+                            { id: "Folders", key: "music.tab.folders" }
+                        ]
                         FlatButton {
-                            required property string modelData
-                            text: modelData
-                            objectName: "musicNav-" + modelData
+                            required property var modelData
+                            text: Theme.t(modelData.key)
+                            objectName: "musicNav-" + modelData.id
                             navigation: true
                             leftPadding: pane.width < 440 ? 8 : 13
                             rightPadding: leftPadding
-                            checked: pane.tab === modelData
+                            checked: pane.tab === modelData.id
                             onClicked: {
-                                pane.tab = modelData;
+                                pane.tab = modelData.id;
                                 pane.collectionId = "";
-                                if (modelData === "Folders") pane.folderPath = "";
+                                if (modelData.id === "Folders") pane.folderPath = "";
                                 filter.text = "";
                             }
                         }
@@ -296,7 +302,7 @@ Item {
             }
             FlatButton {
                 glyph: "folder"
-                hint: "Add music folder"
+                hint: Theme.t("music.addFolder")
                 onClicked: {
                     let path = app.chooseFolder();
                     if (path)
@@ -308,12 +314,12 @@ Item {
             visible: pane.tab === "Albums" && !pane.collectionId
             spacing: 8
             FlatButton {
-                text: "Generated"
+                text: Theme.t("music.albums.generated")
                 checked: pane.albumView === "Generated"
                 onClicked: pane.albumView = "Generated"
             }
             FlatButton {
-                text: "Custom"
+                text: Theme.t("music.albums.custom")
                 checked: pane.albumView === "Custom"
                 onClicked: pane.albumView = "Custom"
             }
@@ -324,7 +330,7 @@ Item {
             spacing: 8
             FlatButton {
                 glyph: "arrow-left"
-                hint: "Back to collections"
+                hint: Theme.t("common.back")
                 onClicked: pane.collectionId = ""
             }
             Label {
@@ -336,22 +342,22 @@ Item {
             }
             FlatButton {
                 glyph: "pin"
-                hint: pane.selectedCollection.pinned ? "Unpin" : "Pin to top"
+                hint: pane.selectedCollection.pinned ? Theme.t("music.unpin") : Theme.t("music.pinToTop")
                 visible: pane.selectedCollection.kind === "playlist" || pane.selectedCollection.kind === "artist"
                 checked: !!pane.selectedCollection.pinned
                 onClicked: app.togglePin(pane.selectedCollection.kind, pane.selectedCollection.id)
             }
             FlatButton {
-                glyph: "plus"; hint: "Add songs"; visible: pane.editable
+                glyph: "plus"; hint: Theme.t("music.addSongs"); visible: pane.editable
                 onClicked: shell.addSongs(pane.collectionId)
             }
             FlatButton {
-                glyph: pane.editMode ? "check" : "pencil"; hint: pane.editMode ? "Finish editing" : "Edit tracks"
+                glyph: pane.editMode ? "check" : "pencil"; hint: pane.editMode ? Theme.t("common.done") : Theme.t("music.reorderSongs")
                 visible: pane.editable; checked: pane.editMode
                 onClicked: pane.editMode = !pane.editMode
             }
             FlatButton {
-                glyph: "download"; hint: "Export playlist (.m3u8)"
+                glyph: "download"; hint: Theme.t("music.exportPlaylist")
                 visible: !!pane.collectionId && pane.orderedTracks.length > 0
                 onClicked: {
                     const res = app.exportPlaylistM3u(pane.collectionId);
@@ -359,7 +365,7 @@ Item {
                 }
             }
             FlatButton {
-                glyph: "ellipsis"; hint: "Playlist options"; visible: pane.editable
+                glyph: "ellipsis"; hint: Theme.t("music.playlistOptions"); visible: pane.editable
                 onClicked: shell.collectionMenu(pane.selectedCollection, this)
             }
         }
@@ -370,12 +376,12 @@ Item {
             FlatButton {
                 id: selectToggle
                 objectName: "selectSongs"
-                text: pane.selectionMode ? "Done" : "Select songs"
+                text: pane.selectionMode ? Theme.t("common.done") : Theme.t("music.select")
                 glyph: pane.selectionMode ? "check" : "list-checks"
                 outlined: true
                 Layout.preferredHeight: 42
                 Layout.alignment: Qt.AlignVCenter
-                hint: pane.selectionMode ? "Finish selecting songs" : "Select songs for bulk actions. Ctrl-click toggles a song; Shift-click selects a range."
+                hint: pane.selectionMode ? Theme.t("music.exitSelection") : Theme.t("music.selectSongs")
                 checked: pane.selectionMode
                 onClicked: { if (pane.selectionMode) pane.clearSelection(); else { pane.selectionMode = true; pane.cancelReorder(); songs.forceActiveFocus(); } }
             }
@@ -387,7 +393,7 @@ Item {
                 Layout.fillWidth: true
                 Layout.preferredHeight: 42
                 Layout.alignment: Qt.AlignVCenter
-                placeholderText: pane.collectionId ? (pane.editable || pane.collectionId === "liked" || pane.collectionId === "recent" ? "Search this playlist" : "Search this collection") : "Search your music"
+                placeholderText: pane.collectionId ? (pane.editable || pane.collectionId === "liked" || pane.collectionId === "recent" ? Theme.t("music.search.playlist") : Theme.t("music.search.collection")) : Theme.t("music.search.songs")
                 selectByMouse: true
             }
             AppCombo {
@@ -399,7 +405,7 @@ Item {
                     pane.songSortIndex = idx;
                     pane.songSortAsc = (idx === 1 || idx === 2);
                 }
-                model: ["Recently added", "Title", "Artist", "Duration"]
+                model: [Theme.t("music.sort.recentlyAdded"), Theme.t("music.sort.title"), Theme.t("music.sort.artist"), Theme.t("music.sort.duration")]
                 Layout.minimumWidth: 156
                 Layout.preferredWidth: 168
                 Layout.preferredHeight: 42
@@ -414,9 +420,7 @@ Item {
                 Layout.preferredHeight: 42
                 Layout.alignment: Qt.AlignVCenter
                 glyph: pane.songSortAsc ? "arrow-up" : "arrow-down"
-                hint: pane.songSortAsc
-                    ? (["Oldest first", "Title A–Z", "Artist A–Z", "Shortest first"][pane.songSortIndex] + " (click to reverse)")
-                    : (["Newest first", "Title Z–A", "Artist Z–A", "Longest first"][pane.songSortIndex] + " (click to reverse)")
+                hint: pane.songSortAsc ? Theme.t("common.ascending") : Theme.t("common.descending")
                 onClicked: pane.songSortAsc = !pane.songSortAsc
             }
             AppCombo {
@@ -429,7 +433,9 @@ Item {
                     pane.collectionSortIndex = idx;
                     pane.collectionSortAsc = (idx !== 1);
                 }
-                model: pane.editable ? ["Playlist order", "Recently added", "Title", "Artist", "Duration"] : ["Default order", "Recently added", "Title", "Artist", "Duration"]
+                model: pane.editable
+                    ? [Theme.t("music.sort.playlistOrder"), Theme.t("music.sort.recentlyAdded"), Theme.t("music.sort.title"), Theme.t("music.sort.artist"), Theme.t("music.sort.duration")]
+                    : [Theme.t("music.sort.defaultOrder"), Theme.t("music.sort.recentlyAdded"), Theme.t("music.sort.title"), Theme.t("music.sort.artist"), Theme.t("music.sort.duration")]
                 Layout.minimumWidth: 156
                 Layout.preferredWidth: 168
                 Layout.preferredHeight: 42
@@ -444,9 +450,7 @@ Item {
                 Layout.preferredHeight: 42
                 Layout.alignment: Qt.AlignVCenter
                 glyph: pane.collectionSortAsc ? "arrow-up" : "arrow-down"
-                hint: pane.collectionSortAsc
-                    ? ([(pane.editable ? "Playlist order" : "Default order"), "Oldest first", "Title A–Z", "Artist A–Z", "Shortest first"][pane.collectionSortIndex] + " (click to reverse)")
-                    : ([(pane.editable ? "Playlist order reversed" : "Reversed"), "Newest first", "Title Z–A", "Artist Z–A", "Longest first"][pane.collectionSortIndex] + " (click to reverse)")
+                hint: pane.collectionSortAsc ? Theme.t("common.ascending") : Theme.t("common.descending")
                 onClicked: pane.collectionSortAsc = !pane.collectionSortAsc
             }
         }
@@ -458,7 +462,7 @@ Item {
                 id: collectionFilter
                 objectName: "playlistSearch"
                 search: true
-                placeholderText: pane.tab === "Playlists" ? "Find a playlist" : pane.tab === "Artists" ? "Find an artist" : "Find an album"
+                placeholderText: pane.tab === "Playlists" ? Theme.t("music.search.playlists") : pane.tab === "Artists" ? Theme.t("music.search.artists") : Theme.t("music.search.albums")
                 Layout.fillWidth: true
                 Layout.preferredHeight: 42
                 Layout.alignment: Qt.AlignVCenter
@@ -467,7 +471,7 @@ Item {
                 id: playlistTabSortCombo
                 objectName: "playlistTabSort"
                 visible: pane.tab === "Playlists"
-                model: ["Default order", "Name", "Songs", "Duration", "Recently updated"]
+                model: [Theme.t("music.sort.defaultOrder"), Theme.t("music.sort.name"), Theme.t("music.sort.songs"), Theme.t("music.sort.duration"), Theme.t("music.sort.recentlyUpdated")]
                 currentIndex: pane.playlistTabSortIndex
                 Layout.minimumWidth: 148
                 Layout.preferredWidth: 162
@@ -486,15 +490,13 @@ Item {
                 Layout.preferredHeight: 42
                 Layout.alignment: Qt.AlignVCenter
                 glyph: pane.playlistTabSortAsc ? "arrow-up" : "arrow-down"
-                hint: pane.playlistTabSortAsc
-                    ? (["Default order", "Name A–Z", "Fewest songs first", "Shortest first", "Oldest updated first"][pane.playlistTabSortIndex] + " (click to reverse)")
-                    : (["Reverse default order", "Name Z–A", "Most songs first", "Longest first", "Recently updated first"][pane.playlistTabSortIndex] + " (click to reverse)")
+                hint: pane.playlistTabSortAsc ? Theme.t("common.ascending") : Theme.t("common.descending")
                 onClicked: pane.playlistTabSortAsc = !pane.playlistTabSortAsc
             }
             AppCombo {
                 id: artistSortCombo
                 visible: pane.tab === "Artists"
-                model: ["Name", "Songs"]
+                model: [Theme.t("music.sort.name"), Theme.t("music.sort.songs")]
                 currentIndex: pane.artistSortIndex
                 Layout.minimumWidth: 112
                 Layout.preferredWidth: 122
@@ -513,9 +515,7 @@ Item {
                 Layout.preferredHeight: 42
                 Layout.alignment: Qt.AlignVCenter
                 glyph: pane.artistSortAsc ? "arrow-up" : "arrow-down"
-                hint: pane.artistSortAsc
-                    ? (pane.artistSortIndex === 1 ? "Fewest songs first (click to reverse)" : "Name A–Z (click to reverse)")
-                    : (pane.artistSortIndex === 1 ? "Most songs first (click to reverse)" : "Name Z–A (click to reverse)")
+                hint: pane.artistSortAsc ? Theme.t("common.ascending") : Theme.t("common.descending")
                 onClicked: pane.artistSortAsc = !pane.artistSortAsc
             }
         }
@@ -530,7 +530,7 @@ Item {
                 spacing: 6
                 FlatButton {
                     glyph: "arrow-left"
-                    hint: "Up one folder"
+                    hint: Theme.t("music.folders.up")
                     onClicked: { pane.folderPath = pane.folderData.parentPath || ""; folderFilter.text = ""; }
                 }
                 Flickable {
@@ -571,14 +571,14 @@ Item {
                     }
                 }
                 FlatButton {
-                    text: "Play all"
+                    text: Theme.t("music.playAll")
                     glyph: "play"
                     outlined: true
                     visible: (pane.folderData.allTracks || []).length > 0
                     onClicked: {
                         const list = pane.folderData.allTracks || [];
                         if (list.length > 0)
-                            app.playTrack(list[0].id, list, "Folder: " + (pane.folderData.name || "Folders"), "folder:" + pane.folderPath);
+                            app.playTrack(list[0].id, list, Theme.t("music.folders.source", {name: pane.folderData.name || Theme.t("music.tab.folders")}), "folder:" + pane.folderPath);
                     }
                 }
             }
@@ -586,7 +586,7 @@ Item {
                 id: folderFilter
                 objectName: "folderSearch"
                 search: true
-                placeholderText: pane.folderPath ? "Filter this folder" : "Filter music folders"
+                placeholderText: pane.folderPath ? Theme.t("music.search.filterFolder") : Theme.t("music.search.filterFolders")
                 Layout.fillWidth: true
                 Layout.preferredHeight: 42
             }
@@ -611,8 +611,8 @@ Item {
                             width: parent.width
                             title: modelData.name
                             subtitle: (modelData.subfolderCount > 0
-                                ? modelData.subfolderCount + (modelData.subfolderCount === 1 ? " folder · " : " folders · ")
-                                : "") + modelData.trackCount + (modelData.trackCount === 1 ? " song" : " songs")
+                                ? Theme.t(modelData.subfolderCount === 1 ? "common.folders.one" : "common.folders.other", {count: modelData.subfolderCount}) + " · "
+                                : "") + Theme.t(modelData.trackCount === 1 ? "common.songs.one" : "common.songs.other", {count: modelData.trackCount})
                             glyph: "folder"
                             onClicked: { pane.folderPath = modelData.path; folderFilter.text = ""; folderList.contentY = 0; }
                         }
@@ -624,7 +624,7 @@ Item {
                     track: record
                     shell: pane.shell
                     sourceTracks: pane.filteredFolderTracks
-                    sourceName: "Folder: " + (pane.folderData.name || "Folders")
+                    sourceName: Theme.t("music.folders.source", {name: pane.folderData.name || Theme.t("music.tab.folders")})
                     sourceId: "folder:" + pane.folderPath
                 }
                 Label {
@@ -633,7 +633,7 @@ Item {
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
                     visible: pane.filteredSubfolders.length === 0 && pane.filteredFolderTracks.length === 0
-                    text: folderFilter.text ? "No matching folders or songs" : "No folders yet.\nAdd a music folder to browse by directory."
+                    text: folderFilter.text ? Theme.t("music.folders.noMatch") : Theme.t("music.folders.empty")
                     color: Theme.muted
                     lineHeight: 1.5
                 }
@@ -648,28 +648,28 @@ Item {
                 id: bulkFlow
                 width: parent.width
                 spacing: 4
-                Label { text: pane.selectedCount + " selected"; color: Theme.muted; height: 36; verticalAlignment: Text.AlignVCenter; rightPadding: 8 }
-                FlatButton { objectName: "selectAllSongs"; text: pane.allSelected ? "Deselect all" : "Select all"; enabled: pane.visibleTracks.length > 0; onClicked: pane.toggleAll() }
-                FlatButton { objectName: "bulkAddPlaylist"; text: "Add to Playlist"; glyph: "list-music"; enabled: pane.selectedCount > 0; onClicked: pane.bulkAction("playlist") }
-                FlatButton { objectName: "bulkPlayNext"; text: "Play Next"; glyph: "skip-forward"; enabled: pane.selectedCount > 0; onClicked: pane.bulkAction("next") }
-                FlatButton { objectName: "bulkAddQueue"; text: "Add to Queue"; glyph: "list-music"; enabled: pane.selectedCount > 0; onClicked: pane.bulkAction("queue") }
-                FlatButton { objectName: "bulkEditTags"; text: "Edit tags"; glyph: "pencil"; enabled: pane.selectedCount > 0 && !library.scanning && !library.trashing; onClicked: pane.bulkAction("editTags") }
-                FlatButton { objectName: "bulkCleanTitles"; text: "Clean titles"; glyph: "check"; enabled: pane.selectedCount > 0 && !library.scanning && !library.trashing; onClicked: pane.bulkAction("cleanTitles") }
+                Label { text: Theme.t("common.selectedCount", {count: pane.selectedCount}); color: Theme.muted; height: 36; verticalAlignment: Text.AlignVCenter; rightPadding: 8 }
+                FlatButton { objectName: "selectAllSongs"; text: pane.allSelected ? Theme.t("common.deselectAll") : Theme.t("common.selectAll"); enabled: pane.visibleTracks.length > 0; onClicked: pane.toggleAll() }
+                FlatButton { objectName: "bulkAddPlaylist"; text: Theme.t("music.bulk.addToPlaylist"); glyph: "list-music"; enabled: pane.selectedCount > 0; onClicked: pane.bulkAction("playlist") }
+                FlatButton { objectName: "bulkPlayNext"; text: Theme.t("music.bulk.playNext"); glyph: "skip-forward"; enabled: pane.selectedCount > 0; onClicked: pane.bulkAction("next") }
+                FlatButton { objectName: "bulkAddQueue"; text: Theme.t("music.bulk.addToQueue"); glyph: "list-music"; enabled: pane.selectedCount > 0; onClicked: pane.bulkAction("queue") }
+                FlatButton { objectName: "bulkEditTags"; text: Theme.t("music.bulk.editTags"); glyph: "pencil"; enabled: pane.selectedCount > 0 && !library.scanning && !library.trashing; onClicked: pane.bulkAction("editTags") }
+                FlatButton { objectName: "bulkCleanTitles"; text: Theme.t("music.bulk.cleanTitles"); glyph: "check"; enabled: pane.selectedCount > 0 && !library.scanning && !library.trashing; onClicked: pane.bulkAction("cleanTitles") }
                 FlatButton {
                     objectName: "bulkRemoveCollection"
-                    text: pane.collectionId === "liked" ? "Remove from Liked Songs" : "Remove from collection"
+                    text: pane.collectionId === "liked" ? Theme.t("player.likeRemove") : Theme.t("music.bulk.removeFromCollection")
                     glyph: "x"; visible: pane.editable || pane.collectionId === "liked"
                     enabled: pane.selectedCount > 0; onClicked: pane.bulkAction("remove")
                 }
-                FlatButton { text: "Remove from library"; enabled: pane.selectedCount > 0 && !library.scanning && !library.trashing; onClicked: pane.bulkAction("library") }
-                FlatButton { objectName: "bulkTrash"; text: "Move selected to Trash"; glyph: "trash-2"; enabled: pane.selectedCount > 0 && !library.trashing && !app.backup.busy; onClicked: pane.bulkAction("trash") }
+                FlatButton { text: Theme.t("music.bulk.removeFromLibrary"); enabled: pane.selectedCount > 0 && !library.scanning && !library.trashing; onClicked: pane.bulkAction("library") }
+                FlatButton { objectName: "bulkTrash"; text: Theme.t("music.bulk.moveToTrash"); glyph: "trash-2"; enabled: pane.selectedCount > 0 && !library.trashing && !app.backup.busy; onClicked: pane.bulkAction("trash") }
             }
         }
         RowLayout {
             visible: !!pane.resultMessage
             Layout.fillWidth: true
             Label { text: pane.resultMessage; color: Theme.muted; wrapMode: Text.Wrap; Layout.fillWidth: true; font.pixelSize: 12 }
-            FlatButton { glyph: "x"; hint: "Dismiss"; onClicked: pane.resultMessage = "" }
+            FlatButton { glyph: "x"; hint: Theme.t("common.dismiss"); onClicked: pane.resultMessage = "" }
         }
         ListView {
             id: songs
@@ -710,7 +710,7 @@ Item {
                     glyph: "grip-vertical"
                     visible: pane.editMode && pane.editable
                     enabled: !filter.text && !pane.selectionMode && pane.collectionSortIndex === 0 && pane.collectionSortAsc
-                    hint: filter.text ? "Clear search to reorder" : pane.selectionMode ? "Finish selection to reorder" : (pane.collectionSortIndex !== 0 || !pane.collectionSortAsc) ? "Switch to Playlist order (ascending) to reorder" : "Drag to reorder"
+                    hint: filter.text ? Theme.t("music.reorder.clearSearch") : pane.selectionMode ? Theme.t("music.reorder.finishSelection") : (pane.collectionSortIndex !== 0 || !pane.collectionSortAsc) ? Theme.t("music.reorder.switchOrder") : Theme.t("common.dragToReorder")
                     checked: pane.dragMember === memberRow.record.memberId
                     MouseArea {
                         anchors.fill: parent
@@ -751,7 +751,7 @@ Item {
                 }
                 FlatButton {
                     objectName: "removeMember-" + memberRow.index
-                    glyph: "x"; hint: "Remove this entry"; visible: pane.editMode && pane.editable && !pane.selectionMode
+                    glyph: "x"; hint: Theme.t("music.removeEntry"); visible: pane.editMode && pane.editable && !pane.selectionMode
                     onClicked: app.removeMember(pane.collectionId, memberRow.record.memberId)
                 }
             }
@@ -761,7 +761,7 @@ Item {
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.WordWrap
                 visible: songs.count === 0
-                text: filter.text ? "No matching songs" : library.scanning ? "Reading your music…" : library.trackCount ? "No songs here yet" : "Bring your music along.\nAdd a folder to get started."
+                text: filter.text ? Theme.t("music.empty.noMatchSongs") : library.scanning ? Theme.t("music.empty.scanning") : library.trackCount ? Theme.t("music.empty.noneHere") : Theme.t("music.empty.welcome")
                 color: Theme.muted
                 lineHeight: 1.5
             }
@@ -788,7 +788,7 @@ Item {
                         required property var modelData
                         width: collections.width
                         title: modelData.name
-                        subtitle: (modelData.owner ? modelData.owner + " · " : "") + modelData.count + (modelData.count === 1 ? " song" : " songs")
+                        subtitle: (modelData.owner ? modelData.owner + " · " : "") + Theme.t(modelData.count === 1 ? "common.songs.one" : "common.songs.other", {count: modelData.count})
                         cover: modelData.cover || ""
                         pinned: true
                         actions: true
@@ -798,7 +798,7 @@ Item {
                 }
                 CollectionRow {
                     width: parent.width
-                    title: pane.tab === "Playlists" ? "New Playlist" : "New Custom Album"
+                    title: pane.tab === "Playlists" ? Theme.t("music.newPlaylist") : Theme.t("music.newAlbum")
                     glyph: "plus"
                     visible: pane.tab === "Playlists" || (pane.tab === "Albums" && pane.albumView === "Custom")
                     height: visible ? 68 : 0
@@ -807,8 +807,8 @@ Item {
                 CollectionRow {
                     objectName: "importPlaylistRow"
                     width: parent.width
-                    title: "Import Playlist (.m3u / .m3u8)"
-                    subtitle: "Match songs from your library"
+                    title: Theme.t("music.importPlaylist")
+                    subtitle: Theme.t("music.importPlaylist.desc")
                     glyph: "download"
                     visible: pane.tab === "Playlists" && !collectionFilter.text
                     height: visible ? 68 : 0
@@ -819,30 +819,30 @@ Item {
                 }
                 CollectionRow {
                     width: parent.width
-                    title: "Liked Songs"; subtitle: pane.likedCount + " songs"; cover: library.likedCover; glyph: "heart"
-                    visible: pane.tab === "Playlists" && "liked songs".includes(collectionFilter.text.toLowerCase()); height: visible ? 68 : 0
-                    onClicked: { pane.collectionId = "liked"; pane.collectionName = "Liked Songs"; }
+                    title: Theme.t("music.likedSongs"); subtitle: Theme.t(pane.likedCount === 1 ? "common.songs.one" : "common.songs.other", {count: pane.likedCount}); cover: library.likedCover; glyph: "heart"
+                    visible: pane.tab === "Playlists" && Theme.t("music.likedSongs").toLowerCase().includes(collectionFilter.text.toLowerCase()); height: visible ? 68 : 0
+                    onClicked: { pane.collectionId = "liked"; pane.collectionName = Theme.t("music.likedSongs"); }
                 }
                 CollectionRow {
                     objectName: "recentlyPlayedCollection"
                     width: parent.width
-                    title: "Recently Played"; subtitle: pane.recentCount + " songs"; cover: app.recentCover; glyph: "rotate-ccw"
-                    visible: pane.tab === "Playlists" && "recently played".includes(collectionFilter.text.toLowerCase()); height: visible ? 68 : 0
-                    onClicked: { pane.collectionId = "recent"; pane.collectionName = "Recently Played"; }
+                    title: Theme.t("music.recentlyPlayed"); subtitle: Theme.t(pane.recentCount === 1 ? "common.songs.one" : "common.songs.other", {count: pane.recentCount}); cover: app.recentCover; glyph: "rotate-ccw"
+                    visible: pane.tab === "Playlists" && Theme.t("music.recentlyPlayed").toLowerCase().includes(collectionFilter.text.toLowerCase()); height: visible ? 68 : 0
+                    onClicked: { pane.collectionId = "recent"; pane.collectionName = Theme.t("music.recentlyPlayed"); }
                 }
             }
             Label {
                 anchors.horizontalCenter: parent.horizontalCenter
                 y: collections.headerItem ? collections.headerItem.height + 24 : 24
-                visible: !!collectionFilter.text && pane.matchingCollections.length === 0 && (pane.tab !== "Playlists" || (!"liked songs".includes(collectionFilter.text.toLowerCase()) && !"recently played".includes(collectionFilter.text.toLowerCase())))
-                text: pane.tab === "Playlists" ? "No matching playlists" : pane.tab === "Artists" ? "No matching artists" : "No matching albums"
+                visible: !!collectionFilter.text && pane.matchingCollections.length === 0 && (pane.tab !== "Playlists" || (!Theme.t("music.likedSongs").toLowerCase().includes(collectionFilter.text.toLowerCase()) && !Theme.t("music.recentlyPlayed").toLowerCase().includes(collectionFilter.text.toLowerCase())))
+                text: pane.tab === "Playlists" ? Theme.t("music.empty.noMatchPlaylists") : pane.tab === "Artists" ? Theme.t("music.empty.noMatchArtists") : Theme.t("music.empty.noMatchAlbums")
                 color: Theme.muted
             }
             delegate: CollectionRow {
                 required property var record
                 width: collections.width
                 title: record.name
-                subtitle: (record.owner ? record.owner + " · " : "") + record.count + (record.count === 1 ? " song" : " songs")
+                subtitle: (record.owner ? record.owner + " · " : "") + Theme.t(record.count === 1 ? "common.songs.one" : "common.songs.other", {count: record.count})
                 cover: record.cover || ""
                 pinned: !!record.pinned
                 actions: record.kind !== "generated"
@@ -860,7 +860,7 @@ Item {
             Layout.fillWidth: true
             FlatButton {
                 glyph: "arrow-left"
-                hint: "Back"
+                hint: Theme.t("common.back")
                 onClicked: shell.collapse()
             }
             Item {
@@ -868,12 +868,12 @@ Item {
             }
             FlatButton {
                 glyph: "list-music"
-                hint: "Playback queue"
+                hint: Theme.t("player.queue")
                 onClicked: shell.toggleQueue()
             }
             FlatButton {
                 glyph: "ellipsis"
-                hint: "Player options"
+                hint: Theme.t("player.options")
                 onClicked: shell.playerMenu(this)
             }
         }
@@ -892,7 +892,7 @@ Item {
         }
         Label {
             Layout.fillWidth: true
-            text: app.current.title || "Choose a song"
+            text: app.current.title || Theme.t("player.chooseSong")
             horizontalAlignment: Text.AlignHCenter
             font.pixelSize: pane.width > 700 ? 24 : 19
             color: Theme.text
@@ -932,7 +932,7 @@ Item {
                     Layout.fillWidth: true
                 }
                 Label {
-                    text: music.duration > 0 ? app.time(music.duration) : "Unknown duration"
+                    text: music.duration > 0 ? app.time(music.duration) : Theme.t("common.unknownDuration")
                     color: Theme.muted
                     font.pixelSize: 11
                 }
@@ -943,19 +943,19 @@ Item {
             spacing: 18
             FlatButton {
                 glyph: app.mode === 2 ? "shuffle" : app.mode === 1 ? "repeat-1" : "repeat"
-                hint: ["Repeat queue", "Repeat one", "Shuffle"][app.mode]
+                hint: [Theme.t("player.repeatQueue"), Theme.t("player.repeatOne"), Theme.t("player.shuffle")][app.mode]
                 onClicked: app.cycleMode()
             }
             FlatButton {
                 enabled: !!app.current.id
                 glyph: "skip-back"
-                hint: "Previous"
+                hint: Theme.t("player.previous")
                 onClicked: app.previous()
             }
             FlatButton {
                 enabled: !!app.current.id
                 glyph: (music.paused || music.pausing) ? "play" : "pause"
-                hint: "Play / Pause music"
+                hint: Theme.t("player.playPause")
                 implicitWidth: 48
                 implicitHeight: 48
                 primary: true
@@ -966,12 +966,12 @@ Item {
             FlatButton {
                 enabled: !!app.current.id
                 glyph: "skip-forward"
-                hint: "Next"
+                hint: Theme.t("player.next")
                 onClicked: app.next()
             }
             FlatButton {
                 glyph: "heart"
-                hint: "Like song"
+                hint: app.currentLiked ? Theme.t("player.likeRemove") : Theme.t("player.likeAdd")
                 checked: app.currentLiked
                 onClicked: app.like(app.current.id)
             }
@@ -981,14 +981,14 @@ Item {
             spacing: 8
             FlatButton {
                 glyph: music.volume > 0 ? "volume-2" : "volume-x"
-                hint: "Mute music"
+                hint: Theme.t("player.mute")
                 onClicked: music.volume = music.volume > 0 ? 0 : 70
             }
             VolumeSlider {
                 objectName: "expandedVolume"
                 Layout.preferredWidth: Math.min(180, pane.width - 130)
                 backend: music
-                Accessible.name: "Music volume"
+                Accessible.name: Theme.t("player.volume")
             }
         }
         Label {

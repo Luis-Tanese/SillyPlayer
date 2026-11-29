@@ -272,7 +272,7 @@ class PlaybackEngine(private val g: Graph) {
                                 restoreLocal(true)
                             } else {
                                 g.message.value =
-                                    "Audio file not found for \"${active.title}\". Locate it in Settings → Library or rescan."
+                                    "Audio file not found for \"${active.title}\". Locate it in Settings → Library & Storage or rescan."
                                 publish("Audio file not found: ${active.title}")
                             }
                         }
@@ -280,7 +280,7 @@ class PlaybackEngine(private val g: Graph) {
                     }
                     g.message.value =
                         if (isSafMissing && active != null)
-                            "Audio file not found for \"${active.title}\". Locate it in Settings → Library or rescan."
+                            "Audio file not found for \"${active.title}\". Locate it in Settings → Library & Storage or rescan."
                         else
                             "Playback: ${error.errorCodeName} · ${cause.javaClass.simpleName}: ${cause.message.orEmpty().take(140)}"
                     publish(diagnostic)
@@ -490,8 +490,8 @@ class PlaybackEngine(private val g: Graph) {
             .setTag(entry.track)
             .setMediaMetadata(
                 MediaMetadata.Builder()
-                    .setTitle(entry.track.title.ifBlank { "Untitled" })
-                    .setDisplayTitle(entry.track.title.ifBlank { "Untitled" })
+                    .setTitle(entry.track.title.ifBlank { "Unknown Title" })
+                    .setDisplayTitle(entry.track.title.ifBlank { "Unknown Title" })
                     .setSubtitle(entry.track.artist)
                     .setArtist(entry.track.artist)
                     .setAlbumTitle(entry.track.album)

@@ -58,14 +58,14 @@ Rectangle {
             Layout.fillWidth: true
             spacing: 3
             Label {
-                text: track.title || "Unknown title"
+                text: track.title || Theme.t("common.unknownTitle")
                 color: track.id === app.currentTrackId ? Theme.accent : Theme.text
                 font.pixelSize: 14
                 elide: Text.ElideRight
                 Layout.fillWidth: true
             }
             Label {
-                text: (track.artist || "Unknown artist") + (track.available ? "" : " · Unavailable")
+                text: (track.artist || Theme.t("common.unknownArtist")) + (track.available ? "" : " · " + Theme.t("common.unavailable"))
                 color: Theme.muted
                 font.pixelSize: 12
                 elide: Text.ElideRight
@@ -95,7 +95,7 @@ Rectangle {
         }
         FlatButton {
             glyph: "ellipsis"
-            hint: "Track actions"
+            hint: Theme.t("player.songActions")
             onClicked: shell.trackMenu(track, this)
         }
     }

@@ -685,7 +685,7 @@ bool Library::applyTrack(const QVariantMap &data, const QString &root,
 }
 QVariantMap Library::reinstateFolder(const QString &folderPath) {
   if (m_busy || m_trashing || maintenance)
-    return {{"ok", false}, {"message", "Wait for current library work to finish first"}};
+    return {{"ok", false}, {"message", "Wait for the current task to finish"}};
   const QString clean = QDir::cleanPath(QFileInfo(filePath(folderPath)).absoluteFilePath());
   const QFileInfo dirInfo(clean);
   if (clean.isEmpty() || !dirInfo.isDir() || !dirInfo.isReadable())
@@ -839,7 +839,7 @@ static bool missingCanBeRemoved(const QString &path, const QVariantList &roots) 
 }
 bool Library::trashFiles(const QStringList &ids) {
   if (m_trashing || m_busy || maintenance || !edits.isEmpty()) {
-    emit error("Wait for the current library update to finish, then try again");
+    emit error("Wait for the library update to finish");
     return false;
   }
   QVariantList files, failures;
@@ -908,11 +908,11 @@ void Library::finishTrash() {
   }
 }
 bool Library::trashFile(const QString &id) {
-  if(maintenance) { emit error("Wait for backup or restore to finish"); return false; }
-  if (m_trashing) { emit error("Wait for the current Trash operation to finish"); return false; }
+  if(maintenance) { emit error("Wait for the current task to finish"); return false; }
+  if (m_trashing) { emit error("Wait for the current task to finish"); return false; }
   const auto t = track(id);
   if (t.isEmpty() || t.value("deleted").toBool()) { emit error("This song is no longer in the library"); return false; }
-  if (!edits.isEmpty()) { emit error("Wait for the current file update to finish, then try again"); return false; }
+  if (!edits.isEmpty()) { emit error("Wait for the current task to finish"); return false; }
   QFile file(t.value("path").toString());
   const bool missing = !file.exists();
   const auto roots=s->rows("SELECT roots.* FROM roots JOIN track_roots ON roots.id=track_roots.root WHERE track_roots.track=?",{id});
@@ -1065,8 +1065,8 @@ static QVariantMap writeTagsToFile(const QString &path, const QVariantMap &tags,
 }
 
 void Library::editTags(const QString &id, const QVariantMap &tags) {
-  if(maintenance) { emit error("Wait for backup or restore to finish"); return; }
-  if (m_trashing) { emit error("Wait for the current Trash operation to finish"); return; }
+  if(maintenance) { emit error("Wait for the current task to finish"); return; }
+  if (m_trashing) { emit error("Wait for the current task to finish"); return; }
   auto t = track(id);
   QString path = t["path"].toString(), c = cache;
   auto w = new QFutureWatcher<QVariantMap>(this);
@@ -1093,7 +1093,7 @@ void Library::editTags(const QString &id, const QVariantMap &tags) {
 
 bool Library::editTagsBatch(const QStringList &ids, const QVariantMap &tags) {
   if (maintenance || m_trashing) {
-    emit error("Wait for the current library operation to finish");
+    emit error("Wait for the current task to finish");
     return false;
   }
   QList<QVariantMap> work;
@@ -1165,7 +1165,7 @@ bool Library::editTagsBatch(const QStringList &ids, const QVariantMap &tags) {
 
 bool Library::cleanTitles(const QStringList &ids) {
   if (maintenance || m_trashing) {
-    emit error("Wait for the current library operation to finish");
+    emit error("Wait for the current task to finish");
     return false;
   }
   QList<QVariantMap> work;

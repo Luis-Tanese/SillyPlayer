@@ -274,12 +274,12 @@ Backup::Backup(Store *store,Library *library,QObject *parent):QObject(parent),s(
 Backup::~Backup() { shutdown(); }
 void Backup::chooseBackup() {
   if(busy()) return;
-  const auto file=QFileDialog::getSaveFileName(nullptr,"Back up library",QDir::homePath()+"/SillyPlayer-library.zip","ZIP archives (*.zip)");
+  const auto file=QFileDialog::getSaveFileName(nullptr,"Back Up Library",QDir::homePath()+"/SillyPlayer-library.zip","ZIP Archives (*.zip)");
   if(!file.isEmpty()) prepareBackup(file.endsWith(".zip",Qt::CaseInsensitive)?file:file+".zip");
 }
 void Backup::chooseRestore(const QString &musicDirectory) {
   if(busy()) return;
-  const auto file=QFileDialog::getOpenFileName(nullptr,"Restore library",{},"ZIP archives (*.zip)");
+  const auto file=QFileDialog::getOpenFileName(nullptr,"Restore Library",{},"ZIP Archives (*.zip)");
   if(!file.isEmpty()) prepareRestore(file,musicDirectory);
 }
 void Backup::notifyProgress(qint64 done,qint64 total,const QString &label) {
@@ -291,7 +291,7 @@ void Backup::launch(const QString &state,Task task) {
 }
 void Backup::prepareBackup(const QString &path) {
   if(busy()) return;
-  if(!lib->beginMaintenance()) { finish("Failed","Wait for library indexing, tag edits or Trash to finish"); return; }
+  if(!lib->beginMaintenance()) { finish("Failed","Wait for the current task to finish"); return; }
   held=true; stopped=std::make_shared<std::atomic_bool>(false); destination=path;
   QVariantMap snapshot{{"format","SillyPlayer Library"},{"version",1},{"libraryId",s->setting("libraryIdentity")},{"created",QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
     {"tracks",s->rows("SELECT * FROM tracks WHERE deleted=0")},
@@ -302,7 +302,7 @@ void Backup::prepareBackup(const QString &path) {
 }
 void Backup::prepareRestore(const QString &path,const QString &musicDirectory) {
   if(busy()) return;
-  if(!lib->beginMaintenance()) { finish("Failed","Wait for library indexing, tag edits or Trash to finish"); return; }
+  if(!lib->beginMaintenance()) { finish("Failed","Wait for the current task to finish"); return; }
   held=true; stopped=std::make_shared<std::atomic_bool>(false); destination=QDir(musicDirectory).absoluteFilePath("Restored");
   auto stop=stopped; const auto dest=destination;
   launch("Reading backup",[this,path,dest,stop] {
@@ -338,13 +338,18 @@ void Backup::completed() {
   if(result.contains("error") || (stopped && *stopped && !pending["committed"].toBool())) {
     for(const auto &v:result["created"].toList())QFile::remove(v.toString());
     const auto stage=result["stage"].toString(); if(!stage.isEmpty()) QDir(stage).removeRecursively();
-    const auto error=result.value("error","Cancelled").toString(); finish(error=="Cancelled"?"Cancelled":"Failed",error); return;
+    const auto error=result.value("error","Cancelled").toString(); finish(error=="Cancelled"?"Cancelled":"Failed",error=="Cancelled"?"Canceled":error); return;
   }
   if(phase=="Preparing backup" || phase=="Reading backup") {
     pending=result; details=result; details.remove("manifest"); details.remove("stage");
     phase=phase=="Preparing backup"?"Backup ready":"Restore ready";
-    text=QString("%1 songs · %2 unavailable files omitted").arg(result["count"].toInt()).arg(result["omissions"].toList().size()); fraction=0; emit changed();
-  } else if(phase=="Writing backup") finish("Completed",QString("Backed up %1 songs · %2 omitted").arg(result["count"].toInt()).arg(result["omitted"].toInt()));
+    const int n = result["count"].toInt();
+    const int omitted = result["omissions"].toList().size();
+    text=QString("%1 %2 · %3 unavailable %4 omitted").arg(n).arg(n == 1 ? "song" : "songs").arg(omitted).arg(omitted == 1 ? "file" : "files"); fraction=0; emit changed();
+  } else if(phase=="Writing backup") {
+    const int n = result["count"].toInt();
+    finish("Completed",QString("Backed up %1 %2 · %3 omitted").arg(n).arg(n == 1 ? "song" : "songs").arg(result["omitted"].toInt()));
+  }
   else if(phase=="Restoring") {
     QString summary;
     const bool ok=merge(result,&summary);
@@ -367,7 +372,7 @@ void Backup::completed() {
 }
 void Backup::cancel() {
   if(stopped) *stopped=true;
-  if(!worker.isRunning() && held) finish("Cancelled","Cancelled");
+  if(!worker.isRunning() && held) finish("Cancelled","Canceled");
 }
 void Backup::shutdown() {
   if(closing) return;

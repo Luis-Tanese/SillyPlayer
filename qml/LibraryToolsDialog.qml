@@ -10,7 +10,7 @@ AppDialog {
     anchors.centerIn: parent
     width: Math.min(parent.width - 40, 740)
     height: Math.min(parent.height - 40, 650)
-    title: "Library tools"
+    title: Theme.t("settings.library.tools")
     standardButtons: Dialog.Close
     property string pendingHash: ""
     property string pendingKeep: ""
@@ -22,10 +22,10 @@ AppDialog {
         spacing: 10
         RowLayout {
             Layout.fillWidth: true
-            FlatButton { text: "File availability"; checked: app.libraryTools.view !== "duplicates"; enabled: !app.libraryTools.busy; onClicked: app.libraryTools.findMissing() }
-            FlatButton { text: "Exact duplicates"; checked: app.libraryTools.view === "duplicates"; enabled: !app.libraryTools.busy; onClicked: app.libraryTools.findDuplicates() }
+            FlatButton { text: Theme.t("settings.tools.fileAvailability"); checked: app.libraryTools.view !== "duplicates"; enabled: !app.libraryTools.busy; onClicked: app.libraryTools.findMissing() }
+            FlatButton { text: Theme.t("settings.tools.exactDuplicates"); checked: app.libraryTools.view === "duplicates"; enabled: !app.libraryTools.busy; onClicked: app.libraryTools.findDuplicates() }
             Item { Layout.fillWidth: true }
-            FlatButton { text: "Cancel"; visible: app.libraryTools.canCancel; onClicked: app.libraryTools.cancel() }
+            FlatButton { text: Theme.t("common.cancel"); visible: app.libraryTools.canCancel; onClicked: app.libraryTools.cancel() }
         }
         Label {
             text: app.libraryTools.message
@@ -39,11 +39,11 @@ AppDialog {
         RowLayout {
             visible: app.libraryTools.view === "recover" && app.libraryTools.candidates.length > 0
             Layout.fillWidth: true
-            FlatButton { text: "Select / deselect matches"; enabled: !app.libraryTools.busy; onClicked: app.libraryTools.selectCandidates() }
+            FlatButton { text: Theme.t("settings.tools.selectMatches"); enabled: !app.libraryTools.busy; onClicked: app.libraryTools.selectCandidates() }
             Item { Layout.fillWidth: true }
             FlatButton {
                 objectName: "confirmLibraryRecovery"
-                text: "Reconnect selected"
+                text: Theme.t("settings.tools.reconnectSelected")
                 glyph: "check"
                 enabled: !app.libraryTools.busy && app.libraryTools.candidates.some(t => t.selected)
                 onClicked: recoverConfirm.open()
@@ -71,9 +71,9 @@ AppDialog {
                         spacing: 5
                         RowLayout {
                             Layout.fillWidth: true
-                            Label { text: entry.record.title || "Untitled"; color: Theme.text; Layout.fillWidth: true; elide: Text.ElideRight }
-                            FlatButton { text: "Remove from library"; enabled: !app.libraryTools.busy; onClicked: { app.removeLibraryTrack(entry.record.id); app.libraryTools.findMissing(); } }
-                            FlatButton { text: "Locate"; glyph: "folder"; enabled: !app.libraryTools.busy; onClicked: app.libraryTools.chooseFile(entry.record.id) }
+                            Label { text: entry.record.title || Theme.t("common.unknownTitle"); color: Theme.text; Layout.fillWidth: true; elide: Text.ElideRight }
+                            FlatButton { text: Theme.t("music.bulk.removeFromLibrary"); enabled: !app.libraryTools.busy; onClicked: { app.removeLibraryTrack(entry.record.id); app.libraryTools.findMissing(); } }
+                            FlatButton { text: Theme.t("settings.tools.locate"); glyph: "folder"; enabled: !app.libraryTools.busy; onClicked: app.libraryTools.chooseFile(entry.record.id) }
                         }
                         Label { text: entry.record.availability + " · " + entry.record.path; color: Theme.muted; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true; font.pixelSize: 11 }
                     }
@@ -87,7 +87,7 @@ AppDialog {
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 4
-                            Label { text: entry.record.track.title || "Untitled"; color: Theme.text; Layout.fillWidth: true; elide: Text.ElideRight }
+                            Label { text: entry.record.track.title || Theme.t("common.unknownTitle"); color: Theme.text; Layout.fillWidth: true; elide: Text.ElideRight }
                             Label { text: entry.record.path; color: Theme.muted; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true; font.pixelSize: 11 }
                             Label { text: entry.record.reason; color: entry.record.eligible ? Theme.muted : Theme.danger; wrapMode: Text.WordWrap; Layout.fillWidth: true; font.pixelSize: 11 }
                         }
@@ -100,7 +100,7 @@ AppDialog {
                         width: entry.width
                         property string keep: entry.record.keep
                         spacing: 8
-                        Label { text: entry.record.tracks.length + " identical files · choose the copy to keep"; color: Theme.text; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                        Label { text: Theme.t("settings.tools.identicalFiles", {count: entry.record.tracks.length}); color: Theme.text; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                         Repeater {
                             model: entry.record.tracks
                             RowLayout {
@@ -111,13 +111,13 @@ AppDialog {
                                 ColumnLayout {
                                     Layout.fillWidth: true
                                     spacing: 3
-                                    Label { text: modelData.title + " · " + (modelData.artist || "Unknown artist"); color: Theme.text; Layout.fillWidth: true; elide: Text.ElideRight }
+                                    Label { text: modelData.title + " · " + (modelData.artist || Theme.t("common.unknownArtist")); color: Theme.text; Layout.fillWidth: true; elide: Text.ElideRight }
                                     Label { text: modelData.path; color: Theme.muted; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true; font.pixelSize: 11 }
                                 }
                             }
                         }
                         FlatButton {
-                            text: "Consolidate and Trash extras"; glyph: "trash-2"; enabled: !app.libraryTools.busy
+                            text: Theme.t("settings.tools.consolidateTrash"); glyph: "trash-2"; enabled: !app.libraryTools.busy
                             onClicked: {
                                 dialog.pendingHash = entry.record.hash;
                                 dialog.pendingKeep = group.keep;
@@ -136,9 +136,9 @@ AppDialog {
         objectName: "libraryRecoveryConfirmation"
         parent: Overlay.overlay; anchors.centerIn: parent
         width: Math.min(parent.width - 40, 460)
-        title: "Reconnect selected songs?"
+        title: Theme.t("settings.tools.reconnectTitle")
         standardButtons: Dialog.Cancel | Dialog.Ok
-        contentItem: Label { width: recoverConfirm.availableWidth; text: "The selected files will replace missing paths. Existing song IDs, metadata, playlists, likes and speed settings are kept. Review matches without a stored checksum carefully. A moved folder's registered path will also be updated."; color: Theme.text; wrapMode: Text.WordWrap }
+        contentItem: Label { width: recoverConfirm.availableWidth; text: Theme.t("settings.tools.reconnectDesc"); color: Theme.text; wrapMode: Text.WordWrap }
         onAccepted: app.libraryTools.recover()
     }
     AppDialog {
@@ -146,9 +146,9 @@ AppDialog {
         objectName: "libraryMergeConfirmation"
         parent: Overlay.overlay; anchors.centerIn: parent
         width: Math.min(parent.width - 40, 460)
-        title: "Keep one file and consolidate?"
+        title: Theme.t("settings.tools.consolidateTitle")
         standardButtons: Dialog.Cancel | Dialog.Ok
-        contentItem: Label { width: mergeConfirm.availableWidth; text: "Keep: " + dialog.pendingTitle + "\n\nPlaylist entries, likes, queue references and listening counts will refer to this song. Its metadata and speed settings win. Extra audio files go to system Trash; nothing is permanently deleted."; color: Theme.text; wrapMode: Text.WordWrap }
+        contentItem: Label { width: mergeConfirm.availableWidth; text: Theme.t("settings.tools.consolidateDesc", {title: dialog.pendingTitle}); color: Theme.text; wrapMode: Text.WordWrap }
         onAccepted: app.libraryTools.consolidate(dialog.pendingHash, dialog.pendingKeep)
     }
 }

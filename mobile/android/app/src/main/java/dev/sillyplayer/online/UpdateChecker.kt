@@ -175,7 +175,7 @@ class UpdateChecker(private val g: Graph) {
         }
         val manager = g.context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "App updates", NotificationManager.IMPORTANCE_DEFAULT)
+            NotificationChannel(CHANNEL_ID, "App Updates", NotificationManager.IMPORTANCE_DEFAULT)
         )
         val openIntent =
             PendingIntent.getActivity(
@@ -187,8 +187,8 @@ class UpdateChecker(private val g: Graph) {
         val notification =
             NotificationCompat.Builder(g.context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_music_2)
-                .setContentTitle("SillyPlayer v$version is out")
-                .setContentText("Tap to view the release page on GitHub")
+                .setContentTitle("SillyPlayer v$version Available")
+                .setContentText("Tap to view on GitHub")
                 .setAutoCancel(true)
                 .setContentIntent(openIntent)
                 .build()

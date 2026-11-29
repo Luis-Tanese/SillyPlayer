@@ -27,7 +27,7 @@ TextField {
         anchors.leftMargin: 5
         anchors.verticalCenter: parent.verticalCenter
         glyph: "search"
-        hint: "Search"
+        hint: Theme.t("common.search")
         icon.color: field.activeFocus ? Theme.accent : Theme.muted
         onClicked: field.accepted()
     }
@@ -37,7 +37,7 @@ TextField {
         anchors.rightMargin: 5
         anchors.verticalCenter: parent.verticalCenter
         glyph: "x"
-        hint: "Clear search input"
+        hint: Theme.t("common.clearSearch")
         icon.width: 14
         icon.height: 14
         onClicked: {

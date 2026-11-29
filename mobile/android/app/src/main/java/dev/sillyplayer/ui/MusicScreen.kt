@@ -87,13 +87,13 @@ fun MusicScreen(
     val recentSource = remember(needsRecent) { if(needsRecent) g.dao.observeRecentTrackIds().distinctUntilChanged() else flowOf(emptyList<String>()) }
     val recent by recentSource.collectAsStateWithLifecycle(emptyList())
     var query by rememberSaveable { mutableStateOf("") }
-    var sort by rememberSaveable { mutableStateOf("Recently added") }
+    var sort by rememberSaveable { mutableStateOf("Recently Added") }
     var sortAsc by rememberSaveable { mutableStateOf(false) }
-    var playlistSort by rememberSaveable { mutableStateOf("Playlist order") }
+    var playlistSort by rememberSaveable { mutableStateOf("Playlist Order") }
     var playlistSortAsc by rememberSaveable { mutableStateOf(true) }
     var artistSort by rememberSaveable { mutableStateOf("Name") }
     var artistSortAsc by rememberSaveable { mutableStateOf(true) }
-    var playlistsTabSort by rememberSaveable { mutableStateOf("Default order") }
+    var playlistsTabSort by rememberSaveable { mutableStateOf("Default Order") }
     var playlistsTabSortAsc by rememberSaveable { mutableStateOf(true) }
     var albumType by rememberSaveable { mutableStateOf("Generated") }
     var selecting by rememberSaveable { mutableStateOf(false) }
@@ -128,7 +128,7 @@ fun MusicScreen(
         collectionId = id
         collectionName = title
         query = ""
-        playlistSort = "Playlist order"
+        playlistSort = "Playlist Order"
         playlistSortAsc = true
         closeSelection()
         editing = false
@@ -183,7 +183,7 @@ fun MusicScreen(
             val ordered =
                 if (collectionId.isNotBlank()) {
                     when (playlistSort) {
-                        "Recently added" ->
+                        "Recently Added", "Recently added" ->
                             if (playlistSortAsc) values.sortedWith(compareBy<SongRow> { it.track.added }.thenBy { it.track.title.lowercase(Locale.ROOT) })
                             else values.sortedWith(compareByDescending<SongRow> { it.track.added }.thenBy { it.track.title.lowercase(Locale.ROOT) })
                         "Title" ->
@@ -239,7 +239,7 @@ fun MusicScreen(
             collectionId.startsWith("artist:") -> "Artist: $collectionName"
             collectionId.startsWith("album:") -> "Album: $collectionName"
             collections.firstOrNull { it.id == collectionId }?.kind == "custom" ->
-                "Custom album: $collectionName"
+                "Album: $collectionName"
             else -> "Playlist: $collectionName"
         }
     val selectedKeys = remember(selected) { selected.toHashSet() }
@@ -266,15 +266,22 @@ fun MusicScreen(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Choose where songs are saved", Modifier.weight(1f), fontSize = 12.sp)
-                Action("Choose folder", "folder") { pickers.folder("destination") }
+                Text(tr("music.saveFolderHint"), Modifier.weight(1f), fontSize = 12.sp)
+                Action(tr("browse.downloadFolderChoose"), "folder") { pickers.folder("destination") }
             }
         if (prefs.musicDir.isBlank()) PermissionNotice(pickers, compact = true)
         Row(
             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            for (item in listOf("Songs", "Playlists", "Artists", "Albums", "Folders")) {
+            for ((item, labelKey) in
+                listOf(
+                    "Songs" to "music.tab.songs",
+                    "Playlists" to "music.tab.playlists",
+                    "Artists" to "music.tab.artists",
+                    "Albums" to "music.tab.albums",
+                    "Folders" to "music.tab.folders",
+                )) {
                 val active = tab == item
                 Column(
                     Modifier
@@ -288,7 +295,7 @@ fun MusicScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
-                        item,
+                        tr(labelKey),
                         fontSize = 14.sp,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                         color =
@@ -310,7 +317,7 @@ fun MusicScreen(
         }
         if (collectionId.isNotBlank())
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                IconAction("arrow-left", "Back") { open("", "") }
+                IconAction("arrow-left", tr("common.back")) { open("", "") }
                 Text(
                     collectionName,
                     Modifier.weight(1f),
@@ -321,14 +328,14 @@ fun MusicScreen(
                     val isPinned = collectionId in pinnedArtists
                     IconAction(
                         "pin",
-                        if (isPinned) "Unpin artist" else "Pin artist",
+                        if (isPinned) tr("music.unpinArtist") else tr("music.pinArtist"),
                         tint = if (isPinned) MaterialTheme.colorScheme.primary else LocalContentColor.current,
                     ) {
                         togglePinArtist(collectionId)
                     }
                 }
                 if (orderedRows.isNotEmpty() && (collectionId == "liked" || collectionId == "recent" || collections.any { it.id == collectionId })) {
-                    IconAction("download", "Export playlist (.m3u8)") {
+                    IconAction("download", tr("music.exportPlaylist")) {
                         pickers.exportPlaylist(collectionId, collectionName)
                     }
                 }
@@ -338,34 +345,39 @@ fun MusicScreen(
                         val isPinned = collectionId in pinnedPlaylists
                         IconAction(
                             "pin",
-                            if (isPinned) "Unpin playlist" else "Pin playlist",
+                            if (isPinned) tr("music.unpinPlaylist") else tr("music.pinPlaylist"),
                             tint = if (isPinned) MaterialTheme.colorScheme.primary else LocalContentColor.current,
                         ) {
                             togglePinPlaylist(collectionId)
                         }
                     }
-                    Action(if (editing) "Done" else "Edit tracks") {
+                    Action(if (editing) tr("common.done") else tr("music.reorder")) {
                         editing = !editing
                         closeSelection()
                     }
-                    IconAction("ellipsis", "Edit playlist") {
+                    IconAction("ellipsis", tr("music.playlistOptions")) {
                         collectionMenu = collections.first { it.id == collectionId }
                     }
                 }
             }
         if (tab == "Albums" && collectionId.isBlank())
             Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ToolPillButton("Generated", active = albumType == "Generated") { albumType = "Generated" }
-                ToolPillButton("Custom", active = albumType == "Custom") { albumType = "Custom" }
+                ToolPillButton(tr("music.albums.generated"), active = albumType == "Generated") { albumType = "Generated" }
+                ToolPillButton(tr("music.albums.custom"), active = albumType == "Custom") { albumType = "Custom" }
             }
         SearchBarField(
             value = query,
             onChange = { query = it },
             placeholder =
                 when {
-                    showingSongs -> "Search songs"
-                    tab == "Folders" -> if (folderPath.isNotEmpty()) "Filter this folder" else "Filter folders"
-                    else -> "Find ${tab.lowercase(Locale.ROOT)}"
+                    collectionId.isNotBlank() ->
+                        if (collectionId == "liked" || collectionId == "recent" || collections.any { it.id == collectionId }) tr("music.search.playlist")
+                        else tr("music.search.collection")
+                    showingSongs -> tr("music.search.songs")
+                    tab == "Folders" -> if (folderPath.isNotEmpty()) tr("music.search.filterFolder") else tr("music.search.filterFolders")
+                    tab == "Playlists" -> tr("music.search.playlists")
+                    tab == "Artists" -> tr("music.search.artists")
+                    else -> tr("music.search.albums")
                 },
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
         )
@@ -377,15 +389,15 @@ fun MusicScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (collections.any { it.id == collectionId && it.kind in listOf("playlist", "custom") }) {
-                        ToolPillButton("Add", "plus") { showSongPicker = true }
+                        ToolPillButton(tr("common.add"), "plus") { showSongPicker = true }
                     }
-                    ToolPillButton("Select", "list-checks", enabled = rows.isNotEmpty()) { selecting = true }
+                    ToolPillButton(tr("music.select"), "list-checks", enabled = rows.isNotEmpty()) { selecting = true }
                     Spacer(Modifier.weight(1f))
                     if (collectionId.isBlank()) {
                         SortControl(
-                            value = sort,
+                            value = if (sort == "Recently added") "Recently Added" else sort,
                             ascending = sortAsc,
-                            options = listOf("Recently added", "Title", "Artist", "Duration"),
+                            options = listOf("Recently Added", "Title", "Artist", "Duration"),
                             onPick = { picked ->
                                 if (picked != sort) {
                                     sort = picked
@@ -396,17 +408,22 @@ fun MusicScreen(
                         )
                     } else {
                         val isEditableCollection = collections.any { it.id == collectionId && it.kind in listOf("playlist", "custom") }
-                        val defaultLabel = if (isEditableCollection) "Playlist order" else "Default order"
-                        val currentLabel = if (playlistSort == "Playlist order") defaultLabel else playlistSort
+                        val defaultLabel = if (isEditableCollection) "Playlist Order" else "Default Order"
+                        val currentLabel =
+                            when (playlistSort) {
+                                "Playlist order", "Playlist Order" -> defaultLabel
+                                "Recently added" -> "Recently Added"
+                                else -> playlistSort
+                            }
                         SortControl(
                             value = currentLabel,
                             ascending = playlistSortAsc,
-                            options = listOf(defaultLabel, "Recently added", "Title", "Artist", "Duration"),
+                            options = listOf(defaultLabel, "Recently Added", "Title", "Artist", "Duration"),
                             onPick = { picked ->
-                                val next = if (picked == defaultLabel) "Playlist order" else picked
+                                val next = if (picked == defaultLabel) "Playlist Order" else picked
                                 if (next != playlistSort) {
                                     playlistSort = next
-                                    playlistSortAsc = next != "Recently added"
+                                    playlistSortAsc = next != "Recently Added"
                                 }
                             },
                             onToggleDirection = { playlistSortAsc = !playlistSortAsc },
@@ -424,9 +441,9 @@ fun MusicScreen(
                         Modifier.fillMaxWidth().padding(start = 2.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        IconAction("x", "Exit selection") { closeSelection() }
+                        IconAction("x", tr("music.exitSelection")) { closeSelection() }
                         Text(
-                            "${chosen.size} selected",
+                            tr("common.selectedCount", "count" to chosen.size),
                             Modifier.weight(1f),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
@@ -434,14 +451,14 @@ fun MusicScreen(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Action(
-                            if (all) "Deselect all" else "Select all",
+                            if (all) tr("common.deselectAll") else tr("common.selectAll"),
                             enabled = rows.isNotEmpty(),
                         ) {
                             selected = if (all) emptyList() else rows.map { it.key }
                         }
                         Box {
                             Action(
-                                "Actions",
+                                tr("common.actions"),
                                 "ellipsis",
                                 enabled = chosen.isNotEmpty(),
                             ) {
@@ -449,27 +466,27 @@ fun MusicScreen(
                             }
                             DropdownMenu(moreSelectionMenu, { moreSelectionMenu = false }) {
                                 DropdownMenuItem(
-                                    text = { Text("Play next") },
+                                    text = { Text(tr("music.bulk.playNext")) },
                                     leadingIcon = { Glyph("skip-forward") },
                                     onClick = {
                                         moreSelectionMenu = false
                                         g.engine.value?.addQueue(chosen.map { it.track }, true)
-                                        g.message.value = "Added ${chosen.size} to play next"
+                                        g.message.value = "${chosen.size} queued"
                                         closeSelection()
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Add to queue") },
+                                    text = { Text(tr("music.bulk.addToQueue")) },
                                     leadingIcon = { Glyph("list-music") },
                                     onClick = {
                                         moreSelectionMenu = false
                                         g.engine.value?.addQueue(chosen.map { it.track }, false)
-                                        g.message.value = "Added ${chosen.size} to queue"
+                                        g.message.value = "${chosen.size} queued"
                                         closeSelection()
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Add to playlist") },
+                                    text = { Text(tr("music.bulk.addToPlaylist")) },
                                     leadingIcon = { Glyph("plus") },
                                     onClick = {
                                         moreSelectionMenu = false
@@ -477,7 +494,7 @@ fun MusicScreen(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Edit tags") },
+                                    text = { Text(tr("music.bulk.editTags")) },
                                     leadingIcon = { Glyph("pencil") },
                                     onClick = {
                                         moreSelectionMenu = false
@@ -489,7 +506,7 @@ fun MusicScreen(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Clean titles") },
+                                    text = { Text(tr("music.bulk.cleanTitles")) },
                                     leadingIcon = { Glyph("check") },
                                     onClick = {
                                         moreSelectionMenu = false
@@ -512,7 +529,7 @@ fun MusicScreen(
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                 if (collectionId == "liked" && chosen.isNotEmpty()) {
                                     DropdownMenuItem(
-                                        text = { Text("Remove from Liked Songs") },
+                                        text = { Text(tr("player.likeRemove")) },
                                         leadingIcon = { Glyph("x") },
                                         onClick = {
                                             moreSelectionMenu = false
@@ -527,8 +544,8 @@ fun MusicScreen(
                                 }
                                 if (collectionId.isNotBlank() && chosen.any { it.member != null }) {
                                     val removeBulkLabel =
-                                        if (collectionById[collectionId]?.kind == "custom") "Remove from album"
-                                        else "Remove from playlist"
+                                        if (collectionById[collectionId]?.kind == "custom") tr("music.removeFromAlbum")
+                                        else tr("music.removeFromPlaylist")
                                     DropdownMenuItem(
                                         text = { Text(removeBulkLabel) },
                                         leadingIcon = { Glyph("x") },
@@ -544,7 +561,7 @@ fun MusicScreen(
                                     )
                                 }
                                 DropdownMenuItem(
-                                    text = { Text("Move to Trash", color = MaterialTheme.colorScheme.error) },
+                                    text = { Text(tr("music.bulk.moveToTrash"), color = MaterialTheme.colorScheme.error) },
                                     leadingIcon = { Glyph("trash-2", tint = MaterialTheme.colorScheme.error) },
                                     onClick = {
                                         moreSelectionMenu = false
@@ -556,7 +573,7 @@ fun MusicScreen(
                     }
                 }
             }
-            val canDragReorder = editing && query.isBlank() && playlistSort == "Playlist order" && playlistSortAsc && collectionId.isNotBlank() && collections.any { it.id == collectionId }
+            val canDragReorder = editing && query.isBlank() && (playlistSort == "Playlist Order" || playlistSort == "Playlist order") && playlistSortAsc && collectionId.isNotBlank() && collections.any { it.id == collectionId }
             var liveOrder by remember(rows, canDragReorder) { mutableStateOf(rows) }
             val displayedRows = if (canDragReorder) liveOrder else rows
             // fresh list state per sort key keeps the view at the top instead of following item 0 to the bottom
@@ -706,8 +723,8 @@ fun MusicScreen(
                     val removeLabel =
                         when {
                             collectionId == "liked" -> "Remove from Liked Songs"
-                            collectionById[collectionId]?.kind == "custom" -> "Remove from album"
-                            else -> "Remove from playlist"
+                            collectionById[collectionId]?.kind == "custom" -> "Remove from Album"
+                            else -> "Remove from Playlist"
                         }
                     val removeAction: (() -> Unit)? =
                         when {
@@ -773,6 +790,7 @@ fun MusicScreen(
                         onAction = { onAction(row.track, it) },
                         removeFromCollectionLabel = removeLabel,
                         onRemoveFromCollection = removeAction,
+                        likedFlow = remember(row.track.id) { g.dao.observeLiked(row.track.id).distinctUntilChanged() },
                     )
                 }
                 if (rows.isEmpty())
@@ -809,7 +827,7 @@ fun MusicScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    IconAction("arrow-left", "Up one folder") {
+                    IconAction("arrow-left", "Up One Folder") {
                         folderPath = folderData.parentPath
                         query = ""
                     }
@@ -840,7 +858,7 @@ fun MusicScreen(
                         }
                     }
                     if (folderData.allTracks.isNotEmpty()) {
-                        ToolPillButton("Play all", "play") {
+                        ToolPillButton("Play All", "play") {
                             g.engine.value?.playTrack(
                                 folderData.allTracks.first(),
                                 folderData.allTracks,
@@ -921,6 +939,7 @@ fun MusicScreen(
                             onExpand()
                         },
                         onAction = { onAction(track, it) },
+                        likedFlow = remember(track.id) { g.dao.observeLiked(track.id).distinctUntilChanged() },
                     )
                 }
                 if (visibleSubfolders.isEmpty() && visibleFolderTracks.isEmpty()) {
@@ -1012,7 +1031,7 @@ fun MusicScreen(
                                 "Duration" ->
                                     if (playlistsTabSortAsc) compareBy<GroupRow> { it.totalDuration }.thenBy { it.title.lowercase(Locale.ROOT) }
                                     else compareByDescending<GroupRow> { it.totalDuration }.thenBy { it.title.lowercase(Locale.ROOT) }
-                                "Recently updated" ->
+                                "Recently Updated", "Recently updated" ->
                                     if (playlistsTabSortAsc) compareBy<GroupRow> { it.latestAdded }.thenBy { it.title.lowercase(Locale.ROOT) }
                                     else compareByDescending<GroupRow> { it.latestAdded }.thenBy { it.title.lowercase(Locale.ROOT) }
                                 else ->
@@ -1070,13 +1089,18 @@ fun MusicScreen(
                     )
                     Spacer(Modifier.weight(1f))
                     SortControl(
-                        value = playlistsTabSort,
+                        value =
+                            when (playlistsTabSort) {
+                                "Default order" -> "Default Order"
+                                "Recently updated" -> "Recently Updated"
+                                else -> playlistsTabSort
+                            },
                         ascending = playlistsTabSortAsc,
-                        options = listOf("Default order", "Name", "Songs", "Duration", "Recently updated"),
+                        options = listOf("Default Order", "Name", "Songs", "Duration", "Recently Updated"),
                         onPick = { picked ->
                             if (picked != playlistsTabSort) {
                                 playlistsTabSort = picked
-                                playlistsTabSortAsc = picked == "Default order" || picked == "Name"
+                                playlistsTabSortAsc = picked == "Default Order" || picked == "Name"
                             }
                         },
                         onToggleDirection = { playlistsTabSortAsc = !playlistsTabSortAsc },
@@ -1089,7 +1113,7 @@ fun MusicScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "${groups.size} artists",
+                        if (groups.size == 1) "1 artist" else "${groups.size} artists",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1138,7 +1162,7 @@ fun MusicScreen(
                                 )
                             }
                             if (collection != null) {
-                                IconAction("ellipsis", "Collection actions") {
+                                IconAction("ellipsis", "Collection Actions") {
                                     collectionMenu = collection
                                 }
                             }
@@ -1192,9 +1216,9 @@ fun MusicScreen(
                             }
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
-                                Text("Import Playlist (.m3u / .m3u8)", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                Text(tr("music.importPlaylist"), fontSize = 14.sp, fontWeight = FontWeight.Medium)
                                 Text(
-                                    "Match songs from your library",
+                                    tr("music.importPlaylist.desc"),
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1215,9 +1239,14 @@ fun MusicScreen(
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
-                                Text(group.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
                                 Text(
-                                    if (group.count == 1) "1 song" else "${group.count} songs",
+                                    if (group.id == "liked") tr("music.likedSongs") else if (group.id == "recent") tr("music.recentlyPlayed") else group.title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 14.sp,
+                                )
+                                Text(
+                                    tr(if (group.count == 1) "common.songs.one" else "common.songs.other", "count" to group.count),
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1252,21 +1281,21 @@ fun MusicScreen(
                                     fontSize = 14.sp,
                                 )
                                 if (isPinned) {
-                                    Glyph("pin", "Pinned", Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
+                                    Glyph("pin", tr("common.pinned"), Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
                                 }
                             }
                             Text(
-                                if (group.count == 1) "1 song" else "${group.count} songs",
+                                tr(if (group.count == 1) "common.songs.one" else "common.songs.other", "count" to group.count),
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         if (collection != null)
-                            IconAction("ellipsis", "Collection actions") {
+                            IconAction("ellipsis", tr("music.collectionActions")) {
                                 collectionMenu = collection
                             }
                         else if (group.id.startsWith("artist:"))
-                            IconAction("ellipsis", "Artist actions") {
+                            IconAction("ellipsis", tr("music.artistActions")) {
                                 artistMenu = group.id to group.title
                             }
                     }
@@ -1276,9 +1305,9 @@ fun MusicScreen(
                         Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
                             Hint(
                                 when (tab) {
-                                    "Playlists" -> "No matching playlists"
-                                    "Artists" -> "No matching artists"
-                                    else -> "No matching albums"
+                                    "Playlists" -> tr("music.empty.noMatchPlaylists")
+                                    "Artists" -> tr("music.empty.noMatchArtists")
+                                    else -> tr("music.empty.noMatchAlbums")
                                 }
                             )
                         }
@@ -1294,15 +1323,15 @@ fun MusicScreen(
                 rename = null
             },
             title =
-                if (rename != null) "Edit collection"
-                else if (tab == "Playlists") "New Playlist" else "New Album",
+                if (rename != null) tr("music.renameCollection")
+                else if (tab == "Playlists") tr("music.newPlaylist") else tr("music.newAlbum"),
             icon = if (rename != null) "pencil" else "plus",
             actions = {
-                ModalTonalButton("Cancel") {
+                ModalTonalButton(tr("common.cancel")) {
                     create = false
                     rename = null
                 }
-                ModalPrimaryButton("Save", icon = "check", enabled = name.isNotBlank()) {
+                ModalPrimaryButton(tr("common.save"), icon = "check", enabled = name.isNotBlank()) {
                     val old = rename
                     g.task {
                         g.library.collection(
@@ -1317,11 +1346,10 @@ fun MusicScreen(
                 }
             },
         ) {
-            Input(name, { name = it }, "Collection name")
+            Input(name, { name = it }, tr("common.name"))
         }
     collectionMenu?.let { c ->
         val isCustom = c.kind == "custom"
-        val kindWord = if (isCustom) "album" else "playlist"
         val pinned = !isCustom && c.id in pinnedPlaylists
         val cMembers = membersByCollection[c.id].orEmpty()
         val dupCount =
@@ -1332,16 +1360,16 @@ fun MusicScreen(
         AppModalDialog(
             onDismissRequest = { collectionMenu = null },
             title = c.name,
-            subtitle = "${cMembers.size} ${if (cMembers.size == 1) "song" else "songs"}",
+            subtitle = tr(if (cMembers.size == 1) "common.songs.one" else "common.songs.other", "count" to cMembers.size),
             icon = "list-music",
             actions = {
-                ModalTonalButton("Close") { collectionMenu = null }
+                ModalTonalButton(tr("common.close")) { collectionMenu = null }
             },
         ) {
             if (!isCustom) {
                 ModalOptionRow(
-                    title = if (pinned) "Unpin playlist" else "Pin playlist",
-                    subtitle = if (pinned) "Remove from top of Playlists" else "Keep at top of Playlists",
+                    title = if (pinned) tr("music.unpinPlaylist") else tr("music.pinPlaylist"),
+                    subtitle = if (pinned) tr("music.unpinPlaylist.desc") else tr("music.pinPlaylist.desc"),
                     icon = "pin",
                     selected = pinned,
                 ) {
@@ -1350,7 +1378,7 @@ fun MusicScreen(
                 }
             }
             ModalOptionRow(
-                title = "Edit $kindWord name",
+                title = if (isCustom) tr("music.editAlbum") else tr("music.editPlaylist"),
                 icon = "pencil",
             ) {
                 name = c.name
@@ -1358,7 +1386,7 @@ fun MusicScreen(
                 collectionMenu = null
             }
             ModalOptionRow(
-                title = "Change cover artwork",
+                title = tr("music.changeCover"),
                 icon = "image",
             ) {
                 collectionMenu = null
@@ -1367,17 +1395,17 @@ fun MusicScreen(
                 }
             }
             ModalOptionRow(
-                title = "Export $kindWord (.m3u8)",
+                title = if (isCustom) tr("music.exportAlbum") else tr("music.exportPlaylist"),
                 icon = "download",
             ) {
                 collectionMenu = null
                 pickers.exportPlaylist(c.id, c.name)
             }
             ModalOptionRow(
-                title = "Remove duplicate songs",
+                title = tr("music.removeDuplicates"),
                 subtitle =
-                    if (dupCount > 0) "$dupCount duplicate ${if (dupCount == 1) "entry" else "entries"} found"
-                    else "No duplicate songs in this $kindWord",
+                    if (dupCount > 0) tr(if (dupCount == 1) "music.removeDuplicates.found.one" else "music.removeDuplicates.found.other", "count" to dupCount)
+                    else if (isCustom) tr("music.removeDuplicates.noneAlbum") else tr("music.removeDuplicates.nonePlaylist"),
                 icon = "list-checks",
             ) {
                 collectionMenu = null
@@ -1385,8 +1413,8 @@ fun MusicScreen(
                 else g.message.value = "No duplicate songs in ${c.name}"
             }
             ModalOptionRow(
-                title = "Delete $kindWord",
-                subtitle = "Audio files in storage are kept",
+                title = if (isCustom) tr("music.deleteAlbum") else tr("music.deletePlaylist"),
+                subtitle = tr("music.deleteCollection.desc"),
                 icon = "trash-2",
                 danger = true,
             ) {
@@ -1396,11 +1424,10 @@ fun MusicScreen(
         }
     }
     removeDuplicatesTarget?.let { (c, count) ->
-        val kindWord = if (c.kind == "custom") "album" else "playlist"
         Confirmation(
-            "Remove $count ${if (count == 1) "duplicate song" else "duplicate songs"}?",
-            "Keeps the first occurrence of each song in \"${c.name}\" in $kindWord order.",
-            "Remove duplicates",
+            tr("music.removeDuplicates.title"),
+            tr(if (count == 1) "music.removeDuplicates.confirm.one" else "music.removeDuplicates.confirm.other", "count" to count, "name" to c.name) + " " + tr("music.removeDuplicates.keepOrder"),
+            tr("music.removeDuplicates"),
             { removeDuplicatesTarget = null },
             danger = true,
             icon = "list-checks",
@@ -1416,13 +1443,13 @@ fun MusicScreen(
         AppModalDialog(
             onDismissRequest = { artistMenu = null },
             title = artistName,
-            subtitle = "Artist actions",
+            subtitle = tr("music.artistActions"),
             icon = "music-2",
-            actions = { ModalTonalButton("Close") { artistMenu = null } },
+            actions = { ModalTonalButton(tr("common.close")) { artistMenu = null } },
         ) {
             ModalOptionRow(
-                title = if (pinned) "Unpin artist" else "Pin artist",
-                subtitle = if (pinned) "Remove from top of Artists" else "Keep at top of Artists",
+                title = if (pinned) tr("music.unpinArtist") else tr("music.pinArtist"),
+                subtitle = if (pinned) tr("music.unpinArtist.desc") else tr("music.pinArtist.desc"),
                 icon = "pin",
                 selected = pinned,
             ) {
@@ -1432,7 +1459,7 @@ fun MusicScreen(
         }
     }
     delete?.let { c ->
-        Confirmation("Delete ${c.name}?", "Audio files are kept.", "Delete", { delete = null }) {
+        Confirmation(tr("music.deleteNamed", "name" to c.name), tr("music.deleteCollection.desc"), tr("common.delete"), { delete = null }) {
             g.task {
                 g.library.deleteCollection(c.id)
                 if (c.id in pinnedPlaylists) {
@@ -1474,26 +1501,28 @@ fun MusicScreen(
                     }
             }
         }
-    if (trash)
+    if (trash) {
+        val trashCount = actualIds.distinct().size
         Confirmation(
-            "Move ${actualIds.distinct().size} songs to Trash?",
-            "Local files stay recoverable until you empty Trash. Unavailable songs are removed as library entries; removals sync to your paired desktop.",
-            "Move to Trash",
+            tr(if (trashCount == 1) "music.bulk.trashMobileTitle.one" else "music.bulk.trashMobileTitle.other", "count" to trashCount),
+            tr("music.bulk.trashMobileNote"),
+            tr("music.bulk.moveToTrash"),
             { trash = false },
         ) {
             g.task { g.library.trash(actualIds.distinct()) }
             closeSelection()
         }
+    }
     if (batchEdit)
         AppModalDialog(
             onDismissRequest = { batchEdit = false },
-            title = "Batch edit tags",
-            subtitle = "${actualIds.distinct().size} selected · blank fields keep existing tags",
+            title = tr("music.bulk.editTags"),
+            subtitle = tr("music.bulk.editTagsHint", "count" to actualIds.distinct().size),
             icon = "pencil",
             actions = {
-                ModalTonalButton("Cancel") { batchEdit = false }
+                ModalTonalButton(tr("common.cancel")) { batchEdit = false }
                 ModalPrimaryButton(
-                    "Apply",
+                    tr("common.apply"),
                     icon = "check",
                     enabled =
                         batchArtist.isNotBlank() ||
@@ -1513,12 +1542,12 @@ fun MusicScreen(
             },
         ) {
             Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Input(batchArtist, { batchArtist = it }, "Artist / creator")
-                Input(batchAlbum, { batchAlbum = it }, "Album")
-                Input(batchAlbumArtist, { batchAlbumArtist = it }, "Album artist")
+                Input(batchArtist, { batchArtist = it }, tr("common.artistCreator"))
+                Input(batchAlbum, { batchAlbum = it }, tr("common.album"))
+                Input(batchAlbumArtist, { batchAlbumArtist = it }, tr("common.albumArtist"))
                 ModalOptionRow(
-                    title = if (batchCover.isNotBlank()) "Artwork selected" else "Set shared cover",
-                    subtitle = if (batchCover.isNotBlank()) "Tap to replace selected image" else "Choose an image for all selected songs",
+                    title = if (batchCover.isNotBlank()) tr("music.bulk.artworkSelected") else tr("music.bulk.setSharedArtwork"),
+                    subtitle = if (batchCover.isNotBlank()) tr("music.bulk.artworkReplaceHint") else tr("music.bulk.artworkSharedHint"),
                     icon = "image",
                     selected = batchCover.isNotBlank(),
                 ) {
@@ -1529,12 +1558,12 @@ fun MusicScreen(
     cleanPreview?.let { changes ->
         AppModalDialog(
             onDismissRequest = { cleanPreview = null },
-            title = "Clean ${changes.size} song titles?",
-            subtitle = "Strips (Official Audio), (Official Video), [Lyrics], etc.",
+            title = tr(if (changes.size == 1) "music.bulk.cleanTitlesTitleCount.one" else "music.bulk.cleanTitlesTitleCount.other", "count" to changes.size),
+            subtitle = tr("music.bulk.cleanTitlesHint"),
             icon = "check",
             actions = {
-                ModalTonalButton("Cancel") { cleanPreview = null }
-                ModalPrimaryButton("Clean titles", icon = "check") {
+                ModalTonalButton(tr("common.cancel")) { cleanPreview = null }
+                ModalPrimaryButton(tr(if (changes.size == 1) "music.bulk.cleanButton.one" else "music.bulk.cleanButton.other", "count" to changes.size), icon = "check") {
                     val ids = changes.map { it.first }
                     cleanPreview = null
                     closeSelection()
@@ -1570,8 +1599,9 @@ fun TrackListRow(
     onExpand: () -> Unit,
     onAction: (String) -> Unit,
     onStep: (Int) -> Unit = {},
-    removeFromCollectionLabel: String = "Remove from playlist",
+    removeFromCollectionLabel: String = "Remove from Playlist",
     onRemoveFromCollection: (() -> Unit)? = null,
+    likedFlow: kotlinx.coroutines.flow.Flow<Boolean>? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
     Row(
@@ -1596,15 +1626,15 @@ fun TrackListRow(
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
-                track.title.ifBlank { "Unknown title" },
+                track.title.ifBlank { tr("common.unknownTitle") },
                 fontSize = 14.sp,
                 lineHeight = 18.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                track.artist.ifBlank { "Unknown artist" } +
-                    if (!track.available) " · Unavailable" else "",
+                track.artist.ifBlank { tr("common.unknownArtist") } +
+                    if (!track.available) " · " + tr("common.unavailable") else "",
                 fontSize = 12.sp,
                 lineHeight = 16.sp,
                 maxLines = 1,
@@ -1627,45 +1657,51 @@ fun TrackListRow(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Box {
-            IconAction("ellipsis", "Song actions") { menu = true }
-            DropdownMenu(menu, { menu = false }) {
-                for ((label, action, icon) in
-                    listOf(
-                        Triple("Play next", "next", "skip-forward"),
-                        Triple("Add to playlist", "add", "list-music"),
-                        Triple("Playback speed", "speed", "play"),
-                        Triple("Song volume", "volume", "volume-2"),
-                        Triple("Equalizer", "eq", "settings"),
-                        Triple("Like / unlike", "like", "heart"),
-                        Triple("Edit metadata", "metadata", "pencil"),
-                        Triple("Information", "info", "info"),
-                        Triple("Link", "link", "external-link"),
-                    )) DropdownMenuItem(
-                    text = { Text(label) },
-                    leadingIcon = { Glyph(icon) },
-                    onClick = {
-                        menu = false
-                        onAction(action)
-                    },
-                )
-                if (onRemoveFromCollection != null) {
-                    DropdownMenuItem(
-                        text = { Text(removeFromCollectionLabel) },
-                        leadingIcon = { Glyph("x") },
+            IconAction("ellipsis", tr("player.songActions")) { menu = true }
+            if (menu) {
+                val liked by (likedFlow ?: remember { flowOf(false) }).collectAsStateWithLifecycle(false)
+                DropdownMenu(true, { menu = false }) {
+                    val likeLabel =
+                        if (likedFlow == null) tr("player.likeToggle")
+                        else if (liked) tr("player.likeRemove") else tr("player.likeAdd")
+                    for ((label, action, icon) in
+                        listOf(
+                            Triple(tr("music.bulk.playNext"), "next", "skip-forward"),
+                            Triple(tr("music.bulk.addToPlaylist"), "add", "list-music"),
+                            Triple(tr("player.speed"), "speed", "play"),
+                            Triple(tr("player.songVolume"), "volume", "volume-2"),
+                            Triple(tr("player.eq"), "eq", "settings"),
+                            Triple(likeLabel, "like", if (liked) "heart-filled" else "heart"),
+                            Triple(tr("player.metadata.title"), "metadata", "pencil"),
+                            Triple(tr("player.songInfo"), "info", "info"),
+                            Triple(tr("player.sourceLink"), "link", "external-link"),
+                        )) DropdownMenuItem(
+                        text = { Text(label) },
+                        leadingIcon = { Glyph(icon) },
                         onClick = {
                             menu = false
-                            onRemoveFromCollection()
+                            onAction(action)
+                        },
+                    )
+                    if (onRemoveFromCollection != null) {
+                        DropdownMenuItem(
+                            text = { Text(removeFromCollectionLabel) },
+                            leadingIcon = { Glyph("x") },
+                            onClick = {
+                                menu = false
+                                onRemoveFromCollection()
+                            },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text(tr("music.bulk.moveToTrash"), color = MaterialTheme.colorScheme.error) },
+                        leadingIcon = { Glyph("trash-2", tint = MaterialTheme.colorScheme.error) },
+                        onClick = {
+                            menu = false
+                            onAction("trash")
                         },
                     )
                 }
-                DropdownMenuItem(
-                    text = { Text("Move to Trash", color = MaterialTheme.colorScheme.error) },
-                    leadingIcon = { Glyph("trash-2", tint = MaterialTheme.colorScheme.error) },
-                    onClick = {
-                        menu = false
-                        onAction("trash")
-                    },
-                )
             }
         }
     }
@@ -1707,10 +1743,10 @@ fun PlaylistChooser(
     val singleTrackId = ids.singleOrNull()
     AppModalDialog(
         onDismissRequest = onDismiss,
-        title = "Add to playlist",
-        subtitle = "${ids.size} ${if (ids.size == 1) "song" else "songs"} selected",
+        title = tr("music.bulk.addToPlaylist"),
+        subtitle = tr(if (ids.size == 1) "common.songsSelected.one" else "common.songsSelected.other", "count" to ids.size),
         icon = "list-music",
-        actions = { ModalTonalButton("Close", onClick = onDismiss) },
+        actions = { ModalTonalButton(tr("common.close"), onClick = onDismiss) },
     ) {
         SearchBarField(
             value = search,
@@ -1718,13 +1754,13 @@ fun PlaylistChooser(
                 search = it
                 if (confirmName.isNotEmpty()) confirmName = ""
             },
-            placeholder = "Find or name a playlist",
+            placeholder = tr("music.bulk.findOrNamePlaylist"),
         )
         when {
             confirmName.isNotBlank() -> {
                 ModalSectionCard(highlighted = true) {
                     Text(
-                        "Create playlist \"$confirmName\" and add ${ids.size} ${if (ids.size == 1) "song" else "songs"}?",
+                        tr(if (ids.size == 1) "music.bulk.createPlaylistConfirm.one" else "music.bulk.createPlaylistConfirm.other", "name" to confirmName, "count" to ids.size),
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
                     )
@@ -1733,13 +1769,13 @@ fun PlaylistChooser(
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        ModalTonalButton("Edit") {
+                        ModalTonalButton(tr("music.bulk.editName")) {
                             customName = confirmName
                             confirmName = ""
                             enteringCustomName = true
                         }
-                        ModalTonalButton("Cancel") { confirmName = "" }
-                        ModalPrimaryButton("Create & add", icon = "check") {
+                        ModalTonalButton(tr("common.cancel")) { confirmName = "" }
+                        ModalPrimaryButton(tr("music.bulk.createAndAdd"), icon = "check") {
                             val target = confirmName
                             confirmName = ""
                             g.task {
@@ -1752,10 +1788,10 @@ fun PlaylistChooser(
             }
             enteringCustomName -> {
                 ModalSectionCard {
-                    Input(customName, { customName = it }, "New playlist name")
+                    Input(customName, { customName = it }, tr("music.bulk.newPlaylistName"))
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                        ModalTonalButton("Cancel") { enteringCustomName = false }
-                        ModalPrimaryButton("Create & add", icon = "check", enabled = customName.isNotBlank()) {
+                        ModalTonalButton(tr("common.cancel")) { enteringCustomName = false }
+                        ModalPrimaryButton(tr("music.bulk.createAndAdd"), icon = "check", enabled = customName.isNotBlank()) {
                             val target = customName.trim()
                             enteringCustomName = false
                             g.task {
@@ -1769,8 +1805,8 @@ fun PlaylistChooser(
             else -> {
                 val typed = search.trim()
                 ModalOptionRow(
-                    title = if (typed.isNotEmpty()) "Create playlist \"$typed\"" else "Create playlist",
-                    subtitle = if (typed.isNotEmpty()) "Use this name & add selected songs" else "Enter a new playlist name",
+                    title = if (typed.isNotEmpty()) tr("music.bulk.createPlaylistNamed", "name" to typed) else tr("music.bulk.createPlaylist"),
+                    subtitle = if (typed.isNotEmpty()) tr("music.bulk.createPlaylistUseName") else tr("music.bulk.createPlaylistHintMobile"),
                     icon = "plus",
                     selected = typed.isNotEmpty(),
                 ) {
@@ -1806,10 +1842,10 @@ fun PlaylistChooser(
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                 Text(c.name, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
-                                if (pinned) Glyph("pin", "Pinned", Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
+                                if (pinned) Glyph("pin", tr("common.pinned"), Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
                             }
                             Text(
-                                (if (entries.size == 1) "1 song" else "${entries.size} songs") + if (already) " · Already added" else "",
+                                tr(if (entries.size == 1) "common.songs.one" else "common.songs.other", "count" to entries.size) + if (already) " · " + tr("music.alreadyAdded") else "",
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1825,8 +1861,8 @@ fun PlaylistChooser(
                 item(key = "liked", contentType = "liked") {
                     val alreadyLiked = singleTrackId != null && singleTrackId in likes
                     ModalOptionRow(
-                        title = "Liked Songs",
-                        subtitle = (if (likes.size == 1) "1 song" else "${likes.size} songs") + if (alreadyLiked) " · Already added" else "",
+                        title = tr("music.likedSongs"),
+                        subtitle = tr(if (likes.size == 1) "common.songs.one" else "common.songs.other", "count" to likes.size) + if (alreadyLiked) " · " + tr("music.alreadyAdded") else "",
                         icon = "heart",
                         trailingIcon = "chevron-right",
                     ) {
@@ -1838,7 +1874,7 @@ fun PlaylistChooser(
                 PlaylistRow(c, false)
             }
             if (pinnedEditable.isEmpty() && unpinnedEditable.isEmpty() && !showLiked) {
-                item(contentType = "empty") { Hint("No matching playlists") }
+                item(contentType = "empty") { Hint(tr("music.empty.noMatchPlaylists")) }
             }
         }
     }
@@ -1858,18 +1894,18 @@ private fun PlaylistSongPicker(tracks: List<Track>, onDismiss: () -> Unit, onAdd
     }
     AppModalDialog(
         onDismissRequest = onDismiss,
-        title = "Add songs",
-        subtitle = "${selected.size} ${if (selected.size == 1) "song" else "songs"} selected",
+        title = tr("music.addSongs"),
+        subtitle = tr(if (selected.size == 1) "common.songsSelected.one" else "common.songsSelected.other", "count" to selected.size),
         icon = "plus",
         actions = {
-            ModalTonalButton("Cancel", onClick = onDismiss)
-            ModalPrimaryButton("Add (${selected.size})", icon = "check", enabled = selected.isNotEmpty()) {
+            ModalTonalButton(tr("common.cancel"), onClick = onDismiss)
+            ModalPrimaryButton(tr("music.addCount", "count" to selected.size), icon = "check", enabled = selected.isNotEmpty()) {
                 onAdd(tracks.asSequence().filter { it.id in selectedIds }.map { it.id }.toList())
             }
         },
     ) {
-        SearchBarField(query, { query = it }, "Search library")
-        if (filtered.isEmpty()) Hint(if (tracks.isEmpty()) "Your library has no songs yet" else "No matching songs")
+        SearchBarField(query, { query = it }, tr("music.search.library"))
+        if (filtered.isEmpty()) Hint(if (tracks.isEmpty()) tr("music.empty.library") else tr("music.empty.noMatchSongs"))
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             items(filtered, key = { it.id }) { track ->
                 val isChecked = track.id in selectedIds
@@ -1893,7 +1929,7 @@ private fun PlaylistSongPicker(tracks: List<Track>, onDismiss: () -> Unit, onAdd
                         Column(Modifier.weight(1f)) {
                             Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
                             Text(
-                                track.artist + if (!track.available) " · Unavailable" else "",
+                                track.artist + if (!track.available) " · " + tr("common.unavailable") else "",
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,

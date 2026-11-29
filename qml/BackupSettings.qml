@@ -4,7 +4,7 @@ import QtQuick.Layouts
 
 ColumnLayout {
     spacing: 16
-    Label { text: "Backup and restore"; color: Theme.text; font.pixelSize: 20; font.weight: Font.DemiBold }
+    Label { text: Theme.t("settings.category.backup"); color: Theme.text; font.pixelSize: 20; font.weight: Font.DemiBold }
     Rectangle {
         Layout.fillWidth: true
         implicitHeight: backupCard.implicitHeight + 36
@@ -18,13 +18,13 @@ ColumnLayout {
             anchors.margins: 18
             spacing: 14
             Label {
-                text: "ZIP archive"
+                text: Theme.t("settings.backup.zipArchive")
                 color: Theme.text
                 font.pixelSize: 15
                 font.weight: Font.Medium
             }
             Label {
-                text: "Includes audio, playlists, likes, covers, source links, and song modifiers. Settings, listening statistics, and histories stay on this device."
+                text: Theme.t("settings.backup.desc")
                 color: Theme.muted
                 font.pixelSize: 12
                 wrapMode: Text.WordWrap
@@ -33,8 +33,8 @@ ColumnLayout {
             Flow {
                 Layout.fillWidth: true
                 spacing: 10
-                FlatButton { text: "Back up library"; glyph: "download"; outlined: true; enabled: !app.backup.busy; onClicked: app.backup.chooseBackup() }
-                FlatButton { text: "Restore library"; glyph: "folder"; outlined: true; enabled: !app.backup.busy; onClicked: app.backup.chooseRestore(app.settings.musicDir) }
+                FlatButton { text: Theme.t("settings.backup.backupLibrary"); glyph: "download"; outlined: true; enabled: !app.backup.busy; onClicked: app.backup.chooseBackup() }
+                FlatButton { text: Theme.t("settings.backup.restoreLibrary"); glyph: "folder"; outlined: true; enabled: !app.backup.busy; onClicked: app.backup.chooseRestore(app.settings.musicDir) }
             }
             Label {
                 visible: app.backup.state !== "Idle"
@@ -52,7 +52,11 @@ ColumnLayout {
             }
             Label {
                 visible: app.backup.state === "Restore ready"
-                text: (app.backup.preview.collections || 0) + " collections · merges into " + app.settings.musicDir + "/Restored. Existing edits and playlist order are kept."
+                readonly property int collCount: app.backup.preview.collections || 0
+                text: Theme.t("settings.backup.restoreSummary", {
+                    collections: Theme.t(collCount === 1 ? "common.collections.one" : "common.collections.other", {count: collCount}),
+                    path: app.settings.musicDir
+                })
                 color: Theme.muted
                 font.pixelSize: 12
                 wrapMode: Text.WordWrap
@@ -72,12 +76,12 @@ ColumnLayout {
                 visible: app.backup.busy
                 FlatButton {
                     visible: app.backup.state === "Backup ready" || app.backup.state === "Restore ready"
-                    text: app.backup.state === "Backup ready" ? ((app.backup.preview.omissions || []).length ? "Back up available files" : "Create backup") : "Merge library"
+                    text: app.backup.state === "Backup ready" ? ((app.backup.preview.omissions || []).length ? Theme.t("settings.backup.backupAvailable") : Theme.t("settings.backup.createBackup")) : Theme.t("settings.backup.mergeLibrary")
                     glyph: "check"
                     primary: true
                     onClicked: app.backup.confirm()
                 }
-                FlatButton { text: "Cancel"; glyph: "x"; outlined: true; onClicked: app.backup.cancel() }
+                FlatButton { text: Theme.t("common.cancel"); glyph: "x"; outlined: true; onClicked: app.backup.cancel() }
             }
         }
     }

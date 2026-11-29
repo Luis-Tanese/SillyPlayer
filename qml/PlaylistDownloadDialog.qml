@@ -9,7 +9,7 @@ AppDialog {
     anchors.centerIn: parent
     width: Math.min(parent.width - 40, 720)
     height: Math.min(parent.height - 40, 690)
-    title: online.playlist.title || "Download YouTube playlist / mix"
+    title: online.playlist.title || Theme.t("browse.playlist.title")
     standardButtons: Dialog.Close
     property bool createLocal: false
     onClosed: online.playlist.dismiss()
@@ -20,7 +20,7 @@ AppDialog {
             destination.text = app.settings.musicDir;
             again.checked = false;
             dialog.createLocal = false;
-            localName.text = online.playlist.title || "Downloaded playlist";
+            localName.text = online.playlist.title || Theme.t("browse.playlist.defaultName");
             dialog.open();
         }
     }
@@ -38,23 +38,23 @@ AppDialog {
                 id: link
                 objectName: "playlistDownloadUrl"
                 Layout.fillWidth: true
-                placeholderText: "Paste a YouTube playlist or mix URL"
+                placeholderText: Theme.t("browse.playlist.urlPlaceholder")
                 onAccepted: online.playlist.load(text)
             }
-            FlatButton { text: "Load"; enabled: !online.playlist.loading && !!link.text.trim(); onClicked: online.playlist.load(link.text) }
+            FlatButton { text: Theme.t("common.load"); enabled: !online.playlist.loading && !!link.text.trim(); onClicked: online.playlist.load(link.text) }
         }
         Label {
             Layout.fillWidth: true
-            text: online.playlist.mix ? "Mix snapshot: YouTube may change its order or available songs. Only selected, loaded entries will download." : "Choose songs to download. More entries load in batches of 50. Availability is checked when each download starts."
+            text: online.playlist.mix ? Theme.t("browse.playlist.mixHint") : Theme.t("browse.playlist.batchHint")
             color: Theme.muted
             wrapMode: Text.WordWrap
         }
         RowLayout {
             Layout.fillWidth: true
-            Label { text: online.playlist.selectedCount + " selected · " + online.playlist.entries.length + " loaded"; color: Theme.text; Layout.fillWidth: true }
+            Label { text: Theme.t("browse.playlist.counts", {selected: online.playlist.selectedCount, loaded: online.playlist.entries.length}); color: Theme.text; Layout.fillWidth: true }
             FlatButton {
                 objectName: "playlistSelectAll"
-                text: online.playlist.allSelected ? "Deselect all" : "Select all"
+                text: online.playlist.allSelected ? Theme.t("common.deselectAll") : Theme.t("common.selectAll")
                 enabled: online.playlist.entries.length > 0
                 onClicked: online.playlist.toggleAll()
             }
@@ -95,7 +95,7 @@ AppDialog {
                         Layout.fillWidth: true
                         spacing: 3
                         Label { text: row.record.position + ". " + row.record.title; color: row.record.selectable ? Theme.text : Theme.muted; elide: Text.ElideRight; Layout.fillWidth: true }
-                        Label { text: row.record.selectable ? (row.record.uploader || "Unknown uploader") : row.record.reason; color: Theme.muted; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                        Label { text: row.record.selectable ? (row.record.uploader || Theme.t("common.unknownArtist")) : row.record.reason; color: Theme.muted; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
                     }
                     Label { text: row.record.duration > 0 ? app.time(row.record.duration) : ""; color: Theme.muted; font.pixelSize: 11 }
                 }
@@ -106,48 +106,48 @@ AppDialog {
             AppBusy { visible: online.playlist.loading; running: visible; implicitWidth: 20; implicitHeight: 20 }
             Label { text: online.playlist.message; color: Theme.muted; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             FlatButton {
-                text: online.playlist.hasMore ? "Load more" : "Retry"
+                text: online.playlist.hasMore ? Theme.t("common.loadMore") : Theme.t("common.retry")
                 visible: online.playlist.hasMore || (online.playlist.url && !online.playlist.entries.length)
                 enabled: !online.playlist.loading
                 onClicked: online.playlist.loadMore()
             }
-            FlatButton { text: "Cancel loading"; visible: online.playlist.loading; onClicked: online.playlist.cancel() }
+            FlatButton { text: Theme.t("browse.playlist.cancelLoading"); visible: online.playlist.loading; onClicked: online.playlist.cancel() }
         }
         RowLayout {
             Layout.fillWidth: true
-            AppCombo { id: format; model: ["Original audio", "MP3"]; Layout.preferredWidth: 170 }
-            Label { text: "Best source audio"; color: Theme.muted; Layout.fillWidth: true }
+            AppCombo { id: format; model: [Theme.t("browse.format.original"), "MP3"]; Layout.preferredWidth: 170 }
+            Label { text: Theme.t("browse.format.bestSource"); color: Theme.muted; Layout.fillWidth: true }
         }
         RowLayout {
             Layout.fillWidth: true
-            AppField { id: destination; Layout.fillWidth: true; placeholderText: "Download folder"; Accessible.name: "Playlist download folder" }
-            FlatButton { text: "Change"; glyph: "folder"; onClicked: { const path = app.chooseFolder(destination.text); if (path) destination.text = path; } }
+            AppField { id: destination; Layout.fillWidth: true; placeholderText: Theme.t("browse.downloadFolder"); Accessible.name: Theme.t("browse.downloadFolder") }
+            FlatButton { text: Theme.t("common.change"); glyph: "folder"; onClicked: { const path = app.chooseFolder(destination.text); if (path) destination.text = path; } }
         }
         FlatButton {
             objectName: "createDownloadedPlaylist"
-            text: "Create a local playlist"
+            text: Theme.t("browse.playlist.createLocal")
             glyph: "list-music"
             checked: dialog.createLocal
-            onClicked: { dialog.createLocal = !dialog.createLocal; if (dialog.createLocal) localName.text = online.playlist.title || "Downloaded playlist"; }
+            onClicked: { dialog.createLocal = !dialog.createLocal; if (dialog.createLocal) localName.text = online.playlist.title || Theme.t("browse.playlist.defaultName"); }
         }
         AppField {
             id: localName
             objectName: "downloadedPlaylistName"
             visible: dialog.createLocal
             Layout.fillWidth: true
-            placeholderText: "Playlist name"
-            Accessible.name: "Local playlist name"
+            placeholderText: Theme.t("browse.playlist.namePlaceholder")
+            Accessible.name: Theme.t("browse.playlist.namePlaceholder")
         }
         Label {
             visible: dialog.createLocal
-            text: "Selected songs are added in source order as downloads finish. Existing downloaded songs are reused; failed songs stay out until a retry succeeds."
+            text: Theme.t("browse.playlist.createHint")
             color: Theme.muted; wrapMode: Text.WordWrap; Layout.fillWidth: true
         }
-        AppCheck { id: again; text: "Download completed songs again" }
+        AppCheck { id: again; text: Theme.t("browse.playlist.downloadCompletedAgain") }
         FlatButton {
             objectName: "downloadPlaylistSelection"
             Layout.alignment: Qt.AlignRight
-            text: dialog.createLocal ? "Download and create playlist" : "Download " + online.playlist.selectedCount + " selected"
+            text: dialog.createLocal ? Theme.t("browse.playlist.downloadAndCreate") : Theme.t("browse.playlist.downloadSelected", {count: online.playlist.selectedCount})
             glyph: "download"
             primary: true
             enabled: online.playlist.selectedCount > 0 && !online.playlist.loading && !!destination.text.trim() && (!dialog.createLocal || !!localName.text.trim())

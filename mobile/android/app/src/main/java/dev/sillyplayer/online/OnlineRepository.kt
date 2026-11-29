@@ -195,7 +195,7 @@ class OnlineRepository(private val g: Graph) {
                 }
                 if (q.startsWith("http://") || q.startsWith("https://")) {
                     if (dev.sillyplayer.online.provider(q) == "invalid") {
-                        g.message.value = "Use an HTTP or HTTPS media link"
+                        g.message.value = "Use an HTTP or HTTPS link"
                         return@launch
                     }
                     if (
@@ -215,7 +215,7 @@ class OnlineRepository(private val g: Graph) {
                     return@launch
                 }
                 if (provider == "direct") {
-                    g.message.value = "Paste an HTTP or HTTPS audio link"
+                    g.message.value = "Use an HTTP or HTTPS link"
                     return@launch
                 }
                 val previous = searches.value[provider] ?: SearchState()
@@ -597,7 +597,7 @@ class OnlineRepository(private val g: Graph) {
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { failures += "${job.title}: ${e.message}" }
         }
-        g.message.value = "Repaired $repaired downloaded songs" + if (failures.isEmpty()) "" else "\n" + failures.joinToString("\n")
+        g.message.value = "Repaired $repaired downloaded ${if (repaired == 1) "song" else "songs"}" + if (failures.isEmpty()) "" else "\n" + failures.joinToString("\n")
     }
 
     suspend fun attach(job: DownloadJob, indexed: Track? = null) {

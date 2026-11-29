@@ -117,7 +117,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
     if (showPlaybackError)
         AppModalDialog(
             onDismissRequest = { showPlaybackError = false },
-            title = "Playback error details",
+            title = "Playback Error Details",
             icon = "info",
             danger = true,
             actions = { ModalPrimaryButton("Close") { showPlaybackError = false } },
@@ -148,22 +148,32 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
             .padding(bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        val categoryLabels =
+            mapOf(
+                "Appearance" to tr("settings.category.appearance"),
+                "Playback" to tr("settings.category.playback"),
+                "Library and storage" to tr("settings.category.library"),
+                "Phone sync" to tr("settings.category.sync"),
+                "Backup and restore" to tr("settings.category.backup"),
+                "Permissions" to tr("settings.category.permissions"),
+                "About" to tr("settings.category.about"),
+            )
         if (category == null) {
             Text(
-                "Settings",
+                tr("settings.title"),
                 fontSize = 22.sp,
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.padding(bottom = 4.dp),
             )
             val categories =
                 listOf(
-                    Triple("Appearance", "settings", "Palette and light or dark mode"),
-                    Triple("Playback", "play", "Equalizer, sleep timer, fades and audio ducking"),
-                    Triple("Library and storage", "folder", "Music folders, database backup and Trash"),
-                    Triple("Phone sync", "rotate-ccw", "Wi-Fi sync, QR pairing and conflicts"),
-                    Triple("Backup and restore", "download", "Export and restore portable ZIP archives"),
-                    Triple("Permissions", "info", "Storage and notification permissions"),
-                    Triple("About", "info", "Version, licenses and developer tools"),
+                    Triple("Appearance", "settings", tr("settings.category.appearance.desc")),
+                    Triple("Playback", "play", tr("settings.category.playback.desc")),
+                    Triple("Library and storage", "folder", tr("settings.category.library.desc")),
+                    Triple("Phone sync", "rotate-ccw", tr("settings.category.sync.desc")),
+                    Triple("Backup and restore", "download", tr("settings.category.backup.desc")),
+                    Triple("Permissions", "info", tr("settings.category.permissions.desc")),
+                    Triple("About", "info", tr("settings.category.about.desc")),
                 )
             for ((name, icon, desc) in categories) {
                 Surface(
@@ -187,7 +197,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                         }
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(name, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface)
+                            Text(categoryLabels[name] ?: name, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface)
                             Text(desc, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Glyph("arrow-right", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -200,8 +210,8 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                IconAction("arrow-left", "Back to Settings") { category = null }
-                Text(category ?: "", fontSize = 20.sp, color = MaterialTheme.colorScheme.onSurface)
+                IconAction("arrow-left", tr("settings.back")) { category = null }
+                Text(categoryLabels[category] ?: (category ?: ""), fontSize = 20.sp, color = MaterialTheme.colorScheme.onSurface)
             }
         }
         if (category == "Permissions") {
@@ -249,39 +259,39 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
             }
         }
         if (category == "Playback") {
-            SettingsCard("Audio & timer") {
+            SettingsCard(tr("settings.playback.audioTransitions")) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SettingsAction("Equalizer", "settings") { eq = true }
+                    SettingsAction(tr("player.eq"), "settings") { eq = true }
                     SettingsAction(
-                        if (prefs.sleepEnd > 0) "Sleep timer active" else "Sleep timer",
+                        if (prefs.sleepEnd > 0) tr("settings.playback.sleepTimerActive") else tr("player.sleepTimer"),
                         "clock",
                         primary = prefs.sleepEnd > 0,
                     ) {
                         sleep = true
                     }
                     if (playbackError.isNotBlank())
-                        SettingsAction("Last playback error", "info", danger = true) { showPlaybackError = true }
+                        SettingsAction(tr("settings.playback.lastError"), "info", danger = true) { showPlaybackError = true }
                 }
             }
-            SettingsCard("Focus & transitions") {
-                Choice("Smart shuffle", prefs.smartShuffle) { on ->
+            SettingsCard(tr("settings.playback.focusFades")) {
+                Choice(tr("settings.playback.smartShuffle"), prefs.smartShuffle) { on ->
                     g.task { g.prefs.update { it.copy(smartShuffle = on) } }
                 }
-                Hint("Avoids playing the same artist back to back and favors songs you haven't heard recently.")
+                Hint(tr("settings.playback.smartShuffle.desc"))
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Choice("Lower volume on notifications (duck)", prefs.duckAudio) { on ->
+                Choice(tr("settings.playback.duckVolume"), prefs.duckAudio) { on ->
                     g.task { g.prefs.update { it.copy(duckAudio = on) } }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Choice("Fade out on pause", prefs.pauseFade) { on ->
+                Choice(tr("settings.playback.pauseFade"), prefs.pauseFade) { on ->
                     g.task { g.prefs.update { it.copy(pauseFade = on) } }
                 }
                 if (prefs.pauseFade) {
                     var ms by remember(prefs.fadeMs) { mutableFloatStateOf(prefs.fadeMs.toFloat()) }
-                    Text("Fade duration · %.2f s".format(ms / 1000), fontSize = 13.sp)
+                    Text(tr("settings.playback.fadeDurationValue", "seconds" to "%.2f".format(ms / 1000)), fontSize = 13.sp)
                     Slider(
                         ms,
                         { ms = it },
@@ -293,12 +303,12 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                     )
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Choice("Smooth transition fade between songs", prefs.crossfadeMs > 0) { on ->
+                Choice(tr("settings.playback.crossfade"), prefs.crossfadeMs > 0) { on ->
                     g.task { g.prefs.update { it.copy(crossfadeMs = if (on) 3000 else 0) } }
                 }
                 if (prefs.crossfadeMs > 0) {
                     var cf by remember(prefs.crossfadeMs) { mutableFloatStateOf(prefs.crossfadeMs.toFloat()) }
-                    Text("Transition fade · %.1f s".format(cf / 1000), fontSize = 13.sp)
+                    Text(tr("settings.playback.transitionFadeValue", "seconds" to "%.1f".format(cf / 1000)), fontSize = 13.sp)
                     Slider(
                         cf,
                         { cf = it },
@@ -312,7 +322,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
             }
         }
         if (category == "Library and storage") {
-            SettingsCard("Music folders", status) {
+            SettingsCard("Music Folders", status) {
                 for (root in roots) Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     shape = MaterialTheme.shapes.small,
@@ -329,21 +339,21 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        IconAction("folder", "Locate moved folder") { pickers.folder("replace:" + root.id) }
+                        IconAction("folder", "Locate Moved Folder") { pickers.folder("replace:" + root.id) }
                         IconAction(
                             "trash-2",
-                            "Move all songs in this folder to Trash",
+                            "Move Folder Songs to Trash",
                             enabled = root.available && !sync.busy && !backup.busy && !resetting,
                         ) { clearWatchedRoot = root }
-                        IconAction("x", "Remove watched folder") { g.task { g.library.removeRoot(root.id) } }
+                        IconAction("x", "Remove Watched Folder") { g.task { g.library.removeRoot(root.id) } }
                     }
                 }
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SettingsAction("Add folder", "folder") { pickers.folder("root") }
-                    SettingsAction("Add files", "plus") { pickers.files() }
+                    SettingsAction("Add Folder", "folder") { pickers.folder("root") }
+                    SettingsAction("Add Files", "plus") { pickers.files() }
                     SettingsAction("Rescan", "rotate-ccw", !backup.busy) { g.task { g.library.reconcile(true) } }
                 }
             }
@@ -370,9 +380,9 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
             val clearingFolder by g.library.clearingFolder.collectAsStateWithLifecycle()
             val clearFolderStatus by g.library.clearFolderStatus.collectAsStateWithLifecycle()
             val songs by g.library.tracks.collectAsStateWithLifecycle()
-            SettingsCard("Song storage", selectedFolderName) {
+            SettingsCard("Download Folder", selectedFolderName) {
                 Hint(
-                    "Audio files and the SillyPlayer SQLite database (.sillyplayer-library-*.sqlite3) are saved in this folder so your songs, playlists, likes, listening history and settings survive uninstalling."
+                    "Keeps downloaded audio and a portable library copy so playlists, likes, history, and settings survive reinstalling."
                 )
                 Hint(lastSavedLabel)
                 Hint(recoveryStatus)
@@ -380,16 +390,16 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SettingsAction("Choose audio folder", "folder", !clearingFolder) { pickers.folder("destination") }
+                    SettingsAction("Change Folder", "folder", !clearingFolder) { pickers.folder("destination") }
                     SettingsAction(
-                        if (savingDb) "Saving database…" else "Save database now",
+                        if (savingDb) "Saving Database…" else "Save Database Now",
                         "download",
                         prefs.musicDir.isNotBlank() && !savingDb && !clearingFolder && !resetting,
                     ) {
                         g.task { g.library.recovery.saveNow(allowEmpty = false) }
                     }
                     SettingsAction(
-                        "Clear audio folder",
+                        "Clear Folder",
                         "trash-2",
                         prefs.musicDir.isNotBlank() && !sync.busy && !backup.busy && !copyingMusic && !clearingFolder && !resetting,
                         danger = true,
@@ -401,7 +411,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                 else Hint(clearFolderStatus)
                 if (songs.any { it.uri.startsWith("file:") && "/music/Synced/" in it.uri && !it.deleted })
                     SettingsAction(
-                        "Copy app-stored songs to selected folder",
+                        "Copy App-Stored Songs to Folder",
                         "folder",
                         prefs.musicDir.isNotBlank() && !copyingMusic && !clearingFolder && !backup.busy,
                     ) {
@@ -409,12 +419,12 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                     }
                 Hint(copyMusicStatus)
             }
-            SettingsCard("Library tools") {
+            SettingsCard("Library Tools") {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SettingsAction("Find missing files", "folder", !checking) {
+                    SettingsAction("Find Missing Files", "folder", !checking) {
                         checking = true
                         g.task {
                             try {
@@ -436,7 +446,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                             }
                         }
                     }
-                    SettingsAction("Find exact duplicates", "list-checks", !checking) {
+                    SettingsAction("Find Exact Duplicates", "list-checks", !checking) {
                         checking = true
                         g.task {
                             try {
@@ -446,23 +456,23 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                             }
                         }
                     }
-                    SettingsAction("Repair downloaded songs", "rotate-ccw", !checking) {
+                    SettingsAction("Repair Downloaded Songs", "rotate-ccw", !checking) {
                         checking = true
                         g.task { try { g.online.repairDownloadedSongs() } finally { checking = false } }
                     }
-                    SettingsAction("Reinstate folder", "folder", !checking && !resetting) {
+                    SettingsAction("Reinstate Folder", "folder", !checking && !resetting) {
                         pickers.folder("reinstate")
                     }
                 }
-                if (checking) Progress("Checking library")
+                if (checking) Progress("Checking Library…")
             }
             SettingsCard("Playlists") {
-                Choice("Allow duplicate songs in playlists", prefs.allowPlaylistDuplicates) { on ->
+                Choice("Allow Duplicate Songs in Playlists", prefs.allowPlaylistDuplicates) { on ->
                     g.task { g.prefs.update { it.copy(allowPlaylistDuplicates = on) } }
                 }
-                Hint("Off by default. When off, adding songs skips entries already in the playlist while keeping existing duplicates intact.")
+                Hint("Off by default. Skips songs already in the playlist while keeping existing duplicates.")
             }
-            SettingsCard("Trash", "${trash.size} files · kept until you empty Trash") {
+            SettingsCard("Trash", "${trash.size} ${if (trash.size == 1) "file" else "files"} · kept until you empty Trash") {
                 for (entry in trash.take(30)) Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -480,19 +490,19 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
             }
         }
         if (category == "Backup and restore") {
-            SettingsCard("ZIP archive", "Desktop-compatible ZIP: audio, playlists, likes, artwork and song modifiers.") {
+            SettingsCard("ZIP Archive", "Includes audio, playlists, likes, covers, source links, and song modifiers.") {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SettingsAction("Back up library", "download", !backup.busy, primary = true) {
+                    SettingsAction("Back Up Library", "download", !backup.busy, primary = true) {
                         g.task { exportPreview = g.backup.preview() }
                     }
-                    SettingsAction("Restore backup", "folder", !backup.busy) { restoreInfo = true }
+                    SettingsAction("Restore Library", "folder", !backup.busy) { restoreInfo = true }
                 }
                 if (backup.busy) {
                     Progress(backup.stage, backup.progress)
-                    SettingsAction("Cancel backup / restore", "x", danger = true) { g.backup.cancel() }
+                    SettingsAction("Cancel", "x", danger = true) { g.backup.cancel() }
                 }
                 Hint(backup.message)
                 if (backup.omissions.isNotEmpty()) Hint("Omitted: " + backup.omissions.joinToString(", "))
@@ -502,7 +512,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
         if (category == "About") {
             val update by g.updates.state.collectAsStateWithLifecycle()
             SettingsCard("Updates", "Check GitHub releases for newer versions. Updates are never downloaded automatically.") {
-                Choice("Notify about updates", prefs.updateNotifications) { enabled ->
+                Choice("Notify About Updates", prefs.updateNotifications) { enabled ->
                     g.task { g.prefs.update { it.copy(updateNotifications = enabled) } }
                 }
                 FlowRow(
@@ -510,7 +520,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     SettingsAction(
-                        if (update.checking) "Checking…" else "Check for updates",
+                        if (update.checking) "Checking…" else "Check for Updates",
                         "rotate-ccw",
                         !update.checking,
                         primary = !update.updateAvailable,
@@ -525,10 +535,10 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                 }
                 if (update.status.isNotBlank()) Hint(update.status)
             }
-            SettingsCard("SillyPlayer ${dev.sillyplayer.BuildConfig.VERSION_NAME}", "Silly Cat Productions") {
-                SettingsAction("Third-party licenses", "info") { licenses = true }
+            SettingsCard("SillyPlayer", "Silly Cat Productions · Version ${dev.sillyplayer.BuildConfig.VERSION_NAME}") {
+                SettingsAction("Third-Party Licenses", "info") { licenses = true }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Choice("Developer mode", prefs.developerMode) { enabled ->
+                Choice("Developer Mode", prefs.developerMode) { enabled ->
                     g.task { g.prefs.update { it.copy(developerMode = enabled) } }
                 }
                 if (prefs.developerMode) DeveloperSettings(g)
@@ -539,11 +549,11 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
     if (sleep) SleepDialog(g) { sleep = false }
     if (eq) EqualizerDialog(g) { eq = false }
     if (clearFolder) {
-        val folderLabel = roots.firstOrNull { it.uri == prefs.musicDir }?.name ?: "selected audio folder"
+        val folderLabel = roots.firstOrNull { it.uri == prefs.musicDir }?.name ?: "selected folder"
         Confirmation(
-            "Clear audio folder?",
-            "This permanently deletes all audio files (and SillyPlayer Trash) inside \"$folderLabel\" and removes their songs from this phone's library.\n\nDesktop files are not deleted.",
-            "Delete all songs",
+            "Clear Audio Folder?",
+            "Permanently deletes all audio files and SillyPlayer Trash inside \"$folderLabel\" and removes them from this phone's library.\n\nDesktop files are untouched.",
+            "Delete All Songs",
             { clearFolder = false },
         ) {
             g.task { g.library.clearMusicFolder() }
@@ -551,8 +561,8 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
     }
     clearWatchedRoot?.let { root ->
         Confirmation(
-            "Move folder songs to Trash?",
-            "All songs from \"${root.name}\" will be moved to SillyPlayer Trash so you can restore them later or empty Trash.",
+            "Move Folder Songs to Trash?",
+            "Moves all songs from \"${root.name}\" to SillyPlayer Trash until you restore them or empty Trash.",
             "Move to Trash",
             { clearWatchedRoot = null },
         ) {
@@ -561,7 +571,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                 g.message.value =
                     when {
                         trashed == 0 && failed == 0 -> "No songs found in ${root.name}"
-                        failed > 0 -> "Moved $trashed songs to Trash · $failed failed"
+                        failed > 0 -> "Moved $trashed ${if (trashed == 1) "song" else "songs"} to Trash · $failed failed"
                         else -> "Moved $trashed ${if (trashed == 1) "song" else "songs"} to Trash"
                     }
             }
@@ -570,18 +580,18 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
     if (emptyTrash)
         Confirmation(
             "Empty Trash?",
-            "This permanently deletes all ${trash.size} files in SillyPlayer Trash.",
-            "Delete permanently",
+            "Permanently deletes all ${trash.size} ${if (trash.size == 1) "file" else "files"} in SillyPlayer Trash.",
+            "Delete Permanently",
             { emptyTrash = false },
         ) {
             g.task { g.library.emptyTrash() }
         }
     exportPreview?.let { (count, omissions) ->
         Confirmation(
-            "Back up $count songs?",
+            "Back Up $count ${if (count == 1) "Song" else "Songs"}?",
             if (omissions.isEmpty()) "Choose where to save the ZIP archive."
             else "Unavailable files will be omitted:\n" + omissions.take(15).joinToString("\n"),
-            "Continue",
+            "Create Backup",
             { exportPreview = null },
         ) {
             pickers.backup()
@@ -589,8 +599,8 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
     }
     if (restoreInfo)
         Confirmation(
-            "Restore library backup",
-            "Choose a SillyPlayer ZIP. Files and checksums are verified before anything is imported. Existing library edits are kept.",
+            "Restore Library",
+            "Choose a SillyPlayer ZIP. Files and checksums are verified before importing. Existing edits are kept.",
             "Choose ZIP",
             { restoreInfo = false },
         ) {
@@ -599,9 +609,9 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
     val restorePreview by g.backup.approval.collectAsStateWithLifecycle()
     restorePreview?.let { preview ->
         Confirmation(
-            "Restore ${preview.first} songs?",
-            "Verified archive · ${preview.second/(1024*1024)} MiB. Merge into the configured music folder without replacing existing edits.",
-            "Restore",
+            "Restore ${preview.first} ${if (preview.first == 1) "Song" else "Songs"}?",
+            "Verified archive · ${preview.second/(1024*1024)} MiB. Merges into your music folder without replacing existing edits.",
+            "Merge Library",
             { g.backup.confirmRestore(false) },
         ) {
             g.backup.confirmRestore(true)
@@ -610,17 +620,17 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
     missing?.let { rows ->
         AppModalDialog(
             onDismissRequest = { missing = null },
-            title = "Missing files",
-            subtitle = "${rows.size} ${if (rows.size == 1) "song" else "songs"}",
+            title = tr("settings.tools.missingFiles"),
+            subtitle = tr(if (rows.size == 1) "common.songs.one" else "common.songs.other", "count" to rows.size),
             icon = "folder",
-            actions = { ModalPrimaryButton("Close") { missing = null } },
+            actions = { ModalPrimaryButton(tr("common.close")) { missing = null } },
         ) {
             LazyColumn(Modifier.heightIn(max = 400.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (rows.isEmpty()) item { Hint("No missing files found") }
+                if (rows.isEmpty()) item { Hint(tr("settings.tools.noMissingFiles")) }
                 items(rows, key = { it.id }) { track ->
                     ModalOptionRow(
                         title = track.title,
-                        subtitle = "Tap to locate audio file",
+                        subtitle = tr("settings.tools.tapLocate"),
                         icon = "folder",
                         trailingIcon = "chevron-right",
                     ) {
@@ -651,22 +661,22 @@ private fun DuplicateDialog(g: Graph, groups: List<List<Track>>, onDismiss: () -
     var confirming by remember { mutableStateOf(false) }
     AppModalDialog(
         onDismissRequest = onDismiss,
-        title = "Exact duplicates",
-        subtitle = if (group != null) "Group ${index+1}/${groups.size}" else "Complete",
+        title = tr("settings.tools.exactDuplicates"),
+        subtitle = if (group != null) tr("settings.tools.groupProgress", "index" to (index + 1), "total" to groups.size) else tr("settings.tools.complete"),
         icon = "list-checks",
         actions = {
             if (group != null) {
-                ModalTonalButton("Skip") { index++ }
-                ModalPrimaryButton("Consolidate & Trash", icon = "trash-2", danger = true) { confirming = true }
+                ModalTonalButton(tr("common.skip")) { index++ }
+                ModalPrimaryButton(tr("settings.tools.consolidateShort"), icon = "trash-2", danger = true) { confirming = true }
             } else {
-                ModalPrimaryButton("Close") { onDismiss() }
+                ModalPrimaryButton(tr("common.close")) { onDismiss() }
             }
         },
     ) {
         Column(Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (group == null) Hint("No remaining duplicate groups")
+            if (group == null) Hint(tr("settings.tools.noRemainingDuplicates"))
             else {
-                Hint("Choose the copy to keep. Playlist occurrences and likes follow it.")
+                Hint(tr("settings.tools.chooseCopyToKeep"))
                 for (track in group) {
                     ModalOptionRow(
                         title = track.title,
@@ -680,16 +690,18 @@ private fun DuplicateDialog(g: Graph, groups: List<List<Track>>, onDismiss: () -
             }
         }
     }
-    if (confirming && group != null)
+    if (confirming && group != null) {
+        val extras = group.size - 1
         Confirmation(
-            "Consolidate duplicates?",
-            "Keep the selected song and move ${group.size-1} extra files to Trash. This does not permanently delete files.",
+            "Consolidate Duplicates?",
+            "Keep the selected song and move $extras extra ${if (extras == 1) "file" else "files"} to Trash.",
             "Consolidate",
             { confirming = false },
         ) {
             g.task { g.library.consolidate(keep, group.filter { it.id != keep }.map { it.id }) }
             index++
         }
+    }
 }
 
 @Composable
@@ -721,9 +733,9 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
     LaunchedEffect(pending) { if (pending.isNotBlank()) link = pending }
     val connected by g.sync.connectedPeer.collectAsStateWithLifecycle()
     SettingsCard(
-        "Pair desktop",
-        if (connected != null) "Connected · shared choices refresh while the app is open."
-        else "Enable Phone sync on desktop, then scan its QR code or paste its pairing link.",
+        "Pair Desktop",
+        if (connected != null) "Connected · shared choices refresh while open."
+        else "Enable Phone Sync on desktop, then scan its QR code or paste its pairing link.",
     ) {
         if (scanning)
             PairingQrScanner(
@@ -741,13 +753,13 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
                     }
                 },
             )
-        Input(link, { link = it }, "Pairing link")
+        Input(link, { link = it }, "Pairing Link")
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             SettingsAction("Scan QR", "search", primary = true) { scanning = true }
-            SettingsAction("Pair desktop", "plus", link.isNotBlank() && !sync.busy) {
+            SettingsAction("Pair Desktop", "plus", link.isNotBlank() && !sync.busy) {
                 g.task {
                     val paired = g.sync.pair(link)
                     link = ""
@@ -757,7 +769,7 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
         }
         if (sync.busy) {
             Progress(sync.stage, sync.progress)
-            SettingsAction("Cancel sync", "x", danger = true) { g.sync.cancel() }
+            SettingsAction("Cancel Sync", "x", danger = true) { g.sync.cancel() }
         }
         Hint(sync.message)
         if (resolution.message.isNotBlank() && resolution.message != sync.message) Hint(resolution.message)
@@ -768,9 +780,9 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SettingsAction("Choose music", "list-music", !sync.busy) { choosing = peer }
+                SettingsAction("Choose Music", "list-music", !sync.busy) { choosing = peer }
                 SettingsAction(
-                    if (sync.stage == "Paused") "Resume" else "Sync now",
+                    if (sync.stage == "Paused") "Resume" else "Sync Now",
                     "rotate-ccw",
                     !sync.busy,
                     primary = true,
@@ -794,20 +806,20 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
                     modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                 ) {
                     Column(Modifier.padding(12.dp)) {
-                        Text("${group.size} pending song changes · $peerName", fontSize = 14.sp)
-                        Hint("Review each song below, or resolve all ${group.size} song changes at once.")
+                        Text("${group.size} Song Conflicts · $peerName", fontSize = 14.sp)
+                        Hint("Review each song below, or resolve all ${group.size} at once.")
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            SettingsAction("Keep desktop for all (${group.size})", enabled = !sync.busy, primary = true) {
+                            SettingsAction("${tr("sync.conflict.keepDesktopAll")} (${group.size})", enabled = !sync.busy, primary = true) {
                                 val snapshot = group.toList()
                                 g.task {
                                     val result = g.sync.resolveMany(snapshot, false)
                                     g.message.value = result.message
                                 }
                             }
-                            SettingsAction("Keep phone for all (${group.size})", enabled = !sync.busy) {
+                            SettingsAction("${tr("sync.conflict.keepPhoneAll")} (${group.size})", enabled = !sync.busy) {
                                 val snapshot = group.toList()
                                 g.task {
                                     val result = g.sync.resolveMany(snapshot, true)
@@ -880,12 +892,12 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
     var query by remember { mutableStateOf("") }
     AppModalDialog(
         onDismissRequest = onDismiss,
-        title = "Music to synchronize",
-        subtitle = "Choose audio copied to this phone",
+        title = tr("sync.musicToSync"),
+        subtitle = tr("sync.musicToSyncDesc"),
         icon = "rotate-ccw",
         actions = {
-            ModalTonalButton("Cancel", onClick = onDismiss)
-            ModalPrimaryButton("Save & sync", icon = "check", enabled = all || selected.isNotEmpty()) {
+            ModalTonalButton(tr("common.cancel"), onClick = onDismiss)
+            ModalPrimaryButton(tr("sync.saveAndSync"), icon = "check", enabled = all || selected.isNotEmpty()) {
                 g.task {
                     g.sync.scope(peer, all, selected)
                     withContext(kotlinx.coroutines.Dispatchers.Main) {
@@ -899,8 +911,8 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
         },
     ) {
         ModalSectionCard {
-            Choice("Entire library", all) { all = it }
-            Hint("Library information and edits sync both ways. Audio is copied for the selection below.")
+            Choice(tr("sync.entireLibrary"), all) { all = it }
+            Hint(tr("sync.entireLibraryHint"))
         }
         if (!all) {
             val filteredCollections =
@@ -912,7 +924,7 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
                     if (query.isBlank()) tracks
                     else tracks.filter { it.title.contains(query, true) || it.artist.contains(query, true) }
                 }
-            SearchBarField(query, { query = it }, "Find songs or playlists")
+            SearchBarField(query, { query = it }, tr("sync.searchSongsOrPlaylists"))
             LazyColumn(Modifier.heightIn(max = 320.dp)) {
                 items(
                     filteredCollections,
@@ -949,10 +961,10 @@ fun SyncReviewPrompt(g: Graph) {
     if (sync.busy && sync.stage.startsWith("Applying song choices")) {
         AppModalDialog(
             onDismissRequest = {},
-            title = "Applying library choices",
+            title = tr("sync.applyingChoices"),
             icon = "rotate-ccw",
             dismissible = false,
-            actions = { ModalTonalButton("Cancel", "x") { g.sync.cancel() } },
+            actions = { ModalTonalButton(tr("common.cancel"), "x") { g.sync.cancel() } },
         ) {
             ModalSectionCard { Progress(sync.stage, sync.progress) }
         }
@@ -981,22 +993,22 @@ fun SyncReviewPrompt(g: Graph) {
         // keep choice buttons pinned in the fixed modal footer so users never have to scroll to pick a version
         AppModalDialog(
             onDismissRequest = { deferred.add(conflict.id) },
-            title = "Choose a library version",
-            subtitle = if (conflicts.size > 1) "${conflicts.size} remaining" else "Conflict review",
+            title = tr("sync.conflict.title"),
+            subtitle = if (conflicts.size > 1) tr("sync.remaining", "count" to conflicts.size) else tr("sync.conflictReview"),
             icon = "rotate-ccw",
             actions = {
                 TextButton(
                     onClick = { deferred.add(conflict.id) },
                     enabled = !sync.busy && !applying,
                 ) {
-                    Text("Later", maxLines = 1)
+                    Text(tr("common.later"), maxLines = 1)
                 }
                 ModalTonalButton(
-                    "Keep phone$countSuffix",
+                    "${tr("sync.conflict.keepPhone")}$countSuffix",
                     enabled = !sync.busy && !applying,
                 ) { choose(true) }
                 ModalPrimaryButton(
-                    "Keep desktop$countSuffix",
+                    "${tr("sync.conflict.keepDesktop")}$countSuffix",
                     enabled = !sync.busy && !applying,
                 ) { choose(false) }
             },
@@ -1098,24 +1110,26 @@ private fun ConflictView(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SettingsAction("Keep desktop$count", enabled = !syncBusy && !applying, primary = true) { choose(false) }
-                SettingsAction("Keep phone$count", enabled = !syncBusy && !applying) { choose(true) }
+                SettingsAction("${tr("sync.conflict.keepDesktop")}$count", enabled = !syncBusy && !applying, primary = true) { choose(false) }
+                SettingsAction("${tr("sync.conflict.keepPhone")}$count", enabled = !syncBusy && !applying) { choose(true) }
             }
         }
         if (conflict.entity == "tracks" && (sameDesktopSongs.size > 1 || bulk != null)) {
-            Choice("Apply to all ${bulk?.size ?: sameDesktopSongs.size} song conflicts", bulk != null) { checked ->
+            Choice("Apply to All ${bulk?.size ?: sameDesktopSongs.size} Songs", bulk != null) { checked ->
                 setBulk(if (checked) sameDesktopSongs.toList() else null)
             }
         }
         for (field in fields) {
             val label =
                 mapOf(
-                    "volumePercent" to "Song volume",
-                    "audioHash" to "Audio file",
+                    "volumePercent" to "Song Volume",
+                    "audioHash" to "Audio File",
                     "artHash" to "Artwork",
-                    "position" to "Playlist order",
-                    "entries" to "Playlist order",
+                    "position" to "Playlist Order",
+                    "entries" to "Playlist Order",
                     "deletion" to "Removal",
+                    "speed" to "Playback Speed",
+                    "nightcore" to "Nightcore / Daycore",
                 )[field] ?: field.replaceFirstChar { it.uppercase() }
             fun display(value: JsonElement?): String {
                 if (value == null || value == JsonNull) return "Removed"
@@ -1202,7 +1216,11 @@ fun StatisticsScreen(g: Graph, onPlay: (Track, List<Track>) -> Unit) {
     val milliseconds = remember(counters) { counters.sumOf { it.milliseconds } }
     val minutes = milliseconds / 60000
     val compact =
-        if (minutes >= 1440) "${minutes/1440}d${minutes/60%24}h" else "${minutes/60}h${minutes%60}m"
+        when {
+            minutes >= 1440 -> "${minutes / 1440}d ${minutes / 60 % 24}h"
+            minutes >= 60 -> "${minutes / 60}h ${minutes % 60}m"
+            else -> "${minutes}m"
+        }
     // compute insights off the main thread and only when the section is expanded
     val insightsState by
         produceState<ListeningInsights?>(null, insightsOpen, period, plays, counters, tracks) {
@@ -1280,9 +1298,15 @@ fun StatisticsScreen(g: Graph, onPlay: (Track, List<Track>) -> Unit) {
         contentPadding = PaddingValues(bottom = 16.dp),
     ) {
         item(contentType = "header") {
-            Section("Me!")
+            val dayLabel = tr("me.period.day")
+            val weekLabel = tr("me.period.week")
+            val monthLabel = tr("me.period.month")
+            val allLabel = tr("me.period.all")
+            val songsLabel = tr("music.tab.songs")
+            val artistsLabel = tr("music.tab.artists")
+            Section(tr("nav.me"))
             Text(
-                compact + " listened",
+                tr("me.listened", "time" to compact),
                 Modifier.clickable { exact = true }.padding(vertical = 8.dp),
                 fontSize = 28.sp,
             )
@@ -1292,21 +1316,25 @@ fun StatisticsScreen(g: Graph, onPlay: (Track, List<Track>) -> Unit) {
                     listOf("day", "week", "month", "all"),
                     label = {
                         when (it) {
-                            "day" -> "Today"
-                            "week" -> "Week"
-                            "month" -> "Month"
-                            else -> "All time"
+                            "day" -> dayLabel
+                            "week" -> weekLabel
+                            "month" -> monthLabel
+                            else -> allLabel
                         }
                     },
                 ) {
                     period = it
                 }
-                PickMenu(if (artists) "Artists" else "Songs", listOf("Songs", "Artists")) {
+                PickMenu(
+                    if (artists) "Artists" else "Songs",
+                    listOf("Songs", "Artists"),
+                    label = { if (it == "Artists") artistsLabel else songsLabel },
+                ) {
                     artists = it == "Artists"
                 }
                 Spacer(Modifier.weight(1f))
                 Action(
-                    if (insightsOpen) "Hide insights" else "Insights",
+                    if (insightsOpen) tr("me.hideInsights") else tr("me.insights"),
                     if (insightsOpen) "chevron-up" else "chevron-down",
                 ) {
                     insightsOpen = !insightsOpen
@@ -1319,20 +1347,22 @@ fun StatisticsScreen(g: Graph, onPlay: (Track, List<Track>) -> Unit) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 InsightCard(
-                    label = "Most heard artist",
+                    label = tr("me.mostHeardArtist"),
                     value = insights.topArtistName,
                     sub =
                         if (insights.topArtistPlays > 0)
-                            "${insights.topArtistPlays} " + if (insights.topArtistPlays == 1L) "play" else "plays"
-                        else "No plays",
+                            tr(if (insights.topArtistPlays == 1L) "common.plays.one" else "common.plays.other", "count" to insights.topArtistPlays)
+                        else tr("me.noPlays"),
                     modifier = Modifier.weight(1f),
                 )
                 InsightCard(
-                    label = "Plays & activity",
-                    value = "${insights.totalPlays} " + if (insights.totalPlays == 1L) "play" else "plays",
+                    label = tr("me.playsActivity"),
+                    value = tr(if (insights.totalPlays == 1L) "common.plays.one" else "common.plays.other", "count" to insights.totalPlays),
                     sub =
-                        if (period == "day") "${insights.uniqueArtists} artists · ${insights.streakDays}d streak"
-                        else "${insights.activeDays} active days · ${insights.streakDays}d streak",
+                        if (period == "day")
+                            tr(if (insights.uniqueArtists == 1) "me.dayStreak.one" else "me.dayStreak.other", "count" to insights.uniqueArtists, "streak" to insights.streakDays)
+                        else
+                            tr(if (insights.activeDays == 1) "me.activeDaysStreak.one" else "me.activeDaysStreak.other", "count" to insights.activeDays, "streak" to insights.streakDays),
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -1342,18 +1372,18 @@ fun StatisticsScreen(g: Graph, onPlay: (Track, List<Track>) -> Unit) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 InsightCard(
-                    label = "Top song",
+                    label = tr("me.topSong"),
                     value = insights.topTrackTitle,
                     sub =
                         if (insights.topTrackPlays > 0)
-                            "${insights.topTrackPlays} " + if (insights.topTrackPlays == 1L) "play" else "plays"
-                        else "No plays",
+                            tr(if (insights.topTrackPlays == 1L) "common.plays.one" else "common.plays.other", "count" to insights.topTrackPlays)
+                        else tr("me.noPlays"),
                     modifier = Modifier.weight(1f),
                 )
                 InsightCard(
-                    label = "Peak listening",
+                    label = tr("me.peakListening"),
                     value = insights.peakSummary,
-                    sub = "${insights.uniqueSongs} unique songs",
+                    sub = tr(if (insights.uniqueSongs == 1) "me.uniqueSongs.one" else "me.uniqueSongs.other", "count" to insights.uniqueSongs),
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -1377,8 +1407,8 @@ fun StatisticsScreen(g: Graph, onPlay: (Track, List<Track>) -> Unit) {
                             )
                             Text(
                                 if (insights.maxBucket > 0)
-                                    "Peak: ${insights.maxBucket} " + if (insights.maxBucket == 1) "play" else "plays"
-                                else "No plays",
+                                    tr("me.peak", "plays" to tr(if (insights.maxBucket == 1) "common.plays.one" else "common.plays.other", "count" to insights.maxBucket))
+                                else tr("me.noPlays"),
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1449,7 +1479,7 @@ fun StatisticsScreen(g: Graph, onPlay: (Track, List<Track>) -> Unit) {
                     Artwork(group.cover)
                     Spacer(Modifier.width(12.dp))
                     Text(group.name, Modifier.weight(1f))
-                    Hint(if (count == 1L) "1 play" else "$count plays")
+                    Hint(tr(if (count == 1L) "common.plays.one" else "common.plays.other", "count" to count))
                 }
             }
         } else {
@@ -1472,22 +1502,22 @@ fun StatisticsScreen(g: Graph, onPlay: (Track, List<Track>) -> Unit) {
                         )
                         Hint(track.artist)
                     }
-                    Hint(if (count == 1L) "1 play" else "$count plays")
+                    Hint(tr(if (count == 1L) "common.plays.one" else "common.plays.other", "count" to count))
                 }
             }
         }
         if (ordered.isEmpty())
-            item(contentType = "empty") { Hint("Play counts and listening time appear as you listen.") }
+            item(contentType = "empty") { Hint(tr("me.empty")) }
     }
     if (exact)
         AppModalDialog(
             onDismissRequest = { exact = false },
-            title = "Exact listening time",
+            title = tr("me.exactListeningTime"),
             icon = "clock",
-            actions = { ModalPrimaryButton("Close") { exact = false } },
+            actions = { ModalPrimaryButton(tr("common.close")) { exact = false } },
         ) {
             ModalSectionCard {
-                Text("${minutes/60}h${minutes%60}m", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Text("${minutes / 60}h ${minutes % 60}m", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 }
@@ -1538,9 +1568,9 @@ private fun LicensesDialog(g: Graph, onDismiss: () -> Unit) {
         }
     AppModalDialog(
         onDismissRequest = onDismiss,
-        title = "Third-party software",
+        title = tr("settings.about.thirdParty"),
         icon = "info",
-        actions = { ModalPrimaryButton("Close") { onDismiss() } },
+        actions = { ModalPrimaryButton(tr("common.close")) { onDismiss() } },
     ) {
         PickMenu(selected, names) { selected = it }
         ModalSectionCard {
@@ -1559,9 +1589,9 @@ private fun DeveloperSettings(g: Graph) {
     var confirming by remember { mutableStateOf(false) }
     var text by remember { mutableStateOf("") }
     var removeFiles by remember { mutableStateOf(false) }
-    Section("Developer tools")
-    Hint("Reset only this phone's library. Desktop music and media files are kept.")
-    SettingsAction("Reset phone library", "trash-2", !resetting && !sync.busy && !backup.busy, danger = true) {
+    Section(tr("settings.about.devTools"))
+    Hint(tr("settings.about.resetPhoneDesc"))
+    SettingsAction(tr("settings.about.resetPhone"), "trash-2", !resetting && !sync.busy && !backup.busy, danger = true) {
         text = ""
         removeFiles = false
         confirming = true
@@ -1569,35 +1599,35 @@ private fun DeveloperSettings(g: Graph) {
     if (confirming)
         AppModalDialog(
             onDismissRequest = { confirming = false },
-            title = "Reset phone library?",
+            title = tr("settings.about.resetPhoneTitle"),
             icon = "trash-2",
             danger = true,
             actions = {
-                ModalTonalButton("Cancel") { confirming = false }
-                ModalPrimaryButton("Reset phone library", "trash-2", text == "RESET", danger = true) {
+                ModalTonalButton(tr("common.cancel")) { confirming = false }
+                ModalPrimaryButton(tr("settings.about.resetPhone"), "trash-2", text == "RESET", danger = true) {
                     confirming = false
                     g.task { g.developer.reset(removeFiles) }
                 }
             },
         ) {
             Text(
-                "Removes songs, playlists, likes, listening and download history, watched folders and the playback queue from this phone. Original files in user folders and recoverable Trash are kept. Desktop music is unchanged. Pairing is kept with its sync cursor reset, so Sync can import the library again.",
+                tr("settings.about.resetPhoneConfirmDesc"),
                 fontSize = 13.sp,
                 lineHeight = 19.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Choice("Also delete app-private synced audio and artwork", removeFiles) {
+            Choice(tr("settings.about.resetDesktopCache"), removeFiles) {
                 removeFiles = it
             }
-            Input(text, { text = it }, "Type RESET")
+            Input(text, { text = it }, tr("settings.about.typeReset"))
         }
     if (resetting)
         AppModalDialog(
             onDismissRequest = {},
-            title = "Resetting phone library",
+            title = tr("settings.about.resettingPhone"),
             icon = "rotate-ccw",
             dismissible = false,
         ) {
-            ModalSectionCard { Progress("Clearing local records") }
+            ModalSectionCard { Progress(tr("settings.about.clearingLocalRecords")) }
         }
 }

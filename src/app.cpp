@@ -620,7 +620,7 @@ void App::playTrack(const QString &id, const QVariantList &ids,
   auto t = library.track(id);
   if (!t["available"].toBool() || !QFileInfo(t["path"].toString()).isFile()) {
     emit error(
-        "This track is unavailable. Reconnect its drive or rescan the folder.");
+        "This song is unavailable. Reconnect its drive or rescan the folder.");
     return;
   }
   entries.clear();
@@ -668,7 +668,7 @@ void App::playIndex(int i, bool force, bool autoTransition) {
   index = i;
   auto t = current();
   if (!QFileInfo(t["path"].toString()).isFile()) {
-    emit error("Track is unavailable: " + t["title"].toString());
+    emit error("Song unavailable: " + t["title"].toString());
     emit queueChanged();
     return;
   }
@@ -695,7 +695,7 @@ void App::advance(bool autoTransition) {
     }
   }
   music.stop();
-  emit error("No available tracks in this queue");
+  emit error("No available songs in this queue");
 }
 void App::next() {
   advance(false);
@@ -1070,7 +1070,7 @@ QVariantList App::collections() const {
       for (auto ait = b.artistHits.cbegin(); ait != b.artistHits.cend(); ++ait) {
         if (ait.value() > bestCount) { bestCount = ait.value(); bestKey = ait.key(); }
       }
-      owner = bestCount * 2 >= b.count ? b.artistDisplay.value(bestKey) : QStringLiteral("Various artists");
+      owner = bestCount * 2 >= b.count ? b.artistDisplay.value(bestKey) : QStringLiteral("Various Artists");
     }
     albumRows << QVariantMap{{"id", "album:" + it.key()},
                              {"album", b.title},
@@ -1193,8 +1193,8 @@ QVariantMap App::folderView(const QString &path) const {
 }
 void App::addFiles() {
   const auto files = QFileDialog::getOpenFileNames(
-      nullptr, "Add audio files", {},
-      "Audio files (*.mp3 *.flac *.ogg *.oga *.opus *.m4a *.aac *.wav *.webm *.mp4)");
+      nullptr, "Add Audio Files", {},
+      "Audio Files (*.mp3 *.flac *.ogg *.oga *.opus *.m4a *.aac *.wav *.webm *.mp4)");
   for (const auto &path : files) {
     if (!path.isEmpty()) library.importFile(path);
   }
@@ -1202,7 +1202,7 @@ void App::addFiles() {
 void App::coverCollection(const QString &id) {
   if(id=="recent" || id=="liked") return;
   QString path = QFileDialog::getOpenFileName(
-      nullptr, "Choose cover", {}, "Images (*.png *.jpg *.jpeg *.webp)");
+      nullptr, "Choose Cover", {}, "Images (*.png *.jpg *.jpeg *.webp)");
   if (path.isEmpty())
     return;
   QImage image(path);
@@ -1260,10 +1260,10 @@ void App::removeFromCollection(const QString &collection,
   emit collectionsChanged();
 }
 QString App::chooseFolder(const QString &initial) {
-  return QFileDialog::getExistingDirectory(nullptr, "Choose folder", initial);
+  return QFileDialog::getExistingDirectory(nullptr, "Choose Folder", initial);
 }
 QString App::chooseImage() {
-  return QFileDialog::getOpenFileName(nullptr, "Choose artwork", {},
+  return QFileDialog::getOpenFileName(nullptr, "Choose Artwork", {},
                                       "Images (*.png *.jpg *.jpeg *.webp)");
 }
 void App::openFile(const QString &path, bool folder) {
@@ -1353,7 +1353,7 @@ void App::trashTrack(const QString &id) {
 QVariantMap App::clearMusicFolder(const QString &folderPath) {
   if (library.scanning() || library.trashing() || library.inMaintenance() ||
       sync.busy() || backup.busy()) {
-    const QString msg = "Wait for current library, sync, or backup work to finish first";
+    const QString msg = "Wait for the current task to finish";
     emit error(msg);
     return {{"ok", false}, {"message", msg}};
   }
@@ -1411,7 +1411,7 @@ QVariantMap App::clearMusicFolder(const QString &folderPath) {
 QVariantMap App::reinstateFolder(const QString &folderPath) {
   if (library.scanning() || library.trashing() || library.inMaintenance() ||
       sync.busy() || backup.busy()) {
-    const QString msg = "Wait for current library, sync, or backup work to finish first";
+    const QString msg = "Wait for the current task to finish";
     emit error(msg);
     return {{"ok", false}, {"message", msg}};
   }
@@ -1432,7 +1432,7 @@ QVariantMap App::reinstateFolder(const QString &folderPath) {
 QVariantMap App::repairDownloadedSongs() {
   if (library.scanning() || library.trashing() || library.inMaintenance() ||
       sync.busy() || backup.busy()) {
-    const QString msg = "Wait for current library, sync, or backup work to finish first";
+    const QString msg = "Wait for the current task to finish";
     emit error(msg);
     return {{"ok", false}, {"message", msg}};
   }
@@ -1606,7 +1606,7 @@ QVariantMap App::exportPlaylistM3u(const QString &collectionId) {
   const QString suggested =
       QDir(settings().value("musicDir").toString()).filePath(safe + ".m3u8");
   const QString dest = QFileDialog::getSaveFileName(
-      nullptr, "Export playlist", suggested, "M3U Playlists (*.m3u8 *.m3u)");
+      nullptr, "Export Playlist", suggested, "M3U Playlists (*.m3u8 *.m3u)");
   if (dest.isEmpty())
     return {{"ok", false}, {"cancelled", true}, {"message", ""}};
   const QString content = formatM3u(tracks);
@@ -1624,7 +1624,7 @@ QVariantMap App::exportPlaylistM3u(const QString &collectionId) {
 }
 QVariantMap App::importPlaylistM3u() {
   const QString path = QFileDialog::getOpenFileName(
-      nullptr, "Import playlist", settings().value("musicDir").toString(),
+      nullptr, "Import Playlist", settings().value("musicDir").toString(),
       "M3U Playlists (*.m3u8 *.m3u);;All Files (*)");
   if (path.isEmpty())
     return {{"ok", false}, {"cancelled", true}, {"message", ""}};

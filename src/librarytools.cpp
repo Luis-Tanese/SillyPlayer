@@ -83,7 +83,7 @@ LibraryTools::LibraryTools(Store *store,Library *library,Player *p,QObject *pare
 LibraryTools::~LibraryTools() { shutdown(); }
 bool LibraryTools::begin() {
   if(held) return false;
-  if(!lib->beginMaintenance()) { status="Wait for indexing, tag edits, backup or Trash to finish"; emit changed(); return false; }
+  if(!lib->beginMaintenance()) { status="Wait for the current task to finish"; emit changed(); return false; }
   held=true; stopped=std::make_shared<std::atomic_bool>(false); fraction=-1; return true;
 }
 void LibraryTools::release() { if(held) { held=false; lib->endMaintenance(); } emit changed(); }
@@ -124,12 +124,12 @@ void LibraryTools::findMissing() {
 }
 void LibraryTools::chooseFile(const QString &id) {
   if(held) return;
-  const auto path=QFileDialog::getOpenFileName(nullptr,"Locate the missing song",{},"Audio (*.mp3 *.flac *.ogg *.oga *.opus *.m4a *.aac *.wav)");
+  const auto path=QFileDialog::getOpenFileName(nullptr,"Locate Missing Song",{},"Audio Files (*.mp3 *.flac *.ogg *.oga *.opus *.m4a *.aac *.wav *.webm *.mp4)");
   if(!path.isEmpty()) prepareFile(id,path);
 }
 void LibraryTools::chooseFolder(const QString &root) {
   if(held) return;
-  const auto path=QFileDialog::getExistingDirectory(nullptr,"Locate moved music folder"); if(!path.isEmpty()) prepareFolder(root,path);
+  const auto path=QFileDialog::getExistingDirectory(nullptr,"Locate Moved Folder"); if(!path.isEmpty()) prepareFolder(root,path);
 }
 void LibraryTools::prepareFile(const QString &id,const QString &path) {
   emit opened(); if(!begin()) return; mode="recover"; rootId.clear(); newRoot.clear();
@@ -287,7 +287,8 @@ void LibraryTools::completed() {
   worker.setFuture({});
   if(result.contains("error") || (*stopped && !finishing)) {
     if(operation=="Verifying duplicates") for(auto v:mergePlan["tracks"].toList()) s->exec("DELETE FROM track_hashes WHERE track=?",{v.toMap()["id"]});
-    status=result.value("error","Cancelled").toString();release();return;
+    const auto err = result.value("error","Cancelled").toString();
+    status = err == "Cancelled" ? "Canceled" : err; release(); return;
   }
   fraction=1;
   if(operation=="Finding missing files") {missingRows=result["missing"].toList();status=QString("%1 records need attention. Each row distinguishes absent files, unavailable storage and unresolved locations.").arg(missingRows.size());}

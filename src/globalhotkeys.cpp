@@ -183,15 +183,15 @@ Display *x11Display() {
 
 const QList<GlobalHotkeys::ActionSpec> &GlobalHotkeys::specs() {
   static const QList<ActionSpec> list{
-      {"playPause", "shortcuts.global.action.playPause", "Play / pause music", "Ctrl+Alt+Space"},
-      {"next", "shortcuts.global.action.next", "Next song", "Ctrl+Alt+Right"},
-      {"previous", "shortcuts.global.action.previous", "Previous song", "Ctrl+Alt+Left"},
-      {"stop", "shortcuts.global.action.stop", "Stop playback", ""},
-      {"volumeUp", "shortcuts.global.action.volumeUp", "Volume up 5%", "Ctrl+Alt+Up"},
-      {"volumeDown", "shortcuts.global.action.volumeDown", "Volume down 5%", "Ctrl+Alt+Down"},
-      {"mute", "shortcuts.global.action.mute", "Mute / unmute", "Ctrl+Alt+M"},
-      {"likeCurrent", "shortcuts.global.action.likeCurrent", "Like / unlike current song", "Ctrl+Alt+L"},
-      {"toggleWindow", "shortcuts.global.action.toggleWindow", "Show / hide SillyPlayer", ""},
+      {"playPause", "shortcuts.global.action.playPause", "Play / Pause Music", "Ctrl+Alt+Space"},
+      {"next", "shortcuts.global.action.next", "Next Song", "Ctrl+Alt+Right"},
+      {"previous", "shortcuts.global.action.previous", "Previous Song", "Ctrl+Alt+Left"},
+      {"stop", "shortcuts.global.action.stop", "Stop Playback", ""},
+      {"volumeUp", "shortcuts.global.action.volumeUp", "Volume Up 5%", "Ctrl+Alt+Up"},
+      {"volumeDown", "shortcuts.global.action.volumeDown", "Volume Down 5%", "Ctrl+Alt+Down"},
+      {"mute", "shortcuts.global.action.mute", "Mute / Unmute", "Ctrl+Alt+M"},
+      {"likeCurrent", "shortcuts.global.action.likeCurrent", "Like / Unlike Current Song", "Ctrl+Alt+L"},
+      {"toggleWindow", "shortcuts.global.action.toggleWindow", "Show / Hide SillyPlayer", ""},
   };
   return list;
 }
@@ -266,7 +266,7 @@ GlobalHotkeys::GlobalHotkeys(QObject *parent) : QObject(parent), m_bindings(defa
   m_supported = false;
   m_backend = "Unavailable";
 #endif
-  m_status = m_supported ? "Off" : (m_backend == "Wayland" ? "Wayland session" : "Unavailable");
+  m_status = m_supported ? "Off" : (m_backend == "Wayland" ? "Wayland Session" : "Unavailable");
 }
 
 GlobalHotkeys::~GlobalHotkeys() { unregisterAll(); }
@@ -383,7 +383,7 @@ void GlobalHotkeys::unregisterAll() {
 void GlobalHotkeys::applyRegistrations() {
   unregisterAll();
   if (!m_supported) {
-    m_status = m_backend == "Wayland" ? "Wayland session" : "Unavailable";
+    m_status = m_backend == "Wayland" ? "Wayland Session" : "Unavailable";
     return;
   }
   if (!m_enabled) {

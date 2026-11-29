@@ -112,7 +112,7 @@ void YouTubePlaylist::toggleAll() {
   emit changed();
 }
 QVariantMap YouTubePlaylist::download(const QString &kind,const QString &destination,bool again,const QString &playlistName) {
-  if(loading()) return {{"error","Wait for playlist loading to finish"}};
+  if(loading()) return {{"error","Wait for the current task to finish"}};
   QVariantList chosen;
   for(auto v:rows) if(selected.contains(v.toMap()["key"].toString())) chosen<<v;
   if(chosen.isEmpty()) return {{"error","Select at least one song"}};

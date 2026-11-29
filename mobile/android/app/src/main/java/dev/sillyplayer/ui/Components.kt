@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.LocalDensity
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.size.Scale
+import dev.sillyplayer.data.tr
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -55,7 +56,7 @@ fun time(milliseconds: Long): String {
 fun modifierLabel(track: Track): String =
     buildList {
             if (track.speed != 1f || track.nightcore)
-                add("%.2f×%s".format(track.speed, if (track.nightcore) " ${pitchEffectLabel(track.speed)}" else ""))
+                add("%.2f×%s".format(track.speed, if (track.nightcore) " · ${pitchEffectLabel(track.speed)}" else ""))
             if (track.volumePercent != 100f) add("Vol ${track.volumePercent.toInt()}%")
         }
         .joinToString(" · ")
@@ -350,7 +351,7 @@ fun SearchBarField(
         }
         if (value.isNotEmpty()) {
             IconButton(onClick = { onChange("") }, modifier = Modifier.size(34.dp)) {
-                Glyph("x", "Clear search", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Glyph("x", tr("common.clearSearch"), Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         trailing?.invoke()
@@ -469,7 +470,7 @@ fun SortControl(
             ) {
                 Glyph(
                     if (ascending) "arrow-up" else "arrow-down",
-                    if (ascending) "Ascending order" else "Descending order",
+                    if (ascending) tr("common.ascending") else tr("common.descending"),
                     Modifier.size(15.dp),
                     tint = MaterialTheme.colorScheme.primary,
                 )
@@ -818,7 +819,7 @@ fun Confirmation(
         icon = badgeIcon,
         danger = destructive,
         actions = {
-            ModalTonalButton("Cancel", onClick = onDismiss)
+            ModalTonalButton(tr("common.cancel"), onClick = onDismiss)
             ModalPrimaryButton(confirm, danger = destructive) {
                 onConfirm()
                 onDismiss()
@@ -849,11 +850,12 @@ fun SeekLine(
     val latestPosition by rememberUpdatedState(position)
     val accent = MaterialTheme.colorScheme.primary
     val rail = MaterialTheme.colorScheme.outlineVariant
+    val seekDesc = tr("player.seek")
     Canvas(
         Modifier.fillMaxWidth()
             .height(if (flushTop) 10.dp else 28.dp)
             .semantics {
-                contentDescription = "Seek"
+                contentDescription = seekDesc
                 progressBarRangeInfo =
                     ProgressBarRangeInfo(
                         if (duration > 0) position.toFloat() / duration else 0f,
@@ -987,7 +989,7 @@ fun DragReorderHandle(state: DragReorderState, key: Any, index: Int) {
     val latestIndex by rememberUpdatedState(index)
     Glyph(
         "grip-vertical",
-        "Drag to reorder",
+        tr("common.dragToReorder"),
         Modifier.size(38.dp).padding(8.dp).pointerInput(state, key) {
             detectDragGestures(
                 onDragStart = { state.start(key, latestIndex) },
@@ -1007,7 +1009,7 @@ fun DragGrip(onStep: (Int) -> Unit) {
     val latest by rememberUpdatedState(onStep)
     Glyph(
         "grip-vertical",
-        "Drag to reorder",
+        tr("common.dragToReorder"),
         Modifier.size(38.dp).padding(8.dp).pointerInput(Unit) {
             detectDragGestures(
                 onDragStart = { delta = 0f },

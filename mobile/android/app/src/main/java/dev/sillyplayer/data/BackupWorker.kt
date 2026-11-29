@@ -17,7 +17,7 @@ class BackupWorker(context: Context, parameters: WorkerParameters) :
                 applicationContext,
                 43818,
                 "SillyPlayer library",
-                if (restoring) "Verifying library backup" else "Backing up library",
+                if (restoring) "Verifying Backup" else "Backing Up Library",
             )
         )
         return try {
