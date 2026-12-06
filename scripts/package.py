@@ -31,8 +31,17 @@ media = root / ".deps/media"
 env = dict(os.environ, LD_LIBRARY_PATH=str(media / "lib")+":"+str(qtlib))
 copied = set()
 origins = {}
-# OS C library/loader and host graphics drivers remain part of the documented baseline.
-system = re.compile(r"^(ld-linux|lib(c|m|pthread|dl|rt|resolv|util|nss_.*|anl)\.so|lib(GL|EGL|GLX|GLdispatch|OpenGL|drm).*)")
+# OS C library/loader, host graphics drivers, and standard ABI-stable Linux desktop/audio/TLS baseline libs
+# stay unbundled so Linux shares clean code pages across processes (saves ~25-30 MiB PSS and avoids
+# loading duplicate libcrypto/libssl alongside host audio/X11 plugins).
+system = re.compile(
+    r"^(ld-linux|lib(c|m|pthread|dl|rt|resolv|util|nss_.*|anl|stdc\+\+|gcc_s|z|expat)\.so"
+    r"|lib(GL|EGL|GLX|GLdispatch|OpenGL|drm).*"
+    r"|lib(X11|Xau|Xdmcp|xcb)\.so"
+    r"|lib(glib-2\.0|gobject-2\.0|gio-2\.0|gmodule-2\.0|dbus-1)\.so"
+    r"|lib(fontconfig|freetype|harfbuzz|sqlite3|pipewire-0\.3|asound)\.so"
+    r"|lib(crypto|ssl)\.so\.3)"
+)
 
 def elf(path):
     try:
@@ -134,6 +143,7 @@ export QT_PLUGIN_PATH="$APP_DIR/plugins"
 export QML2_IMPORT_PATH="$APP_DIR/qml"
 export QML_IMPORT_PATH="$APP_DIR/qml"
 export QT_QUICK_CONTROLS_STYLE=Basic
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 exec "$APP_DIR/bin/sillyplayer" "$@"
 ''')
 (output / "sillyplayer").chmod(0o755)

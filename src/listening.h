@@ -38,7 +38,7 @@ private:
   Player *player;
   QString track, path, session;
   double totalMs=0, realMs=0, mediaMs=0, wallBudget=0, audioBudget=0;
-  qint64 started=0, qualifiedAt=0, lastObservation=0, lastSummary=0, lastPrune=0;
+  qint64 started=0, qualifiedAt=0, lastObservation=0, lastSummaryMinute=-1, lastPrune=0;
   struct PendingPlay { QString session, track; qint64 at; };
   QList<PendingPlay> pendingPlays;
   bool qualified=false, dirty=false, closed=false, reportedError=false;
@@ -46,4 +46,5 @@ private:
   QElapsedTimer clock;
   QTimer poller, checkpoint;
   void poll();
+  void updatePollInterval();
 };

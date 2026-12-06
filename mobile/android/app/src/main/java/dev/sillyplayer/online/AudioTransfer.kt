@@ -24,7 +24,7 @@ private inline fun <T> audioStorage(action: () -> T): T = try {
     throw IllegalStateException("Cannot write download storage: ${error.message}", error)
 }
 
-/** bounded youtube requests avoid the throttled single large response so other servers use normal GET */
+// bounded youtube requests avoid the throttled single large response so other servers use normal GET
 suspend fun transferAudio(http: OkHttpClient, url: String, headers: Map<String, String>, file: File,
     youtube: Boolean, progress: suspend (Long, Long) -> Unit) {
     check(!file.exists() || file.isFile) { "The download destination is not a file" }

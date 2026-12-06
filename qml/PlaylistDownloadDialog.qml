@@ -13,16 +13,17 @@ AppDialog {
     standardButtons: Dialog.Close
     property bool createLocal: false
     onClosed: online.playlist.dismiss()
+    function openWithState() {
+        link.text = online.playlist.url;
+        destination.text = app.settings.musicDir;
+        again.checked = false;
+        dialog.createLocal = false;
+        localName.text = online.playlist.title || Theme.t("browse.playlist.defaultName");
+        dialog.open();
+    }
     Connections {
         target: online.playlist
-        function onOpened() {
-            link.text = online.playlist.url;
-            destination.text = app.settings.musicDir;
-            again.checked = false;
-            dialog.createLocal = false;
-            localName.text = online.playlist.title || Theme.t("browse.playlist.defaultName");
-            dialog.open();
-        }
+        function onOpened() { dialog.openWithState(); }
     }
     ScrollView {
         id: form

@@ -11,6 +11,7 @@ class Player : public QObject {
   Q_PROPERTY(bool seekPending READ seekPending NOTIFY changed)
   Q_PROPERTY(quint64 generation READ generation NOTIFY changed)
   Q_PROPERTY(double position READ position NOTIFY positionChanged)
+  Q_PROPERTY(int positionSeconds READ positionSeconds NOTIFY positionSecondChanged)
   Q_PROPERTY(double duration READ duration NOTIFY changed)
   Q_PROPERTY(bool paused READ paused NOTIFY changed)
   Q_PROPERTY(bool pausing READ pausing NOTIFY changed)
@@ -25,11 +26,12 @@ public:
   explicit Player(bool video = false, QObject *parent = nullptr);
   ~Player();
   mpv_handle *handle() const { return m; }
-  double position() const { return pendingSeek ? seekTarget : (resumePaused && heldPosition >= 0 ? heldPosition : (pos < resumeFloor ? resumeFloor : pos)); }
+  double position() const;
+  int positionSeconds() const;
   bool seekPending() const { return pendingSeek; }
   quint64 generation() const { return mediaGeneration; }
   double playbackRate() const { return playbackSpeed; }
-  double transportPosition() const { return pos; }
+  double transportPosition() const;
   quint64 seekGeneration() const { return seekSerial; }
   QString mediaPath() const { return sourcePath; }
   double duration() const { return dur; }
@@ -59,12 +61,17 @@ public:
   int crossfadeMs() const { return transitionMs; }
   double transitionGainValue() const { return transitionGain; }
   void setEq(bool enabled, const QVariantList &gains);
+  QString activeEqFilter() const { return eqFilter; }
+  void setUiVisible(bool visible);
+  void requestPositionSync(bool force = false);
   QVariantMap bufferStats() const;
   void stop();
+  void releaseBackend();
   void shutdown();
 signals:
   void changed();
   void positionChanged();
+  void positionSecondChanged();
   void volumeChanged();
   void trackVolumeChanged();
   void effectiveVolumeChanged();
@@ -75,7 +82,11 @@ signals:
 
 private:
   mpv_handle *m = nullptr;
+  bool videoEnabled = false;
+  bool pitchFilterActive = false;
+  bool ensureMpv();
   QTimer timer;
+  QTimer uiPositionTimer, fadeOutWakeTimer;
   QTimer fadeTimer, transitionTimer, volumeTimer, speedTimer;
   int speedInFlight = 0, filtersInFlight = 0;
   bool startAfterSpeed = false;
@@ -83,6 +94,7 @@ private:
   bool sentPitch = false;
   static constexpr quint64 speedRequest = (quint64(1) << 63) | 2;
   static constexpr quint64 filtersRequest = (quint64(1) << 63) | 3;
+  static constexpr quint64 timePosRequest = (quint64(1) << 63) | 4;
   void flushSpeed();
   std::atomic_bool wakePending{false};
   bool volumeInFlight = false, volumeApplied = false;
@@ -92,9 +104,11 @@ private:
   bool fadeEnabled = false;
   int fadeMilliseconds = 300;
   int transitionMs = 0;
-  bool pendingFadeIn = false, fadingIn = false;
+  bool pendingFadeIn = false, fadingIn = false, fadingOut = false;
   double fadeGain = 1, transitionGain = 1, playbackSpeed = 1, songVolume = 100;
   double pos = 0, dur = 0, vol = 70, resumeAt = 0;
+  double anchorPos = 0, confirmedPos = 0;
+  bool anchorRunning = false, playbackRestarted = false, timePosInFlight = false, uiVisible = true;
   bool pause = true, canSeek = false, stalled = false, hasFile = false,
        resumePaused = false;
   QString err, backendError, eqFilter, sourcePath, sourceAudio;
@@ -103,13 +117,21 @@ private:
   bool pitchFollows = false, pendingSeek = false, seekStarted = false;
   double seekTarget = 0, heldPosition = -1, resumeFloor = -1;
   quint64 mediaGeneration = 0, seekSerial = 0;
-  QElapsedTimer seekClock, positionClock;
+  QElapsedTimer seekClock, anchorClock, syncClock;
   double lastEmittedPos = -1.0;
+  int lastEmittedSecond = -1;
+  double livePos() const;
+  void setAnchor(double seconds, bool confirmed = false);
+  void updatePlaybackClock();
+  void scheduleUiPositionTick();
+  void scheduleTransitionFadeOut();
+  void emitPositionSignals(bool force = false);
+  void onUiPositionTick();
+  void onFadeOutWake();
   void updateFilters();
   void resetFade();
   void resetTransitionFade();
   void startTransitionFadeIn();
-  void updateTransitionFadeOut();
   void writeVolume();
   void flushVolume();
   void loadMediaFile(const QString &path, const QString &audio, const QVariantMap &headers);

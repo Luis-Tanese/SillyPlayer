@@ -418,6 +418,11 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                         g.task { g.library.copyAppStoredMusic() }
                     }
                 Hint(copyMusicStatus)
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Choice(tr("settings.library.useUploaderAsArtist"), prefs.useUploaderAsArtist) { on ->
+                    g.task { g.prefs.update { it.copy(useUploaderAsArtist = on) } }
+                }
+                Hint(tr("settings.library.useUploaderAsArtistDesc"))
             }
             SettingsCard("Library Tools") {
                 FlowRow(

@@ -2,7 +2,7 @@ package dev.sillyplayer.data
 
 import kotlinx.serialization.json.*
 
-/** desktop SQLite exports flags as integers; Android uses JSON booleans */
+// desktop SQLite exports flags as integers; Android uses JSON booleans
 fun decodeBackupTrack(fields: JsonObject): Track {
     val normalized = fields.toMutableMap()
     normalized["nightcore"] =
@@ -13,7 +13,7 @@ fun decodeBackupTrack(fields: JsonObject): Track {
     return JsonCodec.decodeFromJsonElement<Track>(JsonObject(normalized))
 }
 
-/** a component survives track ID remapping, so repeated syncs merge by maxima */
+// a component survives track ID remapping, so repeated syncs merge by maxima
 fun mergeCounter(local: Counter?, remote: Counter): Counter {
     require(local == null || (local.device == remote.device && local.component == remote.component))
     return remote.copy(

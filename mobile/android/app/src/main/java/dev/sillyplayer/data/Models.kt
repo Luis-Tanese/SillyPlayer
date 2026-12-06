@@ -272,6 +272,7 @@ data class Preferences(
     val smartShuffle: Boolean = false,
     val duckAudio: Boolean = true,
     val allowPlaylistDuplicates: Boolean = false,
+    val useUploaderAsArtist: Boolean = true,
     val musicDir: String = "",
     val queue: QueueState = QueueState(),
     val sleepEnd: Long = 0,

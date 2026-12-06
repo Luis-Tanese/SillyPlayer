@@ -71,7 +71,7 @@ public:
   static QString tool(const QString &name);
   static QVariantMap normalizeResult(QVariantMap result);
   static QStringList baseArgs();
-  static QVariantMap musicMetadata(const QVariantMap &details);
+  static QVariantMap musicMetadata(const QVariantMap &details, bool useUploaderAsArtist = true);
 signals:
   void providerChanged();
   void searchChanged();

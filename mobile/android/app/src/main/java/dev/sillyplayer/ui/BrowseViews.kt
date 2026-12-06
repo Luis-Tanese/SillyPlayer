@@ -53,7 +53,6 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                         .clip(RoundedCornerShape(8.dp))
                         .clickable {
                             provider = key
-                            g.online.closePlayer()
                         }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -142,7 +141,7 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp)
                     ) {
                         Row(Modifier.fillMaxWidth()) {
-                            Action(tr("common.back"), "arrow-left") { g.online.closePlayer() }
+                            Action(tr("common.back"), "arrow-left") { g.online.dismissPlayerView() }
                             Spacer(Modifier.weight(1f))
                             Action(tr("browse.download"), "download") { downloading = source }
                         }
@@ -194,12 +193,26 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     IconAction(
+                                        "skip-back",
+                                        tr("player.seekBack15"),
+                                        enabled = matching && playback.owner == "online",
+                                    ) {
+                                        engine?.seekRelative(-dev.sillyplayer.media.ONLINE_SEEK_STEP_MS)
+                                    }
+                                    IconAction(
                                         if (matching && playback.owner == "online" && playback.playing)
                                             "pause"
                                         else "play",
                                         tr("player.playPause"),
                                     ) {
                                         if (matching) engine?.toggleOnline() else g.online.retryPlayback()
+                                    }
+                                    IconAction(
+                                        "skip-forward",
+                                        tr("player.seekForward15"),
+                                        enabled = matching && playback.owner == "online",
+                                    ) {
+                                        engine?.seekRelative(dev.sillyplayer.media.ONLINE_SEEK_STEP_MS)
                                     }
                                     Text(time(position), fontSize = 12.sp)
                                     Spacer(Modifier.weight(1f))

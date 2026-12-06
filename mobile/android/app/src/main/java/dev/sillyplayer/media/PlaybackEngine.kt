@@ -70,7 +70,7 @@ class PlaybackEngine(private val g: Graph) {
     val player =
         ExoPlayer.Builder(g.context, renderers)
             .setTrackSelector(trackSelector)
-            .setWakeMode(C.WAKE_MODE_LOCAL)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(DefaultDataSource.Factory(g.context, httpSource))
             )
@@ -124,6 +124,9 @@ class PlaybackEngine(private val g: Graph) {
     private var sleepFired = 0L
     private var playSession: Play? = null
     private var repairedAttemptTrackId = ""
+    private var onlineRecoveryTrackId = ""
+    private var onlineRecoveryAttempts = 0
+    private var onlineRecoveryJob: Job? = null
     private var sessionOccurrence: String? = null
     private var counted = 0L
     private data class PlaybackPrefsSnapshot(
@@ -217,6 +220,9 @@ class PlaybackEngine(private val g: Graph) {
                     listeningRunning = isPlaying && owner == "music"
                     advancing.value = isPlaying
                     if (isPlaying) {
+                        if (owner == "online") {
+                            onlineRecoveryAttempts = 0
+                        }
                         if (owner == "music" && awaitingFadeInStart && crossfadeMs > 0) {
                             awaitingFadeInStart = false
                             startTransitionFadeIn()
@@ -231,7 +237,7 @@ class PlaybackEngine(private val g: Graph) {
                 }
 
                 override fun onEvents(player: Player, events: Player.Events) {
-                    if (!changingQueue && events.containsAny(Player.EVENT_TIMELINE_CHANGED,
+                    if (owner == "music" && !changingQueue && events.containsAny(Player.EVENT_TIMELINE_CHANGED,
                             Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED, Player.EVENT_REPEAT_MODE_CHANGED,
                             Player.EVENT_MEDIA_ITEM_TRANSITION)) {
                         val actualMode = if (player.repeatMode == Player.REPEAT_MODE_ONE) 1 else if (player.shuffleModeEnabled) 2 else 0
@@ -258,6 +264,38 @@ class PlaybackEngine(private val g: Graph) {
                             .writeText(diagnostic)
                     }
                     val cause = generateSequence<Throwable>(error) { it.cause }.take(8).last()
+                    val activeOnline = if (owner == "online") online else null
+                    if (activeOnline != null) {
+                        val resumePos = player.currentPosition.coerceAtLeast(onlinePosition)
+                        onlinePosition = resumePos
+                        if (onlineRecoveryTrackId != activeOnline.id) {
+                            onlineRecoveryTrackId = activeOnline.id
+                            onlineRecoveryAttempts = 0
+                        }
+                        val recoverable =
+                            activeOnline.sourceProvider != "direct" &&
+                                (error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                                    error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+                                    error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
+                                    cause is java.io.IOException)
+                        if (recoverable && onlineRecoveryAttempts < 2) {
+                            // auto-refresh expired or interrupted stream urls so long background podcasts keep playing
+                            onlineRecoveryAttempts++
+                            val attempt = onlineRecoveryAttempts
+                            val trackId = activeOnline.id
+                            onlineRecoveryJob?.cancel()
+                            onlineRecoveryJob =
+                                scope.launch {
+                                    delay(if (attempt == 1) 400L else 2000L)
+                                    if (owner == "online" && online?.id == trackId) {
+                                        g.online.refreshActiveStream(resumePos)
+                                    }
+                                }
+                            return
+                        }
+                    }
                     val active = if (owner == "music") currentTrack() else null
                     val isSafMissing =
                         active != null &&
@@ -415,6 +453,10 @@ class PlaybackEngine(private val g: Graph) {
     private fun applyPlaybackMode(value: Int) {
         val wasShuffle = player.shuffleModeEnabled
         mode = value.coerceIn(0, 2)
+        if (owner != "music") {
+            refreshQueueOrder()
+            return
+        }
         val repeat = if (mode == 1) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_ALL
         changingQueue = true
         try {
@@ -440,7 +482,7 @@ class PlaybackEngine(private val g: Graph) {
         }
     }
 
-    /** rebuild only after mode, timeline, occurrence, or queue data changes */
+    // rebuild only after mode, timeline, occurrence, or queue data changes
     private fun refreshQueueOrder(): Boolean {
         if (changingQueue) return false
         val activeOrder = if (owner == "music" && player.mediaItemCount == local.entries.size) player.shuffleOrder else null
@@ -635,7 +677,7 @@ class PlaybackEngine(private val g: Graph) {
         if (player.playbackParameters != parameters) player.playbackParameters = parameters
     }
 
-    /** drain the old audio before a different song effect or transition fade can reach the output */
+    // drain the old audio before a different song effect or transition fade can reach the output
     private fun updateTransitionBoundary() {
         val current = currentTrack()
         val next = if (owner == "music" && mode != 1)
@@ -789,7 +831,50 @@ class PlaybackEngine(private val g: Graph) {
     }
 
     fun leaveBrowse() {
+        onlineRecoveryJob?.cancel()
         if (owner == "online") pause(false)
+    }
+
+    fun exitOnline() {
+        onlineRecoveryJob?.cancel()
+        if (owner != "online") return
+        saveOnline()
+        if (local.entries.isNotEmpty()) restoreLocal(false)
+        else {
+            owner = "music"
+            player.stop()
+            player.clearMediaItems()
+            publish()
+        }
+    }
+
+    fun toggleActive() {
+        if (owner == "online" && online != null) toggleOnline()
+        else toggleMusic()
+    }
+
+    fun seekRelative(deltaMs: Long) {
+        if (owner == "online") {
+            val dur = player.duration.takeIf { it > 0L } ?: ((online?.duration ?: 0.0) * 1000).toLong()
+            val currentPos = player.currentPosition.coerceAtLeast(0L)
+            val target = clampRelativeSeek(currentPos, deltaMs, dur)
+            onlinePosition = target
+            if (player.duration > 0L || player.isCurrentMediaItemSeekable) player.seekTo(target)
+            publish()
+        } else {
+            if (player.duration <= 0L) return
+            seek(clampRelativeSeek(player.currentPosition, deltaMs, player.duration), music = true)
+        }
+    }
+
+    fun skipNext() {
+        if (owner == "online" && online != null) seekRelative(ONLINE_SEEK_STEP_MS)
+        else next()
+    }
+
+    fun skipPrevious() {
+        if (owner == "online" && online != null) seekRelative(-ONLINE_SEEK_STEP_MS)
+        else previous()
     }
 
     private fun saveOnline() {
@@ -828,6 +913,7 @@ class PlaybackEngine(private val g: Graph) {
             player.setMediaItems(precomputedItems ?: local.entries.map(::item), index, local.position)
             applyShuffleOrder(savedShuffle)
         } finally { changingQueue = false }
+        applyPlaybackMode(mode)
         refreshQueueOrder()
         player.prepare()
         updateTransitionBoundary()
@@ -884,6 +970,11 @@ class PlaybackEngine(private val g: Graph) {
         onlineHeaders = headers
         onlineMime = mime
         httpSource.setDefaultRequestProperties(headers)
+        onlineRecoveryJob?.cancel()
+        if (onlineRecoveryTrackId != track.id) {
+            onlineRecoveryTrackId = track.id
+            onlineRecoveryAttempts = 0
+        }
         state.value = state.value.copy(error = "")
         saveLocal()
         flushListening()
@@ -892,6 +983,12 @@ class PlaybackEngine(private val g: Graph) {
         online = track
         player.setPauseAtEndOfMediaItems(false)
         player.pause()
+        // disable local queue repeat/shuffle so online streams stop cleanly at the end
+        changingQueue = true
+        try {
+            if (player.repeatMode != Player.REPEAT_MODE_OFF) player.repeatMode = Player.REPEAT_MODE_OFF
+            if (player.shuffleModeEnabled) player.shuffleModeEnabled = false
+        } finally { changingQueue = false }
         applyParameters(track)
         trackSelector.setParameters(
             trackSelector
@@ -972,7 +1069,7 @@ class PlaybackEngine(private val g: Graph) {
 
     fun updateTrack(track: Track) = updateTracks(listOf(track))
 
-    /** one queue pass per sync page instead of one full pass for each received song */
+    // one queue pass per sync page instead of one full pass for each received song
     fun updateTracks(tracks: kotlin.collections.Collection<Track>) {
         if (tracks.isEmpty()) return
         val byId = tracks.associateBy { it.id }
@@ -1232,7 +1329,7 @@ class PlaybackEngine(private val g: Graph) {
         }
     }
 
-    /** flush on pause/backgrounding; periodic checkpoints run only during playback */
+    // flush on pause/backgrounding; periodic checkpoints run only during playback
     fun checkpoint() {
         if (!ready.isCompleted || ready.isCancelled) return
         accountListening()
@@ -1267,6 +1364,9 @@ class PlaybackEngine(private val g: Graph) {
     private fun tick() {
         accountListening()
         updateTransitionFadeOut()
+        if (owner == "online") {
+            onlinePosition = player.currentPosition.coerceAtLeast(0L)
+        }
         val now = SystemClock.elapsedRealtime()
         if (now - lastPositionSave >= 30000L) {
             lastPositionSave = now

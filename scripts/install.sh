@@ -2,7 +2,7 @@
 set -euo pipefail
 source_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
 install_root="${SILLYPLAYER_INSTALL_ROOT:-$HOME/.local}"
-# Desktop launchers and symlinks must work independently of the caller's cwd.
+# desktop launchers and symlinks must work independently of the caller's cwd
 mkdir -p -- "$install_root"
 install_root="$(cd -- "$install_root" && pwd -P)"
 target="$install_root/opt/sillyplayer"
@@ -58,14 +58,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 mkdir -- "$stage/app" "$stage/saved"
 cp -a -- "$source_dir/." "$stage/app/"
-# An existing portable library belongs to the user, rather than to the release.
+# an existing portable library belongs to the user, rather than to the release
 if [[ -d "$target/bin/data" ]]; then
   rm -rf -- "$stage/app/bin/data"
   cp -a -- "$target/bin/data" "$stage/app/bin/data"
 fi
-# Validate the real executable, not just the environment-setting shell wrapper.
+# validate the real executable, not just the environment-setting shell wrapper
 QT_QPA_PLATFORM=offscreen "$stage/app/bin/sillyplayer" --version
-# Desktop Exec is not a shell: quote its path and escape desktop-entry special characters.
+# desktop Exec is not a shell: quote its path and escape desktop-entry special characters
 escaped="$(printf '%s' "$target/sillyplayer" | sed 's/\\/\\\\\\\\/g; s/"/\\\\"/g; s/`/\\\\`/g; s/\$/\\\\$/g; s/%/%%/g')"
 printf '[Desktop Entry]\nType=Application\nName=SillyPlayer\nExec="%s"\nIcon=sillyplayer\nCategories=AudioVideo;Audio;Player;\nTerminal=false\nStartupWMClass=SillyPlayer\n' "$escaped" > "$stage/desktop"
 ln -s -- "$target/sillyplayer" "$stage/launcher"
@@ -92,7 +92,7 @@ mv -Tf -- "$stage/launcher" "$launcher"
 mv -Tf -- "$stage/icon" "$icon"
 mv -f -- "$stage/desktop" "$desktop"
 committed=true
-# Retire the incorrectly sized icon and any stale staging dirs left by interrupted older installs.
+# retire the incorrectly sized icon and any stale staging dirs left by interrupted older installs
 rm -f -- "$install_root/share/icons/hicolor/256x256/apps/sillyplayer.png" || true
 for stale in "$install_root/opt"/.sillyplayer-stage.*; do
   [[ -d "$stale" && "$stale" != "$stage" ]] && rm -rf -- "$stale" || true

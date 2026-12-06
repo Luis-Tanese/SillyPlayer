@@ -19,7 +19,7 @@ public:
     });
     auto cache = new QNetworkDiskCache(manager);
     cache->setCacheDirectory(directory);
-    cache->setMaximumCacheSize(100 * 1024 * 1024);
+    cache->setMaximumCacheSize(30 * 1024 * 1024);
     manager->setCache(cache);
     return manager;
   }

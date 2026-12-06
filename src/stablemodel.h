@@ -86,7 +86,7 @@ public:
       return;
     }
     // remove contiguous runs, then append new rows in one notification
-    // Existing persistent indexes stay attached to their song/playlist occurrence
+    // existing persistent indexes stay attached to their song/playlist occurrence
     for (int end = values.size() - 1; end >= 0;) {
       if (desiredPositions.contains(identity(values[end]))) { --end; continue; }
       int first = end;

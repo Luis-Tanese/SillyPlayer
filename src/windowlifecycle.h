@@ -3,14 +3,18 @@
 #include <QPointer>
 #include <QQuickWindow>
 #include <QTimer>
+#include <functional>
 
-// release scene nodes on hide, retaining the graphics device
-// destroying the device too lets Qt 6.4 reuse cached image textures from the old device, producing black covers on some drivers
+// release scene nodes on hide, retaining the graphics device on GPU backends
+// destroying the device on OpenGL lets Qt 6.4 reuse cached image textures from the old device, producing black covers on some drivers
 // playback lives separately
 class WindowRenderLifecycle : public QObject {
 public:
-  explicit WindowRenderLifecycle(QQuickWindow *window) : QObject(window), window(window) {
-    window->setPersistentGraphics(true);
+  explicit WindowRenderLifecycle(QQuickWindow *window, std::function<void()> onHidden = {},
+                                 std::function<void(bool)> onVisibilityChanged = {})
+      : QObject(window), window(window), onHidden(std::move(onHidden)),
+        onVisibilityChanged(std::move(onVisibilityChanged)) {
+    window->setPersistentGraphics(QQuickWindow::graphicsApi() != QSGRendererInterface::Software);
     window->setPersistentSceneGraph(false);
     window->installEventFilter(this);
   }
@@ -25,10 +29,16 @@ protected:
           queued = false;
           if (!window) return;
           const bool hidden = window->visibility() == QWindow::Minimized || !window->isVisible();
+          const bool activeUi = !hidden && window->isExposed();
+          if (activeUi != uiVisible) {
+            uiVisible = activeUi;
+            if (onVisibilityChanged) onVisibilityChanged(uiVisible);
+          }
           if (hidden && !released) {
             released = true;
             window->releaseResources();
-          } else if (!hidden && window->isExposed()) {
+            if (onHidden) onHidden();
+          } else if (activeUi) {
             released = false;
             window->update();
           }
@@ -39,5 +49,7 @@ protected:
   }
 private:
   QPointer<QQuickWindow> window;
-  bool queued = false, released = false;
+  std::function<void()> onHidden;
+  std::function<void(bool)> onVisibilityChanged;
+  bool queued = false, released = false, uiVisible = true;
 };

@@ -156,40 +156,8 @@ bool inspectAndRecoverLocalAudio(const QString &path, QString *repairedPath, QSt
 }
 } // namespace
 
-Player::Player(bool video, QObject *parent) : QObject(parent) {
-  m = mpv_create();
-  if (!m)
-    throw std::runtime_error("Cannot create mpv player");
-  for (auto pair :
-       {qMakePair("config", "no"), qMakePair("terminal", "no"),
-        qMakePair("input-default-bindings", "no"),
-        qMakePair("input-vo-keyboard", "no"), qMakePair("ytdl", "no"),
-        qMakePair("idle", "yes"), qMakePair("keep-open", "no"),
-        qMakePair("audio-display", "no"), qMakePair("replaygain", "no"),
-        qMakePair("demuxer-lavf-probesize", "16777216"),
-        qMakePair("demuxer-lavf-analyzeduration", "10"),
-        qMakePair("volume-max", "300")})
-    mpv_set_option_string(m, pair.first, pair.second);
-  mpv_set_option_string(m, "vo", video ? "libmpv" : "null");
-  mpv_set_option_string(m, "vid", video ? "auto" : "no");
-  if(!video) {
-    mpv_set_option_string(m,"demuxer-max-bytes","16MiB");
-    mpv_set_option_string(m,"demuxer-max-back-bytes","4MiB");
-    mpv_set_option_string(m,"cache-secs","30");
-  }
-  if (qEnvironmentVariableIsSet("SILLYPLAYER_TEST_AUDIO"))
-    mpv_set_option_string(m, "ao", "null");
-  int rc = mpv_initialize(m);
-  if (rc < 0) {
-    mpv_terminate_destroy(m);
-    m = nullptr;
-    throw std::runtime_error(mpv_error_string(rc));
-  }
-  for (auto p : {"time-pos", "duration"})
-    mpv_observe_property(m, 0, p, MPV_FORMAT_DOUBLE);
-  for (auto p : {"pause", "seekable", "paused-for-cache"})
-    mpv_observe_property(m, 0, p, MPV_FORMAT_FLAG);
-  mpv_request_log_messages(m, "error");
+Player::Player(bool video, QObject *parent)
+    : QObject(parent), videoEnabled(video) {
   volumeTimer.setSingleShot(true);
   volumeTimer.setTimerType(Qt::PreciseTimer);
   volumeTimer.setInterval(16);
@@ -197,33 +165,217 @@ Player::Player(bool video, QObject *parent) : QObject(parent) {
   speedTimer.setSingleShot(true);
   speedTimer.setInterval(64);
   connect(&speedTimer, &QTimer::timeout, this, &Player::flushSpeed);
-  writeVolume();
-  // mpv wakes the Qt thread for events. The timer is only a seek-timeout fallback, started only while pendingSeek is active
+  // mpv wakes the Qt thread for events
+  // the timer is only a seek-timeout fallback, started only while pendingSeek is active
   timer.setInterval(1000);
   connect(&timer, &QTimer::timeout, this, &Player::poll);
-  positionClock.start();
-  fadeTimer.setInterval(16);
+  // align seekbar and clock updates to whole-second boundaries while visible and playing
+  uiPositionTimer.setSingleShot(true);
+  uiPositionTimer.setTimerType(Qt::CoarseTimer);
+  connect(&uiPositionTimer, &QTimer::timeout, this, &Player::onUiPositionTick);
+  fadeOutWakeTimer.setSingleShot(true);
+  fadeOutWakeTimer.setTimerType(Qt::CoarseTimer);
+  connect(&fadeOutWakeTimer, &QTimer::timeout, this, &Player::onFadeOutWake);
+  fadeTimer.setInterval(25);
   connect(&fadeTimer, &QTimer::timeout, this, [this] {
     if (fadeClock.elapsed() >= fadeMilliseconds) { pausePlayback(); return; }
     fadeGain = std::max(0.0, 1.0 - double(fadeClock.elapsed()) / fadeMilliseconds);
     writeVolume();
   });
-  transitionTimer.setInterval(24);
+  transitionTimer.setInterval(33);
   connect(&transitionTimer, &QTimer::timeout, this, [this] {
-    if (!fadingIn || transitionMs <= 0) { resetTransitionFade(); return; }
-    const int halfFade = std::clamp(transitionMs / 2, 250, 4000);
-    const double elapsed = double(transitionClock.elapsed());
-    transitionGain = std::clamp(elapsed / halfFade, 0.0, 1.0);
-    writeVolume();
-    if (elapsed >= halfFade) {
-      fadingIn = false;
-      transitionGain = 1.0;
-      transitionTimer.stop();
+    if (transitionMs <= 0 || !hasFile || pause || pausing()) { resetTransitionFade(); return; }
+    const double halfFadeSec = std::clamp(transitionMs / 2000.0, 0.25, 4.0);
+    if (fadingIn) {
+      const double elapsedSec = double(transitionClock.elapsed()) / 1000.0;
+      transitionGain = std::clamp(elapsedSec / halfFadeSec, 0.0, 1.0);
       writeVolume();
+      if (elapsedSec >= halfFadeSec) {
+        fadingIn = false;
+        transitionGain = 1.0;
+        transitionTimer.stop();
+        writeVolume();
+        scheduleTransitionFadeOut();
+      }
+      return;
     }
+    if (fadingOut) {
+      const double remaining = dur - livePos();
+      if (remaining <= 0.0) {
+        transitionGain = 0.0;
+        writeVolume();
+        transitionTimer.stop();
+        return;
+      }
+      if (remaining > halfFadeSec) {
+        fadingOut = false;
+        transitionGain = 1.0;
+        transitionTimer.stop();
+        writeVolume();
+        scheduleTransitionFadeOut();
+        return;
+      }
+      transitionGain = std::clamp(remaining / halfFadeSec, 0.0, 1.0);
+      writeVolume();
+      return;
+    }
+    transitionTimer.stop();
   });
+}
+double Player::livePos() const {
+  if (!hasFile) return 0.0;
+  double p = anchorPos;
+  if (anchorRunning && anchorClock.isValid())
+    p += (double(anchorClock.elapsed()) / 1000.0) * playbackSpeed;
+  if (dur > 0.0) p = std::clamp(p, 0.0, dur);
+  else if (p < 0.0) p = 0.0;
+  return p;
+}
+double Player::position() const {
+  const double p = livePos();
+  return pendingSeek ? seekTarget
+                     : (resumePaused && heldPosition >= 0 ? heldPosition
+                                                          : (p < resumeFloor ? resumeFloor : p));
+}
+double Player::transportPosition() const { return livePos(); }
+int Player::positionSeconds() const { return int(std::floor(std::max(0.0, position()))); }
+void Player::setAnchor(double seconds, bool confirmed) {
+  if (!std::isfinite(seconds) || seconds < 0.0) seconds = 0.0;
+  if (dur > 0.0) seconds = std::min(seconds, dur);
+  pos = seconds;
+  anchorPos = seconds;
+  anchorClock.restart();
+  if (confirmed) confirmedPos = std::max(confirmedPos, seconds);
+  if (!pause && pos >= resumeFloor) resumeFloor = -1;
+}
+void Player::scheduleUiPositionTick() {
+  if (!hasFile || pause || stalled || !uiVisible) {
+    uiPositionTimer.stop();
+    return;
+  }
+  const double cur = std::max(0.0, position());
+  const double frac = cur - std::floor(cur);
+  const double remSec = std::max(0.05, 1.0 - frac);
+  const int delayMs = std::clamp(int(std::ceil((remSec / std::max(0.5, playbackSpeed)) * 1000.0)) + 15, 100, 1000);
+  uiPositionTimer.start(delayMs);
+}
+void Player::updatePlaybackClock() {
+  const bool shouldRun = hasFile && playbackRestarted && !pause && !stalled && !pendingSeek && !startAfterSpeed;
+  if (shouldRun != anchorRunning) {
+    if (anchorRunning) {
+      anchorPos = livePos();
+      pos = anchorPos;
+    }
+    anchorRunning = shouldRun;
+    if (anchorRunning) anchorClock.restart();
+  }
+  scheduleUiPositionTick();
+  scheduleTransitionFadeOut();
+}
+void Player::emitPositionSignals(bool force) {
+  const double cur = position();
+  const int curSec = int(std::floor(std::max(0.0, cur)));
+  if (force || lastEmittedPos < 0.0 || std::abs(cur - lastEmittedPos) >= 0.005) {
+    lastEmittedPos = cur;
+    emit positionChanged();
+  }
+  if (force || curSec != lastEmittedSecond) {
+    lastEmittedSecond = curSec;
+    emit positionSecondChanged();
+  }
+}
+void Player::setUiVisible(bool visible) {
+  if (uiVisible == visible) return;
+  uiVisible = visible;
+  if (uiVisible) {
+    if (hasFile) {
+      requestPositionSync(true);
+      emitPositionSignals(true);
+    }
+    updatePlaybackClock();
+  } else {
+    uiPositionTimer.stop();
+  }
+}
+void Player::requestPositionSync(bool force) {
+  if (!m || !hasFile || timePosInFlight) return;
+  if (!force && syncClock.isValid() && syncClock.elapsed() < 10000) return;
+  const int rc = mpv_get_property_async(m, timePosRequest, "time-pos", MPV_FORMAT_DOUBLE);
+  if (rc >= 0) {
+    timePosInFlight = true;
+    syncClock.restart();
+  }
+}
+void Player::onUiPositionTick() {
+  if (!hasFile || pause || stalled || !uiVisible) {
+    uiPositionTimer.stop();
+    return;
+  }
+  if (!pause && livePos() >= resumeFloor) resumeFloor = -1;
+  emitPositionSignals(false);
+  // resync anchor against mpv every 10s while visible so speed or device drift never accumulates
+  if (!syncClock.isValid() || syncClock.elapsed() >= 10000) requestPositionSync(false);
+  scheduleUiPositionTick();
+}
+void Player::onFadeOutWake() {
+  if (transitionMs <= 0 || !hasFile || pause || stalled || pausing()) return;
+  requestPositionSync(true);
+  scheduleTransitionFadeOut();
+}
+bool Player::ensureMpv() {
+  if (m) return true;
+  m = mpv_create();
+  if (!m) {
+    err = "Cannot create mpv player";
+    emit changed();
+    return false;
+  }
+  for (auto pair :
+       {qMakePair("config", "no"), qMakePair("terminal", "no"),
+        qMakePair("load-scripts", "no"), qMakePair("osc", "no"),
+        qMakePair("osd-level", "0"), qMakePair("sub-auto", "no"),
+        qMakePair("cache-on-disk", "no"),
+        qMakePair("input-default-bindings", "no"),
+        qMakePair("input-vo-keyboard", "no"), qMakePair("ytdl", "no"),
+        qMakePair("idle", "yes"), qMakePair("keep-open", "no"),
+        qMakePair("audio-display", "no"), qMakePair("replaygain", "no"),
+        qMakePair("ad-lavc-threads", "1"), qMakePair("vd-lavc-threads", "1"),
+        qMakePair("demuxer-lavf-probesize", "2097152"),
+        qMakePair("demuxer-lavf-analyzeduration", "5"),
+        qMakePair("volume-max", "300")})
+    mpv_set_option_string(m, pair.first, pair.second);
+  mpv_set_option_string(m, "vo", videoEnabled ? "libmpv" : "null");
+  mpv_set_option_string(m, "vid", videoEnabled ? "auto" : "no");
+  if (!videoEnabled) {
+    // enable bounded demuxer cache even for local files so mpv/demux reads in one burst and stays asleep
+    // a 1s audio buffer pairs with low-water batch wakeups in libmpv without delaying pause, seek, or fades
+    mpv_set_option_string(m, "cache", "yes");
+    mpv_set_option_string(m, "demuxer-max-bytes", "4MiB");
+    mpv_set_option_string(m, "demuxer-max-back-bytes", "1MiB");
+    mpv_set_option_string(m, "cache-secs", "300");
+    mpv_set_option_string(m, "audio-buffer", "1.0");
+    mpv_set_option_string(m, "audio-client-name", "SillyPlayer");
+#ifdef Q_OS_LINUX
+    mpv_set_option_string(m, "pipewire-buffer", "200");
+#endif
+  }
+  if (qEnvironmentVariableIsSet("SILLYPLAYER_TEST_AUDIO"))
+    mpv_set_option_string(m, "ao", "null");
+  int rc = mpv_initialize(m);
+  if (rc < 0) {
+    err = QString::fromUtf8(mpv_error_string(rc));
+    mpv_terminate_destroy(m);
+    m = nullptr;
+    emit changed();
+    return false;
+  }
+  // skip observing time-pos so mpv never wakes the Qt event loop on every audio frame
+  mpv_observe_property(m, 0, "duration", MPV_FORMAT_DOUBLE);
+  for (auto p : {"pause", "seekable", "paused-for-cache"})
+    mpv_observe_property(m, 0, p, MPV_FORMAT_FLAG);
+  mpv_request_log_messages(m, "error");
   // wakeups only post work to the owning Qt thread
-  // coalesce callbacks while keeping acknowledgements responsive enough for smooth 16 ms fades
+  // coalesce callbacks while keeping acknowledgements responsive enough for smooth fades
   mpv_set_wakeup_callback(m, [](void *context) {
     auto self = static_cast<Player *>(context);
     if (!self->wakePending.exchange(true))
@@ -232,12 +384,41 @@ Player::Player(bool video, QObject *parent) : QObject(parent) {
         self->poll();
       }, Qt::QueuedConnection);
   }, this);
+  volumeInFlight = volumeApplied = false;
+  timePosInFlight = false;
+  syncClock.invalidate();
+  speedInFlight = filtersInFlight = 0;
+  sentSpeed = 1;
+  sentPitch = false;
+  pitchFilterActive = false;
+  writeVolume();
+  if (!eqFilter.isEmpty()) updateFilters();
+  if (std::abs(playbackSpeed - 1.0) > 0.0001 || pitchFollows) flushSpeed();
+  return true;
 }
 Player::~Player() { shutdown(); }
+void Player::releaseBackend() {
+  if (!m) return;
+  stop();
+  mpv_set_wakeup_callback(m, nullptr, nullptr);
+  mpv_terminate_destroy(m);
+  m = nullptr;
+  wakePending = false;
+  volumeInFlight = volumeApplied = false;
+  timePosInFlight = false;
+  syncClock.invalidate();
+  speedInFlight = filtersInFlight = 0;
+  sentSpeed = 1;
+  sentPitch = false;
+  pitchFilterActive = false;
+}
 void Player::shutdown() {
+  uiPositionTimer.stop();
+  fadeOutWakeTimer.stop();
   fadeTimer.stop();
   transitionTimer.stop();
   volumeTimer.stop();
+  speedTimer.stop();
   timer.stop();
   if (m) {
     mpv_set_wakeup_callback(m, nullptr, nullptr);
@@ -265,7 +446,7 @@ bool Player::command(const QStringList &args) {
 }
 void Player::load(const QString &path, const QString &audio,
                   const QVariantMap &headers, double resume, bool paused, bool fadeIn) {
-  if (!m)
+  if (!ensureMpv())
     return;
   ++mediaGeneration;
   sourcePath=path;
@@ -292,14 +473,22 @@ void Player::load(const QString &path, const QString &audio,
   heldPosition = paused ? resume : -1;
   resumeFloor = -1;
   pos = dur = 0;
+  anchorPos = confirmedPos = 0;
+  anchorRunning = false;
+  playbackRestarted = false;
+  timePosInFlight = false;
+  syncClock.invalidate();
   lastEmittedPos = -1.0;
+  lastEmittedSecond = -1;
   canSeek = false;
   hasFile = false;
   stalled = false;
   pause = true;
   timer.stop();
+  uiPositionTimer.stop();
+  fadeOutWakeTimer.stop();
   emit changed();
-  emit positionChanged();
+  emitPositionSignals(true);
   command({"set", "pause", "yes"});
   // a new file must never overtake debounced speed or volume writes; flush both before loadfile so the first frames match the new track
   speedTimer.stop();
@@ -309,6 +498,12 @@ void Player::load(const QString &path, const QString &audio,
   loadMediaFile(path, audio, headers);
 }
 void Player::loadMediaFile(const QString &path, const QString &audio, const QVariantMap &headers) {
+  if (!videoEnabled) {
+    // keep remote stream readahead tight for bandwidth while letting local files cache completely in RAM
+    const bool remote = path.startsWith("http://", Qt::CaseInsensitive) ||
+                        path.startsWith("https://", Qt::CaseInsensitive);
+    mpv_set_property_string(m, "cache-secs", remote ? "15" : "300");
+  }
   QList<QByteArray> h;
   for (auto i = headers.begin(); i != headers.end(); ++i)
     h << (i.key() + ": " + i.value().toString()).toUtf8();
@@ -364,12 +559,24 @@ void Player::play() {
     startAfterSpeed=true;
     speedTimer.stop();flushSpeed();return;
   }
-  if (command({"set", "pause", "no"})) { pause = false; emit changed(); }
+  if (command({"set", "pause", "no"})) {
+    pause = false;
+    updatePlaybackClock();
+    requestPositionSync(true);
+    emit changed();
+  }
 }
 void Player::pausePlayback() {
   heldPosition = position();
+  if (anchorRunning) {
+    anchorPos = livePos();
+    pos = anchorPos;
+    anchorRunning = false;
+  }
   resumePaused = true;
   if (command({"set", "pause", "yes"})) pause = true;
+  uiPositionTimer.stop();
+  fadeOutWakeTimer.stop();
   resetFade();
   resetTransitionFade();
 }
@@ -381,10 +588,12 @@ void Player::setPauseFade(bool enabled, int milliseconds) {
 void Player::setCrossfadeMs(int milliseconds) {
   transitionMs = std::clamp(milliseconds, 0, 8000);
   if (transitionMs == 0) resetTransitionFade();
+  else scheduleTransitionFadeOut();
 }
 void Player::pauseWithFade() {
   if (!fadeEnabled || !hasFile || pause || effectiveVolume() <= 0) { pausePlayback(); return; }
   if (pausing()) return;
+  fadeOutWakeTimer.stop();
   fadeGain = 1;
   fadeClock.restart();
   fadeTimer.start();
@@ -417,37 +626,68 @@ void Player::resetFade() {
 }
 void Player::resetTransitionFade() {
   transitionTimer.stop();
+  fadeOutWakeTimer.stop();
   pendingFadeIn = false;
   fadingIn = false;
+  fadingOut = false;
   if (transitionGain != 1.0) { transitionGain = 1.0; writeVolume(); }
 }
 void Player::startTransitionFadeIn() {
   if (transitionMs <= 0) { resetTransitionFade(); return; }
+  fadeOutWakeTimer.stop();
   pendingFadeIn = false;
   fadingIn = true;
+  fadingOut = false;
   transitionGain = 0.0;
   transitionClock.restart();
   transitionTimer.start();
   writeVolume();
 }
-void Player::updateTransitionFadeOut() {
-  if (transitionMs <= 0 || !hasFile || pause || pausing()) {
-    if (!fadingIn && !pendingFadeIn && transitionGain != 1.0) resetTransitionFade();
+void Player::scheduleTransitionFadeOut() {
+  if (transitionMs <= 0 || !hasFile || pause || stalled || pausing() || pendingSeek || startAfterSpeed) {
+    fadeOutWakeTimer.stop();
+    if (fadingOut) {
+      fadingOut = false;
+      transitionTimer.stop();
+      if (!fadingIn && !pendingFadeIn && transitionGain != 1.0) { transitionGain = 1.0; writeVolume(); }
+    }
     return;
   }
-  if (dur * 1000.0 <= transitionMs) return;
+  if (dur * 1000.0 <= transitionMs) {
+    fadeOutWakeTimer.stop();
+    return;
+  }
   const double halfFadeSec = std::clamp(transitionMs / 2000.0, 0.25, 4.0);
-  const double remaining = dur - pos;
-  if (remaining > 0.0 && remaining <= halfFadeSec) {
-    transitionTimer.stop();
+  const double remaining = dur - livePos();
+  if (remaining <= halfFadeSec) {
+    fadeOutWakeTimer.stop();
     fadingIn = false;
     pendingFadeIn = false;
+    fadingOut = true;
     transitionGain = std::clamp(remaining / halfFadeSec, 0.0, 1.0);
     writeVolume();
-  } else if (!fadingIn && !pendingFadeIn && transitionGain != 1.0) {
-    transitionGain = 1.0;
-    writeVolume();
+    if (!transitionTimer.isActive()) transitionTimer.start();
+    return;
   }
+  if (fadingOut) {
+    fadingOut = false;
+    transitionTimer.stop();
+    if (!fadingIn && !pendingFadeIn && transitionGain != 1.0) {
+      transitionGain = 1.0;
+      writeVolume();
+    }
+  }
+  const double wallToStartMs = ((remaining - halfFadeSec) / std::max(0.5, playbackSpeed)) * 1000.0;
+  // wake 1s early to resync against mpv before ramping down volume
+  int delayMs = 0;
+  if (wallToStartMs > 1500.0) {
+    fadeOutWakeTimer.setTimerType(Qt::CoarseTimer);
+    delayMs = std::clamp(int(std::floor(wallToStartMs - 1000.0)), 100, 3600000);
+  } else {
+    fadeOutWakeTimer.setTimerType(Qt::PreciseTimer);
+    delayMs = std::max(10, int(std::floor(wallToStartMs)) - 15);
+  }
+  fadeOutWakeTimer.start(delayMs);
 }
 void Player::toggle() {
   if (pause || pausing())
@@ -460,14 +700,15 @@ void Player::seek(double seconds) {
   resetTransitionFade();
   seekTarget = std::clamp(seconds, 0.0, dur);
   resumeFloor = -1;
+  setAnchor(seekTarget, false);
+  anchorRunning = false;
   const auto target = QString::number(seekTarget, 'f', 6).toUtf8();
   const char *args[] = {"seek", target.constData(), "absolute+exact", nullptr};
   const int rc = mpv_command_async(m, ++seekSerial, args);
-  if (rc < 0) err = mpv_error_string(rc);
+  if (rc < 0) { err = mpv_error_string(rc); updatePlaybackClock(); }
   else { pendingSeek = true; seekStarted = false; if (resumePaused) heldPosition = seekTarget; seekClock.restart(); timer.start(); }
-  lastEmittedPos = position();
   emit changed();
-  emit positionChanged();
+  emitPositionSignals(true);
 }
 void Player::setVolume(double volume) {
   if (!std::isfinite(volume)) return;
@@ -492,10 +733,16 @@ void Player::setTrackVolume(double percent) {
   emit effectiveVolumeChanged();
 }
 void Player::updateFilters() {
-  // the label change forces mpv 0.37 to rebuild speed filters when only the pitch-correction option changes
-  // keep the equalizer in the same chain
-  QString filters = QString("@pitch_%1:lavfi=[anull]").arg(pitchFollows ? "follow" : "preserve");
-  if (!eqFilter.isEmpty()) filters += "," + eqFilter;
+  if (!m) return;
+  // avoid spinning up a libavfilter graph and its thread pool at startup when eq is off and pitch has not been toggled
+  // when pitch mode changes, the label change forces mpv to rebuild speed filters; pin lavfi to 1 thread
+  QString filters;
+  if (pitchFilterActive) {
+    filters = QString("@pitch_%1:lavfi=[anull]:o=\"threads=1\"").arg(pitchFollows ? "follow" : "preserve");
+    if (!eqFilter.isEmpty()) filters += "," + eqFilter;
+  } else {
+    filters = eqFilter;
+  }
   const auto bytes = filters.toUtf8();
   const char *value = bytes.constData();
   const int rc = mpv_set_property_async(m, filtersRequest, "af", MPV_FORMAT_STRING, &value);
@@ -503,16 +750,25 @@ void Player::updateFilters() {
   else ++filtersInFlight;
 }
 void Player::setSpeed(double speed, bool nightcore) {
-  if (!m || !std::isfinite(speed)) return;
+  if (!std::isfinite(speed)) return;
   speed = std::clamp(speed, 0.5, 2.0);
   if (std::abs(playbackSpeed-speed)<0.0001 && pitchFollows==nightcore) return;
+  if (anchorRunning) {
+    anchorPos = livePos();
+    pos = anchorPos;
+    anchorClock.restart();
+  }
   playbackSpeed = speed;
   pitchFollows = nightcore;
-  if(!speedInFlight && !speedTimer.isActive()) speedTimer.start();
+  scheduleUiPositionTick();
+  scheduleTransitionFadeOut();
+  if (m && !speedInFlight && !speedTimer.isActive()) speedTimer.start();
 }
 void Player::flushSpeed() {
   if(!m || speedInFlight) return;
   const bool pitchChanged = sentPitch != pitchFollows;
+  const bool speedChanged = std::abs(sentSpeed - playbackSpeed) >= 0.0001;
+  if (!pitchChanged && !speedChanged) return;
   sentPitch = pitchFollows;
   sentSpeed = playbackSpeed;
   int preserve = !sentPitch;
@@ -521,7 +777,10 @@ void Player::flushSpeed() {
     if(rc>=0) ++speedInFlight;
     else {err=mpv_error_string(rc);emit changed();}
   };
-  if(pitchChanged) submit("audio-pitch-correction",MPV_FORMAT_FLAG,&preserve);
+  if(pitchChanged) {
+    pitchFilterActive = true;
+    submit("audio-pitch-correction",MPV_FORMAT_FLAG,&preserve);
+  }
   submit("speed",MPV_FORMAT_DOUBLE,&sentSpeed);
   if(pitchChanged) updateFilters();
 }
@@ -535,20 +794,25 @@ QVariantMap Player::bufferStats() const {
   return result;
 }
 void Player::setEq(bool enabled, const QVariantList &gains) {
-  eqFilter.clear();
+  QString nextFilter;
   if (enabled) {
     QStringList filters;
     double peak = 0;
     int freqs[] = {31,62,125,250,500,1000,2000,4000,8000,16000};
     for (int i = 0; i < 10; ++i) {
       double g = std::clamp(gains.value(i).toDouble(), -12.0, 12.0);
+      if (std::abs(g) < 0.01) continue;
       peak = std::max(peak, g);
       filters << QString("equalizer=f=%1:t=o:w=1:g=%2").arg(freqs[i]).arg(g);
     }
-    filters.prepend(QString("volume=%1dB").arg(-peak));
-    eqFilter = "lavfi=[" + filters.join(',') + "]";
+    if (!filters.isEmpty()) {
+      if (peak > 0.01) filters.prepend(QString("volume=%1dB").arg(-peak));
+      nextFilter = "lavfi=[" + filters.join(',') + "]:o=\"threads=1\"";
+    }
   }
-  updateFilters();
+  if (nextFilter == eqFilter) return;
+  eqFilter = nextFilter;
+  if (m) updateFilters();
 }
 void Player::stop() {
   pausePlayback();
@@ -556,10 +820,18 @@ void Player::stop() {
   ++mediaGeneration;
   pendingSeek = false;
   timer.stop();
+  uiPositionTimer.stop();
+  fadeOutWakeTimer.stop();
   command({"stop"});
   hasFile = false;
   pos = dur = resumeAt = 0;
+  anchorPos = confirmedPos = 0;
+  anchorRunning = false;
+  playbackRestarted = false;
+  timePosInFlight = false;
+  syncClock.invalidate();
   lastEmittedPos = -1.0;
+  lastEmittedSecond = -1;
   heldPosition = resumeFloor = -1;
   canSeek = stalled = false;
   pause = true;
@@ -567,7 +839,7 @@ void Player::stop() {
   err.clear();
   backendError.clear();
   emit changed();
-  emit positionChanged();
+  emitPositionSignals(true);
 }
 void Player::poll() {
   if (!m)
@@ -583,6 +855,7 @@ void Player::poll() {
       if(!speedInFlight) {
         if(sentPitch!=pitchFollows || std::abs(sentSpeed-playbackSpeed)>=0.0001) flushSpeed();
         else if(!startAfterSpeed && hasFile && resumePaused && canSeek) seek(position());
+        else if(hasFile && !pause) { requestPositionSync(true); scheduleTransitionFadeOut(); }
       }
     } else if (e->event_id == MPV_EVENT_SET_PROPERTY_REPLY && e->reply_userdata == filtersRequest) {
       if(filtersInFlight) --filtersInFlight;
@@ -597,21 +870,35 @@ void Player::poll() {
         err = QString::fromUtf8(mpv_error_string(e->error));
         dirty = true;
       }
+    } else if (e->event_id == MPV_EVENT_GET_PROPERTY_REPLY && e->reply_userdata == timePosRequest) {
+      timePosInFlight = false;
+      if (e->error >= 0 && e->data && hasFile && !pendingSeek) {
+        const auto p = static_cast<mpv_event_property *>(e->data);
+        if (p->format == MPV_FORMAT_DOUBLE && p->data) {
+          setAnchor(*static_cast<double *>(p->data), true);
+          scheduleTransitionFadeOut();
+          posMoved = true;
+        }
+      }
     } else if (e->event_id == MPV_EVENT_COMMAND_REPLY && e->reply_userdata == seekSerial && e->error < 0) {
-      pendingSeek = false; timer.stop(); heldPosition = -1; err = mpv_error_string(e->error); dirty = true; posMoved = true;
+      pendingSeek = false; timer.stop(); heldPosition = -1; err = mpv_error_string(e->error); updatePlaybackClock(); requestPositionSync(true); dirty = true; posMoved = true;
     } else if (e->event_id == MPV_EVENT_SEEK) {
       if (pendingSeek) seekStarted = true;
     } else if (e->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+      playbackRestarted = true;
+      double actual = pos;
+      if (mpv_get_property(m, "time-pos", MPV_FORMAT_DOUBLE, &actual) >= 0)
+        setAnchor(actual, true);
       if (pendingSeek && seekStarted) {
-        mpv_get_property(m, "time-pos", MPV_FORMAT_DOUBLE, &pos);
         if (std::abs(pos - seekTarget) < 0.75) {
           pendingSeek = false;
           timer.stop();
           if (!resumePaused && pos < seekTarget) resumeFloor = seekTarget;
         }
         dirty = true;
-        posMoved = true;
       }
+      updatePlaybackClock();
+      posMoved = true;
     } else if (e->event_id == MPV_EVENT_LOG_MESSAGE) {
       const auto message = static_cast<mpv_event_log_message *>(e->data);
       auto text = QString::fromUtf8(message->text).trimmed();
@@ -624,25 +911,25 @@ void Player::poll() {
         continue;
       if (p->format == MPV_FORMAT_DOUBLE) {
         double v = *static_cast<double *>(p->data);
-        if (std::strcmp(p->name, "time-pos") == 0 && hasFile) {
-          pos = v;
-          if (!pause && pos >= resumeFloor) resumeFloor = -1;
-          updateTransitionFadeOut();
-          posMoved = true;
-        } else if (std::strcmp(p->name, "duration") == 0 && hasFile) {
+        if (std::strcmp(p->name, "duration") == 0 && hasFile) {
           dur = v;
+          scheduleTransitionFadeOut();
           dirty = true;
         }
       } else if (p->format == MPV_FORMAT_FLAG) {
         bool v = *static_cast<int *>(p->data);
         if (std::strcmp(p->name, "pause") == 0) {
           pause = v;
+          updatePlaybackClock();
+          if (!pause && hasFile) requestPositionSync(true);
           dirty = true;
         } else if (std::strcmp(p->name, "seekable") == 0) {
           canSeek = v;
           dirty = true;
         } else if (std::strcmp(p->name, "paused-for-cache") == 0) {
           stalled = v;
+          updatePlaybackClock();
+          if (!stalled && !pause && hasFile) requestPositionSync(true);
           dirty = true;
         }
       }
@@ -652,8 +939,16 @@ void Player::poll() {
       int seekable = 0;
       mpv_get_property(m, "seekable", MPV_FORMAT_FLAG, &seekable);
       canSeek = seekable;
-      if (resumeAt > 0)
+      if (resumeAt > 0) {
         command({"seek", QString::number(resumeAt), "absolute+exact"});
+        setAnchor(resumeAt, false);
+      } else {
+        double initialPos = 0.0;
+        if (mpv_get_property(m, "time-pos", MPV_FORMAT_DOUBLE, &initialPos) >= 0)
+          setAnchor(initialPos, true);
+        else
+          setAnchor(0.0, false);
+      }
       if(speedInFlight || filtersInFlight || volumeInFlight || speedTimer.isActive() || volumeTimer.isActive() || sentPitch!=pitchFollows || std::abs(sentSpeed-playbackSpeed)>=0.0001) {
         startAfterSpeed=true;
         speedTimer.stop();
@@ -662,8 +957,11 @@ void Player::poll() {
         flushVolume();
       } else {
         command({"set", "pause", resumePaused ? "yes" : "no"});
+        pause = resumePaused;
         if (!resumePaused && pendingFadeIn) startTransitionFadeIn();
       }
+      updatePlaybackClock();
+      if (!resumePaused && !startAfterSpeed) requestPositionSync(true);
       emit loadedFile();
       dirty = true;
       posMoved = true;
@@ -671,12 +969,18 @@ void Player::poll() {
       resetFade();
       resetTransitionFade();
       auto end = static_cast<mpv_event_end_file *>(e->data);
-      const bool hadStarted = hasFile && pos > 0.05;
+      const bool hadStarted = hasFile && (confirmedPos > 0.05 || livePos() > 0.05);
       pendingSeek = false;
       timer.stop();
+      uiPositionTimer.stop();
+      fadeOutWakeTimer.stop();
       resumeFloor = -1;
       hasFile = false;
       pause = true;
+      anchorRunning = false;
+      playbackRestarted = false;
+      anchorPos = confirmedPos = pos = 0.0;
+      timePosInFlight = false;
       dirty = true;
       posMoved = true;
       if (end->reason == MPV_END_FILE_REASON_ERROR) {
@@ -708,20 +1012,17 @@ void Player::poll() {
   if(hasFile && startAfterSpeed && !speedInFlight && !filtersInFlight && !volumeInFlight && !speedTimer.isActive() && !volumeTimer.isActive() && sentPitch==pitchFollows && std::abs(sentSpeed-playbackSpeed)<0.0001) {
     startAfterSpeed=false;
     command({"set","pause",resumePaused?"yes":"no"});
+    pause = resumePaused;
     if (!resumePaused && pendingFadeIn) startTransitionFadeIn();
+    updatePlaybackClock();
+    if (!resumePaused) requestPositionSync(true);
+    dirty = true;
   }
   if (pendingSeek && seekClock.elapsed() > 5000) {
-    pendingSeek = false; timer.stop(); heldPosition = -1; err = "Seek timed out"; dirty = true; posMoved = true;
+    pendingSeek = false; timer.stop(); heldPosition = -1; err = "Seek timed out"; updatePlaybackClock(); requestPositionSync(true); dirty = true; posMoved = true;
   }
   if (dirty)
     emit changed();
-  // throttle positionChanged to ~30Hz so the seekbar glides smoothly while keeping changed() quiet
-  if (posMoved) {
-    const double cur = position();
-    if (dirty || lastEmittedPos < 0.0 || std::abs(cur - lastEmittedPos) >= 0.033 || positionClock.elapsed() >= 33) {
-      lastEmittedPos = cur;
-      positionClock.restart();
-      emit positionChanged();
-    }
-  }
+  if (posMoved && (uiVisible || dirty))
+    emitPositionSignals(dirty);
 }

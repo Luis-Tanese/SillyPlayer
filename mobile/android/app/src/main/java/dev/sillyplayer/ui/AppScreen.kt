@@ -57,15 +57,22 @@ fun AppScreen(g: Graph, pickers: Pickers) {
     val notice by g.message.collectAsStateWithLifecycle()
     val pairing by g.sync.pendingLink.collectAsStateWithLifecycle()
     val openPlayer by g.openPlayer.collectAsStateWithLifecycle()
+    val openedOnline by g.online.opened.collectAsStateWithLifecycle()
     val update by g.updates.state.collectAsStateWithLifecycle()
     var updateBannerDismissed by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(openPlayer, engine, playback.music) {
+    LaunchedEffect(openPlayer, engine, playback.owner, playback.music, playback.online) {
         if (openPlayer) {
-            page = "Music"
-            if (playback.music != null) {
+            if (playback.owner == "online" && playback.online != null) {
+                g.online.reopenPlayer(playback.online)
+                page = "Browse"
+                expanded = false
+                g.openPlayer.value = false
+            } else if (playback.music != null) {
+                page = "Music"
                 expanded = true
                 g.openPlayer.value = false
             } else if (engine != null) {
+                page = "Music"
                 expanded = false
                 g.openPlayer.value = false
             }
@@ -83,12 +90,6 @@ fun AppScreen(g: Graph, pickers: Pickers) {
         if (pairing.isNotBlank()) {
             expanded = false
             page = "Settings"
-        }
-    }
-    LaunchedEffect(page, expanded) {
-        if (page !in listOf("Browse", "Split") || expanded) {
-            g.online.cancelPlayback()
-            engine?.leaveBrowse()
         }
     }
     BackHandler(expanded || queue || page == "Settings") {
@@ -175,9 +176,18 @@ fun AppScreen(g: Graph, pickers: Pickers) {
                                     g,
                                     playback,
                                     current,
+                                    showOnline =
+                                        playback.owner == "online" &&
+                                            playback.online != null &&
+                                            !(page in listOf("Browse", "Split") && openedOnline != null),
                                     onExpand = {
                                         page = "Music"
                                         expanded = true
+                                    },
+                                    onOpenOnline = {
+                                        g.online.reopenPlayer(playback.online)
+                                        page = "Browse"
+                                        expanded = false
                                     },
                                     onQueue = { queue = true },
                                 )

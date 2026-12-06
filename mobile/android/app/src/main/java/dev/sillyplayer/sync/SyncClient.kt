@@ -1133,7 +1133,7 @@ class SyncClient(private val g: Graph) {
         }
     }
 
-    /** batch-check which content hashes desktop does not yet have so null falls back to per-file HEAD */
+    // batch-check which content hashes desktop does not yet have so null falls back to per-file HEAD
     private suspend fun checkMissingBlobs(
         peer: Peer,
         http: OkHttpClient,
@@ -1381,7 +1381,7 @@ class SyncClient(private val g: Graph) {
         return cursor
     }
 
-    /** only active while the app is visible, after an explicit successful connection */
+    // only active while the app is visible, after an explicit successful connection
     suspend fun watchReviews() {
         var interval = 5_000L
         while (currentCoroutineContext().isActive) {

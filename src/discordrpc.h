@@ -60,6 +60,7 @@ private:
   QPointer<QNetworkReply> activeReply;
   QTimer reconnectTimer;
   QTimer connectTimeout;
+  int reconnectIntervalMs = 15000;
   QStringList pendingPipes;
   QByteArray readBuffer;
   bool m_enabled = false;
@@ -80,6 +81,7 @@ private:
   quint64 lookupGen = 0;
 
   void tryConnect();
+  void scheduleReconnect(bool reset = false);
   void connectNextPipe();
   void disconnectSocket();
   void sendHandshake();

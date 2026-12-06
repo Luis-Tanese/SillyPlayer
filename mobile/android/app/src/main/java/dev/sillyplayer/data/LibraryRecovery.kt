@@ -50,6 +50,7 @@ internal data class PortableSettings(
     val smartShuffle: Boolean = false,
     val duckAudio: Boolean = true,
     val allowPlaylistDuplicates: Boolean = false,
+    val useUploaderAsArtist: Boolean = true,
     val updateNotifications: Boolean = true,
     val pinnedPlaylists: List<String> = emptyList(),
     val pinnedArtists: List<String> = emptyList(),
@@ -76,6 +77,7 @@ internal data class PortableSettings(
             smartShuffle = smartShuffle,
             duckAudio = duckAudio,
             allowPlaylistDuplicates = allowPlaylistDuplicates,
+            useUploaderAsArtist = useUploaderAsArtist,
             updateNotifications = updateNotifications,
             pinnedPlaylists = pinnedPlaylists.distinct(),
             pinnedArtists = pinnedArtists.distinct(),
@@ -102,6 +104,7 @@ internal data class PortableSettings(
                 smartShuffle = prefs.smartShuffle,
                 duckAudio = prefs.duckAudio,
                 allowPlaylistDuplicates = prefs.allowPlaylistDuplicates,
+                useUploaderAsArtist = prefs.useUploaderAsArtist,
                 updateNotifications = prefs.updateNotifications,
                 pinnedPlaylists = prefs.pinnedPlaylists,
                 pinnedArtists = prefs.pinnedArtists,
@@ -174,7 +177,7 @@ internal fun validateRecoveryLibrary(library: RecoveryLibrary) {
         library.plays.all { it.track in trackIds }) { "Broken recovery reference" }
 }
 
-/** keep edited metadata when verified audio repairs an unavailable row, across process restarts */
+// keep edited metadata when verified audio repairs an unavailable row, across process restarts
 internal fun recoverIndexedMetadata(indexed: Track, previous: Track?): Track {
     if (previous == null || previous.available || previous.hash.isEmpty() || previous.hash != indexed.hash)
         return indexed
@@ -206,7 +209,7 @@ class LibraryRecovery(private val g: Graph) {
         requests.tryEmit(Unit)
     }
 
-    /** flush immediately (e.g. on app backgrounding or after clearing the folder) */
+    // flush immediately (e.g. on app backgrounding or after clearing the folder)
     fun flushNow(allowEmpty: Boolean = false) {
         g.scope.launch {
             if (g.resetting.value) return@launch
@@ -657,7 +660,7 @@ class LibraryRecovery(private val g: Graph) {
         return root to newest
     }
 
-    /** called before indexing or writing a newly selected folder; never replace a nonempty library */
+    // called before indexing or writing a newly selected folder; never replace a nonempty library
     suspend fun prepareFolder(folder: String): Int = gate.withLock {
         val saved = try { open(folder, readExisting = true).second } catch (error: Exception) {
             if (error is CancellationException) throw error

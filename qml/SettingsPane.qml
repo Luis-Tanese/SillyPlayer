@@ -654,6 +654,20 @@ Item {
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
+                    Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.separator }
+                    AppCheck {
+                        objectName: "useUploaderAsArtistToggle"
+                        text: Theme.t("settings.library.useUploaderAsArtist")
+                        checked: app.settings.useUploaderAsArtist !== false
+                        onToggled: app.setSetting("useUploaderAsArtist", checked)
+                    }
+                    Label {
+                        text: Theme.t("settings.library.useUploaderAsArtistDesc")
+                        color: Theme.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                    }
                 }
             }
             Rectangle {
@@ -899,8 +913,9 @@ Item {
                         spacing: 18
                         Image {
                             source: "qrc:/assets/brand/silly-cat.png"
+                            sourceSize: Qt.size(Math.round(160 * Screen.devicePixelRatio), Math.round(160 * Screen.devicePixelRatio))
                             smooth: true
-                            mipmap: true
+                            mipmap: false
                             Layout.preferredWidth: 80
                             Layout.preferredHeight: 80
                             fillMode: Image.PreserveAspectFit

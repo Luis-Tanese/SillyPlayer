@@ -38,7 +38,7 @@ class LibraryRecoveryTest {
         assertEquals("Custom", applied.eqPreset)
         assertTrue(applied.pauseFade)
         assertEquals(650, applied.fadeMs)
-        // Device-local state must stay untouched.
+        // device-local state must stay untouched
         assertEquals("content://device-specific-b", applied.musicDir)
         assertEquals(99999L, applied.sleepEnd)
     }

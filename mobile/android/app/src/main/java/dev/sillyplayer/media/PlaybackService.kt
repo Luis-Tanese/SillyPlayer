@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.session.*
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -248,11 +249,34 @@ class PlaybackService : MediaLibraryService() {
 
         val forwarding =
             object : ForwardingPlayer(engine.player) {
-                // System, headset, Android Auto and lock-screen transport use the same transition path as the UI
-                override fun seekToNext() = engine.next()
-                override fun seekToNextMediaItem() = engine.next()
-                override fun seekToPrevious() = engine.previous()
-                override fun seekToPreviousMediaItem() = engine.previous()
+                private fun isOnlineActive(): Boolean {
+                    val s = engine.state.value
+                    return s.owner == "online" && s.online != null
+                }
+
+                // system, headset, android auto and lock-screen transport follow active owner
+                override fun seekToNext() = engine.skipNext()
+                override fun seekToNextMediaItem() = engine.skipNext()
+                override fun seekToPrevious() = engine.skipPrevious()
+                override fun seekToPreviousMediaItem() = engine.skipPrevious()
+                override fun hasNextMediaItem(): Boolean =
+                    if (isOnlineActive()) true else super.hasNextMediaItem()
+                override fun hasPreviousMediaItem(): Boolean =
+                    if (isOnlineActive()) true else super.hasPreviousMediaItem()
+                override fun isCommandAvailable(command: Int): Boolean =
+                    if (isOnlineActive() && command in ONLINE_TRANSPORT_COMMANDS) true
+                    else super.isCommandAvailable(command)
+                override fun getAvailableCommands(): Player.Commands {
+                    val base = super.getAvailableCommands()
+                    return if (isOnlineActive()) {
+                        base.buildUpon()
+                            .add(Player.COMMAND_SEEK_TO_NEXT)
+                            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                            .build()
+                    } else base
+                }
                 override fun play() = engine.resumeActive()
                 override fun pause() = engine.pause()
             }
@@ -415,15 +439,17 @@ class PlaybackService : MediaLibraryService() {
 
         serviceScope.launch {
             combine(
-                engine.state.map { it.music?.id to it.mode }.distinctUntilChanged(),
+                engine.state.map { Triple(it.owner, it.music?.id, it.mode) }.distinctUntilChanged(),
                 graph.library.likes,
-            ) { (trackId, mode), likes ->
+            ) { (owner, trackId, mode), likes ->
                 val liked = trackId != null && trackId in likes
-                liked to mode
+                Triple(owner, liked, mode)
             }
                 .distinctUntilChanged()
-                .collect { (liked, mode) ->
-                    val buttons = buildNotificationButtons(liked, mode)
+                .collect { (owner, liked, mode) ->
+                    val buttons =
+                        if (owner == "online") ImmutableList.of()
+                        else buildNotificationButtons(liked, mode)
                     session?.setMediaButtonPreferences(buttons)
                 }
         }
@@ -437,7 +463,20 @@ class PlaybackService : MediaLibraryService() {
             @OptIn(FlowPreview::class)
             combine(
                 engine.state.map { s ->
-                    listOf<Any?>(s.music?.title, s.music?.artist, s.music?.art, s.music != null, s.owner, engine.player.playWhenReady)
+                    listOf<Any?>(
+                        s.owner,
+                        s.music?.title,
+                        s.music?.artist,
+                        s.music?.art,
+                        s.music != null,
+                        s.online?.title,
+                        s.online?.artist,
+                        s.online?.uploader,
+                        s.online?.sourceProvider,
+                        s.online?.art,
+                        s.online != null,
+                        engine.player.playWhenReady,
+                    )
                 }.distinctUntilChanged(),
                 graph.prefs.state.map { p -> p.palette to p.light }.distinctUntilChanged(),
             ) { _, (paletteName, isLight) ->
@@ -446,18 +485,32 @@ class PlaybackService : MediaLibraryService() {
                     val offset = if (isLight) 6 else 0
                     fun color(index: Int) =
                         (0xff000000L or palette[offset + index].toLong(16)).toInt()
-                    WidgetState(
-                        state.music?.title?.ifBlank { "Unknown Title" } ?: "SillyPlayer",
-                        if (state.owner == "online" && state.music != null)
-                            "Music Paused · Browse Playing"
-                        else state.music?.artist ?: "Choose a Song",
-                        state.music?.art.orEmpty(),
-                        state.music != null,
-                        state.owner == "music" && engine.player.playWhenReady,
-                        color(0),
-                        color(3),
-                        color(5),
-                    )
+                    val activeOnline = if (state.owner == "online") state.online else null
+                    if (activeOnline != null) {
+                        WidgetState(
+                            activeOnline.title.ifBlank { "SillyPlayer" },
+                            onlineTrackSubtitle(activeOnline.uploader, activeOnline.artist, activeOnline.sourceProvider),
+                            activeOnline.art,
+                            true,
+                            engine.player.playWhenReady,
+                            color(0),
+                            color(3),
+                            color(5),
+                            isOnline = true,
+                        )
+                    } else {
+                        WidgetState(
+                            state.music?.title?.ifBlank { "Unknown Title" } ?: "SillyPlayer",
+                            state.music?.artist ?: "Choose a Song",
+                            state.music?.art.orEmpty(),
+                            state.music != null,
+                            state.owner == "music" && engine.player.playWhenReady,
+                            color(0),
+                            color(3),
+                            color(5),
+                            isOnline = false,
+                        )
+                    }
                 }
                 .distinctUntilChanged()
                 .debounce(150)
@@ -526,13 +579,15 @@ class PlaybackService : MediaLibraryService() {
         serviceScope.launch {
             try {
                 withTimeout(15000) { engine.ready.await() }
-                check(engine.state.value.music != null) {
+                val currentState = engine.state.value
+                val hasActive = (currentState.owner == "online" && currentState.online != null) || currentState.music != null
+                check(hasActive) {
                     "Open SillyPlayer and select an available song first"
                 }
                 when (action) {
-                    PlayerWidget.TOGGLE -> engine.toggleMusic()
-                    PlayerWidget.PREVIOUS -> engine.previous()
-                    PlayerWidget.NEXT -> engine.next()
+                    PlayerWidget.TOGGLE -> engine.toggleActive()
+                    PlayerWidget.PREVIOUS -> engine.skipPrevious()
+                    PlayerWidget.NEXT -> engine.skipNext()
                 }
             } catch (e: Exception) {
                 graph.message.value = e.message ?: "Music could not resume"
@@ -566,5 +621,12 @@ class PlaybackService : MediaLibraryService() {
         private const val LIKED_ID = "liked"
         private const val PLAYLISTS_ID = "playlists"
         private const val ARTISTS_ID = "artists"
+        private val ONLINE_TRANSPORT_COMMANDS =
+            setOf(
+                Player.COMMAND_SEEK_TO_NEXT,
+                Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                Player.COMMAND_SEEK_TO_PREVIOUS,
+                Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+            )
     }
 }

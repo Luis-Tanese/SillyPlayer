@@ -4,7 +4,7 @@ import dev.sillyplayer.data.Stream
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** a download and playback can share a lookup without blocking lookups for other tracks */
+// a download and playback can share a lookup without blocking lookups for other tracks
 internal class StreamCache {
     private data class Entry(val lock: Mutex = Mutex(), var value: Stream? = null)
     private val entries = LinkedHashMap<Pair<String, Boolean>, Entry>(32, .75f, true)

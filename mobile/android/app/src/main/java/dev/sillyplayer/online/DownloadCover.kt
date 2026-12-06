@@ -7,7 +7,7 @@ import java.io.IOException
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
-/** validate each provider candidate before embedding it as JPEG */
+// validate each provider candidate before embedding it as JPEG
 fun downloadCover(http: OkHttpClient, url: String, directory: File, youtubeId: String = ""): File? {
     val limit = 8L * 1024 * 1024
     for (candidate in thumbnailCandidates(url, youtubeId)) {

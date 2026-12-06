@@ -399,7 +399,7 @@ class LibraryRepository(private val g: Graph) {
         knownModified: Long? = null,
     ): Track {
         check(!g.resetting.value) { "Library reset is in progress" }
-        // A folder scan already has the complete URI/hash snapshot, including removal tombstones
+        // a folder scan already has the complete URI/hash snapshot, including removal tombstones
         var old = knownTrack ?: if (knownHashes == null) g.dao.byUri(uri) else null
         if (old?.isRemovalTombstone() == true) return old
         var name = knownName ?: Uri.parse(uri).lastPathSegment ?: "Audio"
@@ -522,6 +522,11 @@ class LibraryRepository(private val g: Graph) {
             else null
         val existingSourceUrl = old?.sourceUrl.orEmpty()
         val existingSourceItem = old?.sourceItemId.orEmpty()
+        val taggedArtist = tags.optString("artist").trim()
+        val sourceArtist =
+            source?.let {
+                resolveDownloadArtist(it.artist, it.uploader, g.prefs.state.value.useUploaderAsArtist)
+            }
         val value =
             (old ?: Track()).copy(
                 uri = uri,
@@ -530,7 +535,13 @@ class LibraryRepository(private val g: Graph) {
                     tags.optString("title").ifBlank {
                         source?.title ?: old?.title?.takeIf { it.isNotBlank() } ?: name.substringBeforeLast('.')
                     },
-                artist = tags.optString("artist").ifBlank { source?.artist?.takeIf { it.isNotBlank() } ?: old?.artist?.takeIf { it.isNotBlank() } ?: "Unknown artist" },
+                artist =
+                    taggedArtist.ifBlank {
+                        sourceArtist?.takeIf { !it.equals("Unknown artist", ignoreCase = true) }
+                            ?: old?.artist?.takeIf { it.isNotBlank() }
+                            ?: sourceArtist
+                            ?: "Unknown artist"
+                    },
                 album = tags.optString("album"),
                 albumArtist = tags.optString("albumArtist"),
                 genre = tags.optString("genre"),
@@ -1110,7 +1121,7 @@ class LibraryRepository(private val g: Graph) {
         return root.createFile(resolvedMime, clean) ?: error("Could not create destination file")
     }
 
-    /** publish and index under one gate, so folder observers cannot index a partial download */
+    // publish and index under one gate, so folder observers cannot index a partial download
     suspend fun publishDownload(file: File, name: String, mime: String, folder: String,
         source: Source?, cover: File?, indexed: (Track) -> Unit): String = g.fileGate.withLock {
         val uri = publish(file, name, mime, folder)

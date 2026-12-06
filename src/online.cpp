@@ -370,7 +370,7 @@ void Online::cancelResolution() {
   if (pending) verifiedPlayback = true;
   emit detailsChanged();
 }
-QVariantMap Online::musicMetadata(const QVariantMap &details) {
+QVariantMap Online::musicMetadata(const QVariantMap &details, bool useUploaderAsArtist) {
   auto text = [](const QVariant &v) {
     if (v.canConvert<QVariantList>() && v.typeId() != QMetaType::QString) {
       QStringList names;
@@ -385,11 +385,25 @@ QVariantMap Online::musicMetadata(const QVariantMap &details) {
     artist = text(details.value(field));
     if (!artist.isEmpty()) break;
   }
+  bool usedUploader = false;
+  if (artist.isEmpty() && useUploaderAsArtist) {
+    for (const auto &field : {"uploader", "channel"}) {
+      artist = text(details.value(field));
+      if (!artist.isEmpty()) {
+        usedUploader = true;
+        break;
+      }
+    }
+  }
+  const QString origin =
+      artist.isEmpty() ? QStringLiteral("source-title")
+                       : (usedUploader ? QStringLiteral("uploader-fallback")
+                                       : QStringLiteral("structured-source"));
   return {{"title", details.value("track").toString().trimmed().isEmpty()
                        ? details.value("title") : details.value("track")},
           {"artist", artist.isEmpty() ? "Unknown artist" : artist},
           {"album", details.value("album", "")},
-          {"origin", artist.isEmpty() ? "source-title" : "structured-source"}};
+          {"origin", origin}};
 }
 void Online::cacheArtwork(const QVariantMap &details, int attempt) {
   const auto generation = ++imageGeneration;
@@ -488,7 +502,7 @@ QString Online::enqueue(const QVariantMap &d, const QString &kind,
                              {"title", d["title"]},
                              {"uploader", d["uploader"]},
                              {"webpage_url", d["webpage_url"]},
-                             {"musicMetadata", musicMetadata(d)}}},
+                             {"musicMetadata", musicMetadata(d, s->setting("useUploaderAsArtist", true).toBool())}}},
       {"url", d["webpage_url"]},
       {"kind", kind},
       {"quality", quality},
@@ -653,7 +667,7 @@ void Online::startJob(int index, bool useCache) {
         persist(); emit jobsChanged(); pump(); return;
       }
       auto source = job["source"].toMap();
-      source["musicMetadata"] = musicMetadata(info);
+      source["musicMetadata"] = musicMetadata(info, s->setting("useUploaderAsArtist", true).toBool());
       for (const auto &key : {"id", "provider", "uploader", "title", "webpage_url"}) if (info.contains(key)) source[key] = info[key];
       job["source"] = source; m_jobs[i] = job;
       jobInfo[id] = info; startJob(i);
@@ -682,24 +696,24 @@ void Online::startJob(int index, bool useCache) {
   args << "-f" << "bestaudio/best" << "-x" << "--audio-format" << (kind == "MP3" ? "mp3" : "best");
   if (kind == "MP3") args << "--audio-quality" << "0";
   args << "--embed-thumbnail" << "--convert-thumbnails" << "jpg" << "--embed-metadata";
-  // an empty override lets yt-dlp's default tag mapping substitute the uploader as artist
-  // supply an explicit conservative value when structured artist metadata is absent
-  // uploader attribution stays in the separate comment/DB
+  const bool useUploaderAsArtist = s->setting("useUploaderAsArtist", true).toBool();
+  // only fall back to uploader/channel when enabled; otherwise write unknown artist so yt-dlp does not guess
   args << "--parse-metadata"
-       << "%(artist,artists,creator,creators|Unknown artist)l:%(meta_artist)s"
+       << (useUploaderAsArtist
+               ? "%(artist,artists,creator,creators,uploader,channel|Unknown artist)l:%(meta_artist)s"
+               : "%(artist,artists,creator,creators|Unknown artist)l:%(meta_artist)s")
        << "--parse-metadata"
        << "%(webpage_url)s · Uploader: %(uploader|Unknown)s · Original title: "
           "%(title)s:%(meta_comment)s";
-  // source attribution is embedded by yt-dlp so artist is not inferred from channel/uploader
   QString stage = j["destination"].toString() + "/.sillyplayer/" + id;
   QDir().mkpath(stage);
   args << "-P" << "home:" + j["destination"].toString() << "-P"
        << "temp:" + stage << "-o" << "%(title).150B [%(id)s] " + id + ".%(ext)s";
-  // reuse only current in-memory transport data.
-  // Jobs on disk contain attribution, never signed stream URLs and yt-dlp falls back to the source URL if info expires
+  // reuse only current in-memory transport data
+  // jobs on disk contain attribution, never signed stream urls, and yt-dlp falls back to the source url if info expires
   const auto info = jobInfo.contains(id) ? jobInfo.take(id) : (useCache ? extraction->cached(j["url"].toString()) : QVariantMap{});
   if (!info.isEmpty()) {
-    auto source = j["source"].toMap(); source["musicMetadata"] = musicMetadata(info);
+    auto source = j["source"].toMap(); source["musicMetadata"] = musicMetadata(info, useUploaderAsArtist);
     for (const auto &key : {"id", "provider", "uploader", "title", "webpage_url"}) if (info.contains(key)) source[key] = info[key];
     j["source"] = source; m_jobs[index] = j;
   }

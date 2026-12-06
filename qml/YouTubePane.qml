@@ -297,7 +297,7 @@ FocusScope {
                     onClicked: youtubePlayer.toggle()
                 }
                 Label {
-                    text: app.time(youtubeSeek.displayedPosition) + " / " + (youtubePlayer.duration > 0 ? app.time(youtubePlayer.duration) : "–:––")
+                    text: app.time(youtubeSeek.displayedSeconds) + " / " + (youtubePlayer.duration > 0 ? app.time(youtubePlayer.duration) : "–:––")
                     color: Theme.muted
                     font.pixelSize: 11
                 }

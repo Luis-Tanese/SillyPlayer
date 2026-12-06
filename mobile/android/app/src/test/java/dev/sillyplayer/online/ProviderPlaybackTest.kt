@@ -8,7 +8,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.schabi.newpipe.extractor.NewPipe
 
-/** Opt in to exercising the real services without requiring an audio device. */
+// opt in to exercising the real services without requiring an audio device
 class ProviderPlaybackTest {
     @Test fun youtube() = checkStream("YouTube", "https://www.youtube.com/watch?v=jNQXAC9IVRw")
     @Test fun soundCloud() = checkStream("SoundCloud", "https://soundcloud.com/forss/flickermood")

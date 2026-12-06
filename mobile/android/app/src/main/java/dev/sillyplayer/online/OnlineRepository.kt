@@ -120,6 +120,7 @@ class OnlineRepository(private val g: Graph) {
     val history = g.dao.observeSearches().stateIn(g.scope, SharingStarted.WhileSubscribed(5000), emptyList())
     val resolving = MutableStateFlow(false)
     val opened = MutableStateFlow<Source?>(null)
+    private var lastSource: Source? = null
     private val pages = mutableMapOf<String, Page?>()
     private var collectionPage: Page? = null
     private val requests = mutableMapOf<String, Job>()
@@ -355,11 +356,18 @@ class OnlineRepository(private val g: Graph) {
         return minOf(now + 120_000, seconds.coerceIn(0, Long.MAX_VALUE / 1000) * 1000 - 60_000)
     }
 
-    fun play(source: Source, video: Boolean = false, refresh: Boolean = false) {
+    fun play(
+        source: Source,
+        video: Boolean = false,
+        refresh: Boolean = false,
+        startPosition: Long = 0L,
+        openView: Boolean = true,
+    ) {
         playbackRequest?.cancel()
-        opened.value = source
+        if (openView) opened.value = source
+        lastSource = source
         requestedVideo = video
-        g.engine.value?.leaveBrowse()
+        if (startPosition <= 0L) g.engine.value?.leaveBrowse()
         resolving.value = true
         playbackRequest =
             g.scope.launch(Dispatchers.Main.immediate) {
@@ -369,7 +377,8 @@ class OnlineRepository(private val g: Graph) {
                         Stream(source, source.url, suffix = directSuffix)
                     else resolve(source, refresh, video)
                     ensureActive()
-                    opened.value = stream.source
+                    if (openView && (opened.value?.url == source.url || opened.value == null)) opened.value = stream.source
+                    lastSource = stream.source
                     val engine = withTimeoutOrNull(15_000) { g.engine.filterNotNull().first().also { it.ready.await() } }
                         ?: error("Playback service is unavailable")
                     engine.startOnline(
@@ -377,13 +386,18 @@ class OnlineRepository(private val g: Graph) {
                             id = "online:" + source.provider + ":" + stream.source.id.ifBlank { stream.source.url },
                             uri = stream.url,
                             title = stream.source.title,
-                            artist = stream.source.artist,
+                            artist = dev.sillyplayer.media.onlineTrackSubtitle(
+                                stream.source.uploader,
+                                stream.source.artist,
+                                source.provider,
+                            ),
                             art = stream.source.thumbnail,
                             duration = stream.source.duration,
                             sourceUrl = stream.source.url,
                             uploader = stream.source.uploader,
                             sourceProvider = if (video) "youtube-video" else source.provider,
                         ),
+                        position = startPosition,
                         headers = stream.headers,
                         mime =
                             if (stream.delivery == "HLS")
@@ -400,14 +414,49 @@ class OnlineRepository(private val g: Graph) {
             }
     }
 
+    fun refreshActiveStream(resumePositionMs: Long) {
+        val source = opened.value ?: lastSource ?: return
+        play(
+            source,
+            video = requestedVideo,
+            refresh = true,
+            startPosition = resumePositionMs,
+            openView = opened.value != null,
+        )
+    }
+
     fun retryPlayback() {
-        opened.value?.let { play(it, video = requestedVideo, refresh = true) }
+        (opened.value ?: lastSource)?.let { play(it, video = requestedVideo, refresh = true) }
+    }
+
+    fun dismissPlayerView() {
+        opened.value = null
+    }
+
+    fun reopenPlayer(activeTrack: Track? = null) {
+        if (opened.value != null) return
+        val restored =
+            lastSource
+                ?: activeTrack?.takeIf { it.sourceUrl.isNotBlank() }?.let { t ->
+                    Source(
+                        provider = if (t.sourceProvider == "youtube-video") "youtube" else t.sourceProvider,
+                        id = t.id.substringAfterLast(':'),
+                        title = t.title,
+                        uploader = t.uploader,
+                        artist = t.artist,
+                        url = t.sourceUrl,
+                        thumbnail = t.art,
+                        duration = t.duration,
+                    )
+                }
+        if (restored != null) opened.value = restored
     }
 
     fun closePlayer() {
         opened.value = null
+        lastSource = null
         cancelPlayback()
-        g.engine.value?.leaveBrowse()
+        g.engine.value?.exitOnline()
     }
 
     fun cancelPlayback() {

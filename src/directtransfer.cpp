@@ -75,7 +75,7 @@ bool DirectTransfer::acceptHeaders() {
   }
   if (status!=200 && status!=206) return reject(status==401 || status==403 ? "This audio URL requires authorization or is unavailable (HTTP "+QString::number(status)+")" : "Audio URL returned HTTP "+QString::number(status));
   if (status==206 && offset==0) return reject("Unexpected partial audio response");
-  if (status==200) offset=0; // If-Range unsupported or resource changed: restart safely otherwise goes kaboom
+  if (status==200) offset=0; // if-Range unsupported or resource changed: restart safely otherwise goes kaboom
   const QByteArray type=reply->header(QNetworkRequest::ContentTypeHeader).toByteArray().toLower();
   const QString extension=QFileInfo(reply->url().path()).suffix().toLower();
   if (type.startsWith("text/") || type.contains("html") || type.contains("json") || type.contains("mpegurl") || type.contains("dash+xml") || type.contains("scpls") ||
@@ -163,7 +163,7 @@ void DirectTransfer::validate() {
 }
 void DirectTransfer::stop(const QString &state) {
   if (done) return;
-  done=true; // Abort signals must not accidentally validate an incomplete file.
+  done=true; // abort signals must not accidentally validate an incomplete file
   if (reply) { reply->disconnect(this); reply->abort(); reply->deleteLater(); reply=nullptr; }
   if (probe) probe->kill();
   if (file.isOpen()) { file.flush(); file.close(); }

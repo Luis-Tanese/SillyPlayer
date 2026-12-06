@@ -5,7 +5,7 @@ private val videoId = Regex("^[A-Za-z0-9_-]{11}$")
 private val soundCloudImage = Regex("^https?://(?:[^/]+\\.)?sndcdn\\.com/")
 private val soundCloudSize = Regex("-(?:original|t[0-9]+x[0-9]+|large|crop|small)(?=\\.[a-zA-Z]+(?:\\?|$))")
 
-/** keep the provider URL so later attempts can still use its signature or original size */
+// keep the provider URL so later attempts can still use its signature or original size
 fun sourceThumbnail(raw: String, youtubeId: String): String {
     val url = raw.trim().let { if (it.startsWith("//")) "https:$it" else it }
     return if (url.startsWith("https://") || url.startsWith("http://")) url

@@ -84,8 +84,13 @@ if [[ ! -f "$mpv_archive" ]]; then
   curl -fL --retry 2 -o "$mpv_archive" https://github.com/mpv-player/mpv/archive/refs/tags/v0.36.0.tar.gz
 fi
 [[ -d .deps/mpv-0.36.0 ]] || tar -xzf "$mpv_archive" -C .deps
+mpv_patch="$project_dir/packaging/patches/mpv-0.36.0-audio-batch-wakeup.patch"
+if [[ -f "$mpv_patch" ]] && ! grep -q "batch producer wakeups" .deps/mpv-0.36.0/filters/f_async_queue.c; then
+  patch -d .deps/mpv-0.36.0 -p1 < "$mpv_patch"
+fi
 
-if [[ ! -f "$media/lib/libmpv.so" ]]; then
+mpv_stamp="$media/.mpv-profile-v2"
+if [[ ! -f "$media/lib/libmpv.so" || ! -f "$mpv_stamp" ]]; then
   export PYTHONPATH="$sdk/lib/python3/dist-packages${PYTHONPATH:+:$PYTHONPATH}"
   rm -rf .deps/build-mpv-linux
   "$sdk/bin/meson" setup .deps/build-mpv-linux .deps/mpv-0.36.0 \
@@ -98,6 +103,7 @@ if [[ ! -f "$media/lib/libmpv.so" ]]; then
     > "$project_dir/.deps/mpv-linux-configure.log" 2>&1
   ninja -C .deps/build-mpv-linux -j "${BUILD_JOBS:-4}" > "$project_dir/.deps/mpv-linux-build.log" 2>&1
   ninja -C .deps/build-mpv-linux install >> "$project_dir/.deps/mpv-linux-build.log" 2>&1
+  touch "$mpv_stamp"
 fi
 
 # keep .deps/media self-contained via $ORIGIN rpaths so host tools don't need LD_LIBRARY_PATH overrides

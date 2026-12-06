@@ -88,7 +88,9 @@ DiscordRpc::DiscordRpc(Store *store, QObject *parent)
       m_itunesBaseUrl(QStringLiteral("https://itunes.apple.com/search")),
       m_deezerBaseUrl(QStringLiteral("https://api.deezer.com/search")),
       m_uploadBaseUrl(QStringLiteral("https://litterbox.catbox.moe/resources/internals/api.php")) {
-  reconnectTimer.setInterval(15000);
+  reconnectTimer.setSingleShot(true);
+  reconnectTimer.setTimerType(Qt::CoarseTimer);
+  reconnectTimer.setInterval(reconnectIntervalMs);
   connect(&reconnectTimer, &QTimer::timeout, this, &DiscordRpc::tryConnect);
   connectTimeout.setSingleShot(true);
   connectTimeout.setInterval(250);
@@ -110,8 +112,7 @@ DiscordRpc::DiscordRpc(Store *store, QObject *parent)
     readBuffer.clear();
     if (m_enabled && !m_closing) {
       setStatus("Waiting for Discord");
-      if (!reconnectTimer.isActive())
-        reconnectTimer.start();
+      scheduleReconnect(wasReady);
     } else if (wasReady) {
       emit statusChanged();
     }
@@ -127,8 +128,7 @@ DiscordRpc::DiscordRpc(Store *store, QObject *parent)
               return;
             }
             setStatus("Waiting for Discord");
-            if (!reconnectTimer.isActive())
-              reconnectTimer.start();
+            scheduleReconnect(false);
           });
 }
 
@@ -358,9 +358,8 @@ void DiscordRpc::setEnabled(bool enabled) {
     return;
   }
   setStatus("Connecting to Discord…");
+  reconnectIntervalMs = 15000;
   tryConnect();
-  if (!m_ready && !reconnectTimer.isActive())
-    reconnectTimer.start();
 }
 
 void DiscordRpc::setLookupCovers(bool enabled) {
@@ -386,9 +385,8 @@ void DiscordRpc::setClientId(const QString &clientId) {
   if (m_enabled) {
     disconnectSocket();
     setStatus("Connecting to Discord…");
+    reconnectIntervalMs = 15000;
     tryConnect();
-    if (!m_ready && !reconnectTimer.isActive())
-      reconnectTimer.start();
   }
 }
 
@@ -705,6 +703,15 @@ QStringList DiscordRpc::candidatePipePaths() {
   return paths;
 }
 
+void DiscordRpc::scheduleReconnect(bool reset) {
+  if (!m_enabled || m_closing || m_ready) return;
+  if (reset) reconnectIntervalMs = 15000;
+  if (!reconnectTimer.isActive()) {
+    reconnectTimer.start(reconnectIntervalMs);
+    reconnectIntervalMs = std::min(60000, reconnectIntervalMs * 2);
+  }
+}
+
 void DiscordRpc::tryConnect() {
   if (!m_enabled || m_closing)
     return;
@@ -720,6 +727,7 @@ void DiscordRpc::tryConnect() {
   pendingPipes = candidatePipePaths();
   if (pendingPipes.isEmpty()) {
     setStatus("Waiting for Discord");
+    scheduleReconnect(false);
     return;
   }
   connectNextPipe();
@@ -734,8 +742,7 @@ void DiscordRpc::connectNextPipe() {
   if (pendingPipes.isEmpty()) {
     connectTimeout.stop();
     setStatus("Waiting for Discord");
-    if (!reconnectTimer.isActive())
-      reconnectTimer.start();
+    scheduleReconnect(false);
     return;
   }
   const QString pipe = pendingPipes.takeFirst();
@@ -810,6 +817,7 @@ void DiscordRpc::onReadyRead() {
       if (obj.value("evt").toString() == "READY") {
         m_ready = true;
         reconnectTimer.stop();
+        reconnectIntervalMs = 15000;
         setStatus("Connected");
         if (hasActivity) {
           sendCurrentActivity();

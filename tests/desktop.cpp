@@ -13,6 +13,7 @@
 #include "directtransfer.h"
 #include "youtubeplaylist.h"
 #include "roundedart.h"
+#include "updatenotifier.h"
 #include <QBuffer>
 #include <QDateTime>
 #include <QJsonDocument>
@@ -813,6 +814,24 @@ int main(int argc, char **argv) {
       const int posPropIdx = pmo->indexOfProperty("position");
       CHECK(posPropIdx >= 0);
       CHECK(QByteArray(pmo->property(posPropIdx).notifySignal().name()) == "positionChanged");
+      const int posSecPropIdx = pmo->indexOfProperty("positionSeconds");
+      CHECK(posSecPropIdx >= 0);
+      CHECK(QByteArray(pmo->property(posSecPropIdx).notifySignal().name()) == "positionSecondChanged");
+
+      // flat and sparse eq graphs skip 0 db bands so libavfilter is bypassed when idle
+      {
+        Player eqProbe;
+        eqProbe.setEq(true, QVariantList{0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        CHECK(eqProbe.activeEqFilter().isEmpty());
+        eqProbe.setEq(true, QVariantList{4.0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        CHECK(eqProbe.activeEqFilter().contains("volume=-4dB"));
+        CHECK(eqProbe.activeEqFilter().count("equalizer=") == 1);
+        eqProbe.setEq(true, QVariantList{-3.0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        CHECK(!eqProbe.activeEqFilter().contains("volume="));
+        CHECK(eqProbe.activeEqFilter().count("equalizer=") == 1);
+        eqProbe.setEq(false, QVariantList{4.0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+        CHECK(eqProbe.activeEqFilter().isEmpty());
+      }
 
       // Pass 2 checks: O(N log N) smartShuffleOrder, batched setSettings, trackCount, and cached Online::history
       {
@@ -949,11 +968,38 @@ int main(int argc, char **argv) {
         CHECK(app.i18n.t("nav.music") == "Music"); // falls back to en.json for untranslated keys
         app.setSetting("language", "system");
 
+        // uploader-as-artist fallback setting defaults on and controls musicMetadata fallback
+        CHECK(app.settings()["useUploaderAsArtist"].toBool() == true);
+        const QVariantMap noArtistDetails{{"title", "Podcast Ep 1"}, {"uploader", "Cool Channel"}};
+        CHECK(Online::musicMetadata(noArtistDetails, true)["artist"].toString() == "Cool Channel");
+        CHECK(Online::musicMetadata(noArtistDetails, true)["origin"].toString() == "uploader-fallback");
+        CHECK(Online::musicMetadata(noArtistDetails, false)["artist"].toString() == "Unknown artist");
+        const QVariantMap withArtistDetails{{"title", "Track"}, {"artist", "Real Artist"}, {"uploader", "Reuploader"}};
+        CHECK(Online::musicMetadata(withArtistDetails, true)["artist"].toString() == "Real Artist");
+        CHECK(Online::musicMetadata(withArtistDetails, true)["origin"].toString() == "structured-source");
+        app.setSetting("useUploaderAsArtist", false);
+        CHECK(app.settings()["useUploaderAsArtist"].toBool() == false);
+        app.setSetting("useUploaderAsArtist", true);
+
+        // update notifier only allows github release urls and puts action button without root launch redirect
+        CHECK(UpdateNotifier::isAllowedReleaseUrl("https://github.com/Luis-Tanese/SillyPlayer/releases/tag/v1.3.3"));
+        CHECK(!UpdateNotifier::isAllowedReleaseUrl("https://evil.example/payload"));
+        const QString toastXml = UpdateNotifier::buildWindowsToastXml(
+            "SillyPlayer v1.3.3 & More",
+            "Ready <now>",
+            "Download",
+            "https://github.com/Luis-Tanese/SillyPlayer/releases/tag/v1.3.3");
+        CHECK(toastXml.startsWith("<toast><visual>"));
+        CHECK(!toastXml.contains("launch="));
+        CHECK(toastXml.contains("SillyPlayer v1.3.3 &amp; More"));
+        CHECK(toastXml.contains("Ready &lt;now&gt;"));
+        CHECK(toastXml.contains("content=\"Download\" activationType=\"protocol\" arguments=\"https://github.com/Luis-Tanese/SillyPlayer/releases/tag/v1.3.3\""));
+
         // Malformed MP3 recovery (>64KiB leading junk) and clear error on truncated ID3-only MP3
         const QString baseMp3 = dir.path() + "/recovery-valid.mp3";
         {
           QProcess gen;
-          gen.start("/usr/bin/ffmpeg", {"-y", "-f", "lavfi", "-i", "sine=f=440:d=1", "-c:a", "libmp3lame", baseMp3});
+          gen.start("/usr/bin/ffmpeg", {"-y", "-f", "lavfi", "-i", "sine=f=440:d=3", "-c:a", "libmp3lame", baseMp3});
           if (gen.waitForFinished(10000) && gen.exitCode() == 0 && QFileInfo(baseMp3).size() > 1000) {
             QFile validFile(baseMp3);
             CHECK(validFile.open(QIODevice::ReadOnly));
@@ -995,6 +1041,33 @@ int main(int argc, char **argv) {
             }
             CHECK(!probePlayer.loaded());
             CHECK(probePlayer.error().contains("corrupted or incomplete"));
+
+            // hiding the window suppresses UI position ticks while playback position still advances and resyncs on restore
+            int hiddenPosTicks = 0;
+            int visibleSecTicks = 0;
+            QObject::connect(&probePlayer, &Player::positionChanged, [&] { ++hiddenPosTicks; });
+            QObject::connect(&probePlayer, &Player::positionSecondChanged, [&] { ++visibleSecTicks; });
+            probePlayer.setUiVisible(false);
+            probePlayer.load(baseMp3, {}, {}, 0, false);
+            wt.restart();
+            while ((!probePlayer.loaded() || probePlayer.paused() || probePlayer.position() <= 0.0) && probePlayer.error().isEmpty() && wt.elapsed() < 5000) {
+              gui.processEvents(); QThread::msleep(10);
+            }
+            CHECK(probePlayer.loaded() && !probePlayer.paused());
+            // settle initial load/restart events then confirm hidden playback stays silent on positionChanged
+            wt.restart();
+            while (wt.elapsed() < 120) { gui.processEvents(); QThread::msleep(10); }
+            hiddenPosTicks = 0;
+            const double posBefore = probePlayer.position();
+            wt.restart();
+            while (wt.elapsed() < 450 && probePlayer.loaded()) { gui.processEvents(); QThread::msleep(15); }
+            CHECK(probePlayer.loaded());
+            CHECK(probePlayer.position() > posBefore + 0.15);
+            CHECK(hiddenPosTicks <= 1);
+            visibleSecTicks = 0;
+            probePlayer.setUiVisible(true);
+            CHECK(visibleSecTicks >= 1);
+            probePlayer.stop();
           }
         }
       }

@@ -139,7 +139,7 @@ FocusScope {
             }
             Label {
                 visible: bar.width > 1020
-                text: app.time(music.position) + " / " + (music.duration > 0 ? app.time(music.duration) : "–:––")
+                text: visible ? (app.time(music.positionSeconds) + " / " + (music.duration > 0 ? app.time(music.duration) : "–:––")) : ""
                 color: Theme.muted
                 font.pixelSize: 10
                 Layout.rightMargin: 8

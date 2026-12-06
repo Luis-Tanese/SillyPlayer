@@ -8,6 +8,7 @@ Slider {
     property bool thin: false
     property double scrubPosition: 0
     property double displayedPosition: pressed ? scrubPosition : backend.position
+    property int displayedSeconds: pressed ? Math.floor(scrubPosition) : backend.positionSeconds
     property var dragGeneration: 0
     from: 0
     to: Math.max(1, backend.duration)
@@ -25,7 +26,7 @@ Slider {
     }
     Binding {
         target: seek; property: "value"; value: backend.position
-        when: !seek.pressed; restoreMode: Binding.RestoreNone
+        when: !seek.pressed && seek.visible; restoreMode: Binding.RestoreNone
     }
     background: Rectangle {
         y: (seek.height - height) / 2
@@ -33,16 +34,16 @@ Slider {
         height: thin ? 3 : 4
         radius: 2
         color: Theme.rail
-        Rectangle { width: seek.visualPosition * parent.width; height: parent.height; radius: 2; color: seek.enabled ? Theme.accent : Theme.muted }
+        Rectangle { width: Math.round(seek.visualPosition * parent.width); height: parent.height; radius: 2; color: seek.enabled ? Theme.accent : Theme.muted }
     }
     handle: Rectangle {
-        x: seek.leftPadding + seek.visualPosition * (seek.availableWidth - width)
+        x: Math.round(seek.leftPadding + seek.visualPosition * (seek.availableWidth - width))
         y: (seek.height - height) / 2
         width: 10; height: 10; radius: 5
-        opacity: seek.pressed || seek.hovered || !seek.thin ? 1 : 0
+        visible: seek.pressed || seek.hovered || !seek.thin
         color: Theme.accent
     }
     ToolTip.visible: hovered && enabled
-    ToolTip.text: hovered ? (app.time(displayedPosition) + " / " + app.time(backend.duration)) : ""
+    ToolTip.text: hovered ? (app.time(displayedSeconds) + " / " + app.time(backend.duration)) : ""
     Accessible.name: Theme.t("player.seek")
 }

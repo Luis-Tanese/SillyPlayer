@@ -474,4 +474,36 @@ class NewFeaturesTest {
         assertEquals(expected, actual)
         assertArrayEquals(payload, copied.toByteArray())
     }
+
+    @Test
+    fun resolveDownloadArtistFallsBackToUploaderOnlyWhenEnabled() {
+        assertEquals("Real Artist", resolveDownloadArtist("Real Artist", "Uploader Channel", true))
+        assertEquals("Real Artist", resolveDownloadArtist("Real Artist", "Uploader Channel", false))
+        assertEquals("Uploader Channel", resolveDownloadArtist("", "Uploader Channel", true))
+        assertEquals("Uploader Channel", resolveDownloadArtist("Unknown artist", "Uploader Channel", true))
+        assertEquals("Unknown artist", resolveDownloadArtist("", "Uploader Channel", false))
+        assertEquals("Unknown artist", resolveDownloadArtist("Unknown artist", "Uploader Channel", false))
+        assertEquals("Unknown artist", resolveDownloadArtist("", "   ", true))
+
+        assertTrue(Preferences().useUploaderAsArtist)
+        val restored = PortableSettings.from(Preferences(useUploaderAsArtist = false)).applyTo(Preferences())
+        assertFalse(restored.useUploaderAsArtist)
+    }
+
+    @Test
+    fun onlineTransportSubtitlesAndRelativeSeekClampBounds() {
+        assertEquals("YouTube", dev.sillyplayer.media.onlineProviderLabel("youtube"))
+        assertEquals("YouTube", dev.sillyplayer.media.onlineProviderLabel("youtube-video"))
+        assertEquals("SoundCloud", dev.sillyplayer.media.onlineProviderLabel("soundcloud"))
+        assertEquals("Direct Link", dev.sillyplayer.media.onlineProviderLabel("direct"))
+
+        assertEquals("Podcast Host · YouTube", dev.sillyplayer.media.onlineTrackSubtitle("Podcast Host", "Unknown artist", "youtube"))
+        assertEquals("Artist Name · SoundCloud", dev.sillyplayer.media.onlineTrackSubtitle("", "Artist Name", "soundcloud"))
+        assertEquals("Direct Link", dev.sillyplayer.media.onlineTrackSubtitle("", "Unknown artist", "direct"))
+
+        assertEquals(0L, dev.sillyplayer.media.clampRelativeSeek(5_000L, -15_000L, 60_000L))
+        assertEquals(20_000L, dev.sillyplayer.media.clampRelativeSeek(5_000L, 15_000L, 60_000L))
+        assertEquals(60_000L, dev.sillyplayer.media.clampRelativeSeek(55_000L, 15_000L, 60_000L))
+        assertEquals(25_000L, dev.sillyplayer.media.clampRelativeSeek(10_000L, 15_000L, 0L))
+    }
 }

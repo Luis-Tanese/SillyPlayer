@@ -1,6 +1,6 @@
 package dev.sillyplayer.media
 
-/** JNI owns only duplicated descriptors, call all methods off the UI thread */
+// JNI owns only duplicated descriptors, call all methods off the UI thread
 object NativeMedia {
     init {
         System.loadLibrary("sillymedia")

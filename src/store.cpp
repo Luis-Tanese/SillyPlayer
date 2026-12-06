@@ -17,9 +17,9 @@ Store::Store(const QString &path) {
   exec("PRAGMA journal_mode=WAL");
   // safe with WAL and avoids full fsync stalls on every small commit
   exec("PRAGMA synchronous=NORMAL");
-  exec("PRAGMA temp_store=MEMORY");
-  exec("PRAGMA cache_size=-16000");
-  exec("PRAGMA mmap_size=67108864");
+  exec("PRAGMA temp_store=DEFAULT");
+  exec("PRAGMA cache_size=-1024");
+  exec("PRAGMA mmap_size=0");
   exec("PRAGMA busy_timeout=5000");
   const int version = rows("PRAGMA user_version")
                           .value(0)
@@ -315,4 +315,9 @@ void Store::setSetting(const QString &key, const QVariant &value) {
        "value=excluded.value WHERE settings.value<>excluded.value",
        {key, QString::fromUtf8(QJsonDocument::fromVariant(QVariantList{value})
                                    .toJson(QJsonDocument::Compact))});
+}
+void Store::shrinkMemory() {
+  if (!m_db.isOpen()) return;
+  QSqlQuery q(m_db);
+  q.exec("PRAGMA shrink_memory");
 }

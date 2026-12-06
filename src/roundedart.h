@@ -8,13 +8,15 @@
 #include <QUrl>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 
 // async DPR-aware rounded-corner artwork loader so rectangular covers fill squares crisply without upscaling blur
 class RoundedArtProvider : public QQuickImageProvider {
 public:
-  RoundedArtProvider()
+  explicit RoundedArtProvider(std::function<void()> onDecoded = {})
       : QQuickImageProvider(QQuickImageProvider::Image,
-                            QQmlImageProviderBase::ForceAsynchronousImageLoading) {}
+                            QQmlImageProviderBase::ForceAsynchronousImageLoading),
+        onDecoded(std::move(onDecoded)) {}
 
   QImage requestImage(const QString &id, QSize *size, const QSize &requestedSize) override {
     const int s1 = id.indexOf('/');
@@ -30,21 +32,21 @@ public:
     QImageReader reader(path);
     reader.setAutoTransform(true);
     const QSize orig = reader.size();
-    const int target = std::clamp(std::max(requestedSize.width(), requestedSize.height()), 32, 1024);
+    const int target = std::clamp(std::max(requestedSize.width(), requestedSize.height()), 32, 512);
 
     if (orig.isValid() && orig.width() > 0 && orig.height() > 0) {
       if (crop) {
-        // scale only when the short side is comfortably larger than target so 16:9 covers never upscale
+        // scale directly to target along the short side so we never allocate a 4x oversampled temp buffer
         const int shortSide = std::min(orig.width(), orig.height());
-        if (shortSide > target * 2) {
-          const double factor = double(target * 2) / double(shortSide);
+        if (shortSide > target) {
+          const double factor = double(target) / double(shortSide);
           reader.setScaledSize(QSize(std::max(1, int(std::lround(orig.width() * factor))),
                                      std::max(1, int(std::lround(orig.height() * factor)))));
         }
       } else {
         const int longSide = std::max(orig.width(), orig.height());
-        if (longSide > target * 2) {
-          const double factor = double(target * 2) / double(longSide);
+        if (longSide > target) {
+          const double factor = double(target) / double(longSide);
           reader.setScaledSize(QSize(std::max(1, int(std::lround(orig.width() * factor))),
                                      std::max(1, int(std::lround(orig.height() * factor)))));
         }
@@ -84,6 +86,9 @@ public:
     p.end();
 
     if (size) *size = rounded.size();
+    if (onDecoded) onDecoded();
     return rounded;
   }
+private:
+  std::function<void()> onDecoded;
 };

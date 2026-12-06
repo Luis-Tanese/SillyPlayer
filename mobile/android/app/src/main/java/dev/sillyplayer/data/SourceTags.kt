@@ -105,3 +105,15 @@ internal fun extractSourceMetadata(tagValues: List<String>, fileName: String): E
     if (sourceUrl.isEmpty()) return null
     return ExtractedSource(sourceUrl, provider, itemId, uploader, videoTitle)
 }
+
+fun resolveDownloadArtist(artist: String, uploader: String, useUploaderAsArtist: Boolean): String {
+    val cleanArtist = artist.trim()
+    if (cleanArtist.isNotEmpty() && !cleanArtist.equals("Unknown artist", ignoreCase = true)) {
+        return cleanArtist
+    }
+    val cleanUploader = uploader.trim()
+    if (useUploaderAsArtist && cleanUploader.isNotEmpty()) {
+        return cleanUploader
+    }
+    return "Unknown artist"
+}

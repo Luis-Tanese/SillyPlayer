@@ -31,7 +31,7 @@ private:
   };
   struct Consumer { QString key; Completion complete; };
   struct Pending { QProcess *process; QSet<quint64> consumers; };
-  QCache<QString, Cached> cache{16 * 1024 * 1024};
+  QCache<QString, Cached> cache{2 * 1024 * 1024};
   QHash<QString, Pending> pending;
   QHash<quint64, Consumer> consumers;
   QElapsedTimer clock;

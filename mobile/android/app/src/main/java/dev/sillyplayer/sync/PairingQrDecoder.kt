@@ -107,7 +107,7 @@ class PairingQrDecoder {
     }
 }
 
-/** accept only a complete desktop pairing payload, without performing a network operation */
+// accept only a complete desktop pairing payload, without performing a network operation
 fun validPairingQr(text: String): String? =
     runCatching {
             val link = text.trim()

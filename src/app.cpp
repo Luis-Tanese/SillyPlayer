@@ -1,5 +1,6 @@
 #include "app.h"
 #include "artistsplit.h"
+#include "memorytrim.h"
 #include "foldertree.h"
 #include "m3u.h"
 #include "smartshuffle.h"
@@ -126,6 +127,9 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   connect(&library,&Library::fileIndexed,&online,&Online::attachPlaylistDownloads);
   connect(&online,&Online::playlistsChanged,this,&App::collectionsChanged);
   QTimer::singleShot(0,&online,&Online::restorePlaylistDownloads);
+  connect(&library, &Library::statusChanged, this, [this] {
+    if (!library.scanning() && !library.trashing()) trimMemory(false);
+  });
   connect(&library, &Library::error, this, &App::error);
   connect(&online, &Online::error, this, &App::error);
   connect(&library, &Library::changed, this, [this] {
@@ -214,11 +218,22 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   connect(&discord, &DiscordRpc::coverResolved, &recovery, &DesktopRecovery::requestSave);
   recovery.inspectFolder(opts["musicDir"].toString());
   connect(this, &App::currentChanged, this, [this] { syncDiscordPresence(true); });
-  connect(&music, &Player::changed, this, [this] { syncDiscordPresence(false); });
+  connect(&music, &Player::changed, this, [this] {
+    syncDiscordPresence(false);
+    const bool playing = music.loaded() && !music.paused();
+    if (playing) {
+      if (!saver.isActive()) saver.start();
+    } else if (saver.isActive()) {
+      saver.stop();
+      save();
+    }
+  });
   syncDiscordPresence(true);
-  saver.setInterval(15000);
+  // persist playback position periodically only while actively playing instead of waking while paused
+  saver.setTimerType(Qt::CoarseTimer);
+  saver.setInterval(30000);
   connect(&saver, &QTimer::timeout, this, &App::save);
-  saver.start();
+  updateTimer.setTimerType(Qt::CoarseTimer);
   updateTimer.setInterval(2 * 60 * 60 * 1000);
   connect(&updateTimer, &QTimer::timeout, this, [this] {
     if (!closing && settings()["updateNotifications"].toBool())
@@ -258,6 +273,7 @@ QVariantMap App::settings() const {
       {"eqStateUpdatedAt", 0},
       {"developerMode", false},
       {"allowPlaylistDuplicates", false},
+      {"useUploaderAsArtist", true},
       {"pinnedPlaylists", QStringList{}},
       {"pinnedArtists", QStringList{}},
       {"windowWidth", 1160},
@@ -1842,6 +1858,19 @@ void App::save() {
       savedPlayback.insert(it.key(), it.value());
     if (queueChangedFlag) savedQueueVersion = queueVersion;
   }
+}
+void App::setUiVisible(bool visible) {
+  music.setUiVisible(visible);
+  youtube.setUiVisible(visible);
+}
+void App::trimMemory(bool deep) {
+  if (closing) return;
+  if (!youtube.loaded() || youtube.paused()) {
+    if (!online.resolving()) youtube.releaseBackend();
+  }
+  if (s) s->shrinkMemory();
+  if (trimHook) trimHook(deep);
+  MemoryTrim::releaseToOs(deep);
 }
 void App::shutdown() {
   if (closing)

@@ -27,6 +27,7 @@ Image {
                   Math.min(512, Math.max(128, Math.ceil(height * Screen.devicePixelRatio / 64) * 64)))
         : Qt.size(256, 256)
     asynchronous: true
+    cache: false
     fillMode: Image.PreserveAspectCrop
     onStatusChanged: {
         if (status === Image.Ready || status === Image.Error) { deadline.stop(); Requests.release(thumbnail); }

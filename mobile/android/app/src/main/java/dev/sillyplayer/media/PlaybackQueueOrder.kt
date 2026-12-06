@@ -4,7 +4,7 @@ import dev.sillyplayer.data.QueueEntry
 import dev.sillyplayer.data.splitArtists
 import java.util.Locale
 
-/** occurrence IDs keep duplicate songs independent and survive track-ID remapping */
+// occurrence IDs keep duplicate songs independent and survive track-ID remapping
 internal fun normalizedQueueShuffle(requested: List<String>, entries: List<QueueEntry>): List<String> {
     val available = entries.mapTo(HashSet()) { it.id }
     val retained = requested.filter { it in available }.distinct()
@@ -12,7 +12,8 @@ internal fun normalizedQueueShuffle(requested: List<String>, entries: List<Queue
     return retained + entries.asSequence().map { it.id }.filter { it !in included }.toList()
 }
 
-/** one pass per transport/order change, never per position tick. Current always starts the view */
+// one pass per transport/order change, never per position tick
+// current always starts the view
 internal fun upcomingPlaybackQueue(entries: List<QueueEntry>, index: Int, mode: Int,
     shuffle: List<String>): List<QueueEntry> {
     if (entries.isEmpty()) return emptyList()
@@ -23,7 +24,7 @@ internal fun upcomingPlaybackQueue(entries: List<QueueEntry>, index: Int, mode: 
     return List(order.size) { offset -> byId.getValue(order[(at + offset) % order.size]) }
 }
 
-/** start a fresh shuffle on every selection, keeping the current occurrence first */
+// start a fresh shuffle on every selection, keeping the current occurrence first
 internal fun shuffledQueueOrder(entries: List<QueueEntry>, index: Int,
     previous: List<String>, random: kotlin.random.Random = kotlin.random.Random.Default): List<String> {
     if (entries.isEmpty()) return emptyList()
@@ -232,13 +233,13 @@ internal fun smartShuffledQueueOrder(
     return listOf(currentEntry.id) + tail
 }
 
-/** translate an adjacent move in the wrapped upcoming view into canonical queue indices */
+// translate an adjacent move in the wrapped upcoming view into canonical queue indices
 internal fun upcomingMoveDestination(fromCanonical: Int, targetCanonical: Int, movingDown: Boolean): Int {
     val insertion = targetCanonical + if (movingDown) 1 else 0
     return insertion - if (fromCanonical < insertion) 1 else 0
 }
 
-/** resolve an occurrence before filtering so a stale index must never select a different song */
+// resolve an occurrence before filtering so a stale index must never select a different song
 internal fun playableSelection(context: List<dev.sillyplayer.data.Track>, track: dev.sillyplayer.data.Track,
     selectedIndex: Int): Pair<List<dev.sillyplayer.data.Track>, Int>? {
     if (!track.available || track.deleted || track.uri.isBlank()) return null

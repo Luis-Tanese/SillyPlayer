@@ -1,10 +1,12 @@
 #include "app.h"
 #include "artworknetwork.h"
+#include "memorytrim.h"
 #include "roundedart.h"
 #ifdef Q_OS_LINUX
 #include "mpris.h"
 #endif
 #include "stablemodel.h"
+#include "updatenotifier.h"
 #include "windowsmedia.h"
 #include <QApplication>
 #include <QCommandLineParser>
@@ -17,12 +19,15 @@
 #include <QLocalSocket>
 #include <QLockFile>
 #include <QMenu>
+#include <QPixmapCache>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
+#include <QThread>
+#include <QThreadPool>
 #include <QTimer>
 #include <clocale>
 #include <cstdio>
@@ -30,15 +35,18 @@
 #include "windowactivation.h"
 
 int main(int argc, char **argv) {
+  MemoryTrim::configureAllocator();
   QElapsedTimer startup;
   startup.start();
-#ifdef Q_OS_WIN
-  if (qEnvironmentVariableIsSet("SILLYPLAYER_TEST_SOFTWARE") ||
-      qEnvironmentVariable("QT_QUICK_BACKEND") == "software")
+  // pure 2d ui: default to qt quick's dirty-rect software renderer so gpu/gl driver stacks (~100+ mib) are never loaded
+  // opt-in hardware gpu remains available via SILLYPLAYER_HARDWARE_GPU=1 or QT_QUICK_BACKEND
+  const QByteArray requestedBackend = qgetenv("QT_QUICK_BACKEND").trimmed().toLower();
+  const bool wantHardwareGpu =
+      qEnvironmentVariableIsSet("SILLYPLAYER_HARDWARE_GPU") ||
+      (!requestedBackend.isEmpty() && requestedBackend != "software");
+  if (!wantHardwareGpu) {
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
-#else
-  QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
-#endif
+  }
 #ifdef Q_OS_LINUX
   if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM") &&
       (!qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") || qEnvironmentVariable("XDG_SESSION_TYPE") == "wayland"))
@@ -65,13 +73,20 @@ int main(int argc, char **argv) {
   application.setDesktopFileName("sillyplayer");
   application.setOrganizationName("SillyPlayer");
   application.setApplicationVersion(SILLYPLAYER_VERSION);
-  // render high-res logo at exact raster sizes (including 16-24px taskbar/tray sizes) for crisp edges
+  QPixmapCache::setCacheLimit(2048);
+  QThreadPool::globalInstance()->setMaxThreadCount(
+      std::min(2, std::max(1, QThread::idealThreadCount())));
+  QThreadPool::globalInstance()->setExpiryTimeout(5000);
+  // decode brand logo at 128x128 (never 1024x1024 = 4 mib) and keep taskbar/window sizes crisp
   QIcon appIcon;
-  const QImage brandLogo(":/assets/brand/silly-cat.png");
+  QImageReader logoReader(":/assets/brand/silly-cat.png");
+  logoReader.setScaledSize(QSize(128, 128));
+  const QImage brandLogo = logoReader.read();
   if (!brandLogo.isNull()) {
-    for (const int size : {16, 20, 24, 32, 48, 64, 128, 256, 512}) {
+    for (const int size : {16, 20, 24, 32, 48, 64, 128}) {
       appIcon.addPixmap(QPixmap::fromImage(
-          brandLogo.scaled(size, size, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+          size == 128 ? brandLogo
+                      : brandLogo.scaled(size, size, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
     }
   }
   application.setWindowIcon(appIcon);
@@ -150,7 +165,13 @@ int main(int argc, char **argv) {
     ArtworkNetworkFactory artworkNetwork(cache + "/remote-art");
     QQmlApplicationEngine engine;
     engine.setNetworkAccessManagerFactory(&artworkNetwork);
-    engine.addImageProvider("art", new RoundedArtProvider);
+    QTimer idleTrimTimer;
+    idleTrimTimer.setSingleShot(true);
+    idleTrimTimer.setInterval(900);
+    QObject::connect(&idleTrimTimer, &QTimer::timeout, &app, [&app] { app.trimMemory(false); });
+    engine.addImageProvider("art", new RoundedArtProvider([&idleTrimTimer] {
+      QMetaObject::invokeMethod(&idleTrimTimer, qOverload<>(&QTimer::start), Qt::QueuedConnection);
+    }));
     engine.rootContext()->setContextProperty("artProviderReady", true);
     engine.rootContext()->setContextProperty("app", &app);
     engine.rootContext()->setContextProperty("i18n", &app.i18n);
@@ -170,7 +191,19 @@ int main(int argc, char **argv) {
     auto window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
     if (!window)
       return 1;
-    new WindowRenderLifecycle(window);
+    app.setTrimHook([&engine](bool deep) {
+      if (deep) {
+        engine.collectGarbage();
+        engine.trimComponentCache();
+      } else {
+        engine.collectGarbage();
+      }
+    });
+    new WindowRenderLifecycle(
+        window, [&app] { app.trimMemory(true); },
+        [&app](bool visible) { app.setUiVisible(visible); });
+    QTimer::singleShot(1500, &app, [&app] { app.trimMemory(false); });
+    QTimer::singleShot(3000, &app, [&app] { app.trimMemory(false); });
     window->setIcon(appIcon);
     if (parser.isSet("benchmark")) {
       qInfo("Platform: %s", qPrintable(QGuiApplication::platformName()));
@@ -229,21 +262,13 @@ int main(int argc, char **argv) {
                        if (reason == QSystemTrayIcon::Trigger)
                          restore();
                      });
-    QString pendingUpdateUrl;
+    UpdateNotifier updateNotifier(&application);
     QObject::connect(&app, &App::updateAvailable, &application,
-                     [&tray, trayAvailable, &pendingUpdateUrl](const QString &version, const QString &url) {
-                       pendingUpdateUrl = url;
-                       if (trayAvailable) {
-                         tray.showMessage(
-                             "SillyPlayer v" + version + " Available",
-                             "Click to view on GitHub",
-                             QSystemTrayIcon::Information, 8000);
-                       }
-                     });
-    QObject::connect(&tray, &QSystemTrayIcon::messageClicked, &application,
-                     [&pendingUpdateUrl] {
-                       if (!pendingUpdateUrl.isEmpty())
-                         QDesktopServices::openUrl(QUrl(pendingUpdateUrl));
+                     [&app, &tray, trayAvailable, &updateNotifier](const QString &version, const QString &url) {
+                       const QString title = app.i18n.t("update.available", {{"version", version}});
+                       const QString body = app.i18n.t("update.notificationBody", {{"version", version}});
+                       const QString button = app.i18n.t("update.download");
+                       updateNotifier.notify(url, title, body, button, &tray, trayAvailable);
                      });
     QObject::connect(&application, &QCoreApplication::aboutToQuit, &app,
                      &App::shutdown);

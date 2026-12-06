@@ -16,6 +16,7 @@ public:
   QString error() const { return m_error; }
   int lastAffected() const { return m_affected; }
   QSqlDatabase db() const { return m_db; }
+  void shrinkMemory();
   quint64 writeSerial() const { return serial; }
   quint64 catalogueSerial() const { return catalogue; }
   quint64 tracksSerial() const { return tracksRev; }

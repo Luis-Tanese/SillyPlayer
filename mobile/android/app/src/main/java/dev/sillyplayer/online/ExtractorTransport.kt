@@ -23,7 +23,7 @@ internal class ExtractorTransport(private val http: OkHttpClient) : Downloader()
     }
     private val active = ThreadLocal<Session>()
 
-    /** cancelling a lookup closes its sockets, including during body reads */
+    // cancelling a lookup closes its sockets, including during body reads
     suspend fun <T> lookup(block: () -> T): T = try { withTimeout(90_000) {
         withContext(Dispatchers.IO) {
             coroutineScope {

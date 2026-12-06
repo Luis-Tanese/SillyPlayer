@@ -30,7 +30,7 @@ private:
   QNetworkReply *reply = nullptr;
   QTimer dispatch;
   QElapsedTimer lastRequest;
-  QCache<QString, QVariantList> cache{24};
+  QCache<QString, QVariantList> cache{8};
   QVariantList matches;
   QString message, query;
   bool loading = false;

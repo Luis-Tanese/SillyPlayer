@@ -10,18 +10,21 @@
 Listening::Listening(Store *store,Player *backend,QObject *parent):QObject(parent),s(store),player(backend) {
   const auto totals=s->rows("SELECT * FROM listening_totals WHERE id=1").value(0).toMap();
   totalMs=totals.value("milliseconds").toDouble(); started=totals.value("started").toLongLong();
+  lastSummaryMinute=qMax(qint64(0),qint64(totalMs))/60000;
   clock.start();
   if(player) {
     connect(player,&Player::changed,this,[this]{
       poll();
       const bool active=player->loaded() && !player->paused();
-      if(active && !poller.isActive())poller.start();
-      else if(!active && poller.isActive()){poller.stop();flush();}
+      if(active){updatePollInterval(); if(!poller.isActive())poller.start();}
+      else if(poller.isActive()){poller.stop();flush();}
     });
-    poller.setInterval(1000);connect(&poller,&QTimer::timeout,this,&Listening::poll);
+    poller.setTimerType(Qt::CoarseTimer);
+    poller.setInterval(5000);connect(&poller,&QTimer::timeout,this,&Listening::poll);
   }
-  // run checkpoint timer only when listening state is dirty instead of waking every 5s while idle
-  checkpoint.setInterval(5000); connect(&checkpoint,&QTimer::timeout,this,&Listening::flush);
+  // run checkpoint timer only when listening state is dirty instead of waking while idle
+  checkpoint.setTimerType(Qt::CoarseTimer);
+  checkpoint.setInterval(30000); connect(&checkpoint,&QTimer::timeout,this,&Listening::flush);
   // todo: maybe bump this to 90 days if we ever add a yearly/quarterly view
   s->exec("DELETE FROM listening_plays WHERE playedAt<?",{QDateTime::currentMSecsSinceEpoch()-30LL*86400000});
   lastPrune=QDateTime::currentMSecsSinceEpoch();
@@ -53,6 +56,19 @@ void Listening::begin(const QString &id,bool restore) {
   previous={}; wallBudget=audioBudget=0; lastObservation=clock.elapsed(); dirty=true;
   flush(); // persist a new occurrence even when it repeats the same track
 }
+void Listening::updatePollInterval() {
+  if(!player) return;
+  int interval=15000;
+  if(!qualified) {
+    const double rate=qBound(0.5,player->playbackRate(),2.0);
+    const double remReal=std::max(0.0,30000.0-realMs);
+    const double dur=player->duration();
+    const double remMedia=dur>0 ? std::max(0.0,(dur*500.0-mediaMs)/rate) : remReal;
+    const double rem=std::min(remReal,remMedia);
+    interval=rem<=5000.0 ? std::clamp(int(std::ceil(rem))+100,500,5000) : 5000;
+  }
+  if(poller.interval()!=interval) poller.setInterval(interval);
+}
 void Listening::poll() {
   if(!player || closed || track.isEmpty()) return;
   ListeningSample sample;
@@ -60,6 +76,10 @@ void Listening::poll() {
   sample.position=player->transportPosition(); sample.duration=player->duration(); sample.rate=player->playbackRate();
   sample.active=player->mediaPath()==path && player->loaded() && !player->paused() && !player->buffering() && !player->seekPending() && player->error().isEmpty();
   observe(sample,clock.elapsed(),QDateTime::currentMSecsSinceEpoch());
+  if(sample.active) {
+    player->requestPositionSync(false);
+    updatePollInterval();
+  }
 }
 void Listening::observe(const ListeningSample &sample,qint64 monotonicMs,qint64 utcMs) {
   if(closed || track.isEmpty()) return;
@@ -84,7 +104,8 @@ void Listening::observe(const ListeningSample &sample,qint64 monotonicMs,qint64 
       pendingPlays.append({session,track,qualifiedAt});
       flush(); // count, recent ordering and restart checkpoint commit together
     }
-    if(monotonicMs-lastSummary>=1000) { lastSummary=monotonicMs; emit summaryChanged(); }
+    const qint64 minute=qMax(qint64(0),qint64(totalMs))/60000;
+    if(minute!=lastSummaryMinute) { lastSummaryMinute=minute; emit summaryChanged(); }
   }
   if(!continuous) wallBudget=audioBudget=0;
   previous=sample; lastObservation=monotonicMs;
@@ -294,12 +315,13 @@ QVariantMap Listening::insights(const QString &period) const {
 }
 void Listening::reload() {
   const auto value=s->rows("SELECT milliseconds FROM listening_totals WHERE id=1").value(0).toMap()["milliseconds"].toDouble();
-  totalMs=value;emit summaryChanged();emit rankingsChanged();
+  totalMs=value;lastSummaryMinute=qMax(qint64(0),qint64(totalMs))/60000;emit summaryChanged();emit rankingsChanged();
 }
 void Listening::resetState() {
   poller.stop();
   track.clear(); path.clear(); session.clear();
   totalMs=realMs=mediaMs=wallBudget=audioBudget=0;
+  lastSummaryMinute=0;
   qualified=false; dirty=false; pendingPlays.clear(); previous={};
   const auto totals=s->rows("SELECT * FROM listening_totals WHERE id=1").value(0).toMap();
   started=totals.value("started").toLongLong();

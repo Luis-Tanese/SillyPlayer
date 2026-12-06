@@ -8,7 +8,7 @@ fun Track.removedFromLibrary(): Track = copy(deleted = true, available = false, 
 
 fun Track.removeWithoutAudio(readable: Boolean): Boolean = !available || uri.isBlank() || !readable
 
-/** an older remote edit must not undo a local deletion which is still awaiting sync */
+// an older remote edit must not undo a local deletion which is still awaiting sync
 fun visibleSyncPayload(remote: JsonElement?, base: JsonObject, pending: Outbox?): JsonElement? {
     if (pending != null && pending.payload == null) return null
     if (remote !is JsonObject || pending?.payload == null) return remote

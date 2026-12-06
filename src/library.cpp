@@ -226,6 +226,7 @@ Library::Library(Store *store, const QString &dir, QObject *parent)
   connect(&watches, &QFileSystemWatcher::fileChanged, &debounce,
           qOverload<>(&QTimer::start));
   connect(&debounce, &QTimer::timeout, this, [this] { startScan(false); });
+  periodic.setTimerType(Qt::CoarseTimer);
   periodic.setInterval(300000);
   connect(&periodic, &QTimer::timeout, this, [this] { startScan(false); });
   periodic.start();
@@ -645,7 +646,12 @@ bool Library::applyTrack(const QVariantMap &data, const QString &root,
       if (!saved.isEmpty()) value=saved;
       else if (!source["title"].toString().isEmpty()) value=source["title"];
     }
-    if (f=="artist" && data.value("fallbackArtist").toBool() && !previous["artist"].toString().isEmpty()) value=previous["artist"];
+    if (f=="artist" && data.value("fallbackArtist").toBool()) {
+      const auto saved=previous["artist"].toString();
+      const auto metaArtist=source.value("musicMetadata").toMap().value("artist").toString().trimmed();
+      if (!saved.isEmpty()) value=saved;
+      else if (!metaArtist.isEmpty()) value=metaArtist;
+    }
     if (f=="art" && data.contains("fallbackTitle") && value.toString().isEmpty()) value=previous.value("art",value);
     if(previous.value(f)!=value)metadataChanged=true;
     set << f + "=?";

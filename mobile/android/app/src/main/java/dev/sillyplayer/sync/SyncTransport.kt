@@ -18,7 +18,7 @@ private const val SYNC_REQUEST_BYTES = 8 * 1024 * 1024
 
 internal data class SyncBatch(val entries: List<Outbox>, val body: JsonObject)
 
-/** the target is soft for a single large playlist order so the protocol ceiling is hard (bricked up even) */
+// the target is soft for a single large playlist order so the protocol ceiling is hard (bricked up even)
 internal fun nextSyncBatch(pending: List<Outbox>): SyncBatch {
     val entries = ArrayList<Outbox>(minOf(pending.size, SYNC_BATCH_OPERATIONS))
     val operations = ArrayList<JsonElement>(entries.size)
@@ -84,7 +84,7 @@ internal suspend fun <T> retrySyncNetwork(
     }
 }
 
-/** cancellation covers both waiting for headers and streaming the body */
+// cancellation covers both waiting for headers and streaming the body
 internal suspend fun <T> syncResponse(
     http: OkHttpClient,
     request: Request,

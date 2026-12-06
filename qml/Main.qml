@@ -82,11 +82,16 @@ ApplicationWindow {
     property string addSongsCollection: ""
     property string duplicatePath: ""
     property bool editingText: activeFocusItem && (activeFocusItem.hasOwnProperty("selectedText") || activeFocusItem.hasOwnProperty("inputMethodComposing"))
-    property bool videoKeyboard: youtubePane.activeFocus && videoOpen && (page === "Browse" || page === "Split")
+    property bool videoKeyboard: !!(youtubePaneLoader.item && youtubePaneLoader.item.activeFocus) && videoOpen && (page === "Browse" || page === "Split")
     property bool videoVisible: videoOpen && !expanded && (page === "Browse" || (page === "Split" && (width >= 960 || narrowPane.currentIndex === 1)))
     property bool playerKeyboard: expanded || compactPlayer.activeFocus || videoKeyboard
-    // track settingsPane modals too so global shortcuts stay paused when clear/reset dialogs are open
-    property bool modalActive: libraryToolsDialog.opened || playlistDownloadDialog.opened || sleepDialog.opened || musicPane.bulkModalActive || settingsPane.modalActive || errorDialog.opened || nameDialog.opened || deleteDialog.opened || removeDuplicatesDialog.opened || addDialog.opened || metadataDialog.opened || catalogueDialog.opened || infoDialog.opened || speedDialog.opened || songVolumeDialog.opened || eqDialog.opened || downloadDialog.opened || duplicateDialog.opened || addSongsDialog.opened || detailsDialog.opened || trashDialog.opened || linkDialog.opened || songMenu.opened || expandedMenu.opened || collectionActions.opened
+    // track settingsPane and lazy dialog modals too so global shortcuts stay paused when dialogs are open
+    property bool modalActive: !!(libraryToolsLoader.item && libraryToolsLoader.item.opened) || !!(playlistDownloadLoader.item && playlistDownloadLoader.item.opened) || !!(sleepDialogLoader.item && sleepDialogLoader.item.opened) || musicPane.bulkModalActive || !!(settingsPaneLoader.item && settingsPaneLoader.item.modalActive) || errorDialog.opened || nameDialog.opened || deleteDialog.opened || removeDuplicatesDialog.opened || !!(addDialogLoader.item && addDialogLoader.item.opened) || !!(metadataDialogsLoader.item && metadataDialogsLoader.item.modalActive) || !!(infoDialogLoader.item && infoDialogLoader.item.opened) || !!(speedDialogLoader.item && speedDialogLoader.item.opened) || !!(songVolumeLoader.item && songVolumeLoader.item.opened) || !!(eqDialogLoader.item && eqDialogLoader.item.opened) || !!(downloadDialogsLoader.item && downloadDialogsLoader.item.modalActive) || !!(addSongsLoader.item && addSongsLoader.item.opened) || detailsDialog.opened || trashDialog.opened || linkDialog.opened || songMenu.opened || expandedMenu.opened || collectionActions.opened
+    Timer {
+        id: pageTrimTimer
+        interval: 250
+        onTriggered: app.trimMemory(false)
+    }
     // map internal persisted job state enums to localized display labels
     function displayJobState(state) {
         const map = {
@@ -182,44 +187,37 @@ ApplicationWindow {
     }
     function download(details) {
         downloadDetails = details;
-        formatBox.currentIndex = 0;
-        destination.text = app.settings.musicDir;
-        downloadDialog.open();
+        downloadDialogsLoader.active = true;
+        if (downloadDialogsLoader.item) downloadDialogsLoader.item.openDownload(details);
     }
     function startDownload(again) {
-        let result = online.enqueue(downloadDetails, downloadDetails.provider === "direct" || formatBox.currentIndex === 0 ? "Original" : "MP3", "best", destination.text, again);
-        if (result.startsWith("duplicate:")) {
-            duplicatePath = result.slice(10);
-            duplicateDialog.open();
-        } else if (result) {
-            downloadDialog.close();
-        }
+        if (downloadDialogsLoader.item) downloadDialogsLoader.item.startDownload(again);
     }
     function editSpeed(track) {
         const saved = library.track(track.id);
         if (!saved.id) return;
         selectedTrack = saved;
-        speedDialog.trackId = saved.id;
-        rate.value = saved.speed || 1.0;
-        nightcore.checked = !!saved.nightcore;
-        speedDialog.open();
+        speedDialogLoader.active = true;
+        if (speedDialogLoader.item) speedDialogLoader.item.openForTrack(saved);
     }
     function editVolume(track) {
         const saved = library.track(track.id);
         if (!saved.id) return;
         selectedTrack = saved;
-        songVolumeDialog.show(saved);
+        songVolumeLoader.active = true;
+        if (songVolumeLoader.item) songVolumeLoader.item.show(saved);
     }
     function editMetadata() {
-        titleInput.text = selectedTrack.title || "";
-        artistInput.text = selectedTrack.artist || "";
-        albumInput.text = selectedTrack.album || "";
-        albumArtistInput.text = selectedTrack.albumArtist || "";
-        metadataDialog.coverPath = "";
-        metadataDialog.open();
+        metadataDialogsLoader.active = true;
+        if (metadataDialogsLoader.item) metadataDialogsLoader.item.openForTrack(selectedTrack);
     }
     function showInfo() {
-        infoDialog.open();
+        infoDialogLoader.active = true;
+        if (infoDialogLoader.item) infoDialogLoader.item.open();
+    }
+    function openAddToPlaylist() {
+        addDialogLoader.active = true;
+        if (addDialogLoader.item) addDialogLoader.item.open();
     }
     onClosing: function (close) {
         close.accepted = false;
@@ -229,7 +227,10 @@ ApplicationWindow {
             showMinimized();
     }
     onPageChanged: {
-        if (geometryReady) windowStateSaver.restart();
+        if (geometryReady) {
+            windowStateSaver.restart();
+            pageTrimTimer.restart();
+        }
         if ((page !== "Browse" && page !== "Split") || (page === "Split" && width < 960 && narrowPane.currentIndex === 0)) {
             online.cancelResolution();
             youtubePlayer.pausePlayback();
@@ -268,11 +269,49 @@ ApplicationWindow {
         }
     }
 
-    function showSleepTimer() { sleepDialog.open(); }
-    function openEqualizer() { eqDialog.open(); }
-    SleepDialog { id: sleepDialog }
-    PlaylistDownloadDialog { id: playlistDownloadDialog }
-    LibraryToolsDialog { id: libraryToolsDialog }
+    function showSleepTimer() {
+        sleepDialogLoader.active = true;
+        if (sleepDialogLoader.item) sleepDialogLoader.item.open();
+    }
+    function openEqualizer() {
+        eqDialogLoader.active = true;
+        if (eqDialogLoader.item) eqDialogLoader.item.open();
+    }
+    Loader {
+        id: sleepDialogLoader
+        active: false
+        sourceComponent: SleepDialog {
+            onClosed: { sleepDialogLoader.active = false; pageTrimTimer.restart(); }
+        }
+    }
+    Connections {
+        target: online.playlist
+        function onOpened() {
+            playlistDownloadLoader.active = true;
+            if (playlistDownloadLoader.item) playlistDownloadLoader.item.openWithState();
+        }
+    }
+    Loader {
+        id: playlistDownloadLoader
+        active: false
+        sourceComponent: PlaylistDownloadDialog {
+            onClosed: { playlistDownloadLoader.active = false; pageTrimTimer.restart(); }
+        }
+    }
+    Connections {
+        target: app.libraryTools
+        function onOpened() {
+            libraryToolsLoader.active = true;
+            if (libraryToolsLoader.item) libraryToolsLoader.item.open();
+        }
+    }
+    Loader {
+        id: libraryToolsLoader
+        active: false
+        sourceComponent: LibraryToolsDialog {
+            onClosed: { libraryToolsLoader.active = false; pageTrimTimer.restart(); }
+        }
+    }
 
     Shortcut {
         sequence: "Space"
@@ -296,8 +335,8 @@ ApplicationWindow {
     }
     function focusQuickSearch() {
         if (expanded) expanded = false;
-        if (page === "Browse" || (page === "Split" && youtubePane.activeFocus)) {
-            youtubePane.focusSearch();
+        if (page === "Browse" || (page === "Split" && youtubePaneLoader.item && youtubePaneLoader.item.activeFocus)) {
+            if (youtubePaneLoader.item) youtubePaneLoader.item.focusSearch();
         } else {
             if (page !== "Music" && page !== "Split") page = "Music";
             musicPane.focusSearch();
@@ -367,8 +406,8 @@ ApplicationWindow {
         sequence: "Escape"
         enabled: !root.modalActive
         onActivated: {
-            if (mePane.timeTooltipOpen)
-                mePane.dismissTimeTooltip();
+            if (mePaneLoader.item && mePaneLoader.item.timeTooltipOpen)
+                mePaneLoader.item.dismissTimeTooltip();
             else if (root.visibility === Window.FullScreen)
                 root.showNormal();
             else if (queueDrawer.opened)
@@ -400,8 +439,9 @@ ApplicationWindow {
             spacing: 5
             Image {
                 source: "qrc:/assets/brand/silly-cat.png"
+                sourceSize: Qt.size(Math.round(88 * Screen.devicePixelRatio), Math.round(88 * Screen.devicePixelRatio))
                 smooth: true
-                mipmap: true
+                mipmap: false
                 Layout.preferredWidth: 44
                 Layout.preferredHeight: 44
                 fillMode: Image.PreserveAspectFit
@@ -528,33 +568,45 @@ ApplicationWindow {
                         SplitView.minimumWidth: 340
                         visible: root.page === "Music" || (root.page === "Split" && (root.width >= 960 || narrowPane.currentIndex === 0))
                     }
-                    YouTubePane {
-                        id: youtubePane
-                        shell: root
+                    Loader {
+                        id: youtubePaneLoader
                         SplitView.fillWidth: true
                         SplitView.minimumWidth: 340
+                        active: root.page === "Browse" || root.page === "Split" || root.videoOpen
                         visible: root.page === "Browse" || (root.page === "Split" && (root.width >= 960 || narrowPane.currentIndex === 1))
+                        sourceComponent: YouTubePane {
+                            shell: root
+                        }
                     }
                 }
             }
-            MePane {
-                id: mePane
-                objectName: "mePane"
+            Loader {
+                id: mePaneLoader
                 anchors.fill: parent
+                active: root.page === "Me!"
                 visible: root.page === "Me!"
-                shell: root
+                sourceComponent: MePane {
+                    objectName: "mePane"
+                    shell: root
+                }
             }
-            SettingsPane {
-                id: settingsPane
+            Loader {
+                id: settingsPaneLoader
                 anchors.fill: parent
                 anchors.margins: root.width > 876 ? 28 : 20
+                active: root.page === "Settings"
                 visible: root.page === "Settings"
-                shell: root
+                sourceComponent: SettingsPane {
+                    shell: root
+                }
             }
-            ColumnLayout {
+            Loader {
+                id: downloadsPaneLoader
                 anchors.fill: parent
                 anchors.margins: 28
+                active: root.page === "Downloads"
                 visible: root.page === "Downloads"
+                sourceComponent: ColumnLayout {
                 spacing: 16
                 RowLayout {
                     Layout.fillWidth: true
@@ -688,6 +740,7 @@ ApplicationWindow {
                         }
                     }
                 }
+                }
             }
         }
         PlayerBar {
@@ -702,10 +755,14 @@ ApplicationWindow {
         edge: Qt.RightEdge
         width: Math.min(root.width - 40, 410)
         height: root.height
+        onClosed: pageTrimTimer.restart()
         background: Rectangle {
             color: Theme.base
         }
-        ColumnLayout {
+        Loader {
+            anchors.fill: parent
+            active: queueDrawer.visible
+            sourceComponent: ColumnLayout {
             anchors.fill: parent
             anchors.margins: 20
             spacing: 12
@@ -813,6 +870,7 @@ ApplicationWindow {
                 }
             }
         }
+        }
     }
     AppMenu {
         id: songMenu
@@ -834,12 +892,12 @@ ApplicationWindow {
         AppMenuItem {
             objectName: "songEqualizerAction"
             text: Theme.t("player.eq"); glyph: "settings"
-            onTriggered: eqDialog.open()
+            onTriggered: root.openEqualizer()
         }
         AppMenuItem {
             text: Theme.t("music.bulk.addToPlaylist")
             glyph: "list-music"
-            onTriggered: addDialog.open()
+            onTriggered: root.openAddToPlaylist()
         }
         AppMenuItem {
             glyph: "heart"
@@ -893,12 +951,12 @@ ApplicationWindow {
         AppMenuItem {
             text: Theme.t("player.eq")
             glyph: "settings"
-            onTriggered: eqDialog.open()
+            onTriggered: root.openEqualizer()
         }
         AppMenuItem {
             text: Theme.t("music.bulk.addToPlaylist")
             glyph: "list-music"
-            onTriggered: addDialog.open()
+            onTriggered: root.openAddToPlaylist()
         }
         AppMenuItem {
             text: Theme.t("player.metadata.title")
@@ -1116,14 +1174,18 @@ ApplicationWindow {
     function insertTrack(collection, again = false) {
         const result = app.addTracksToCollection(collection, [root.selectedTrack.id], again ? "duplicates" : "auto");
         if (result.status === "done") {
-            addDialog.close();
+            if (addDialogLoader.item) addDialogLoader.item.close();
             if (result.added > 0) musicPane.resultMessage = Theme.t("music.addedToPlaylist");
             else if (result.skipped > 0) musicPane.resultMessage = Theme.t("music.alreadyInPlaylist");
         } else if (result.message) {
             errorLabel.text = result.message; errorDialog.open();
         }
     }
-    function addSongs(collection) { addSongsDialog.selectedIds = ({}); addSongsDialog.anchorIndex = -1; addSongsDialog.feedback = ""; addSongsCollection = collection; addSongSearch.text = ""; addSongsDialog.open(); }
+    function addSongs(collection) {
+        addSongsCollection = collection;
+        addSongsLoader.active = true;
+        if (addSongsLoader.item) addSongsLoader.item.openFresh();
+    }
     AppDialog {
         id: detailsDialog
         anchors.centerIn: parent; width: Math.min(root.width - 40, 600)
@@ -1133,11 +1195,16 @@ ApplicationWindow {
             Label { id: technicalDetails; width: parent.width; wrapMode: Text.WrapAnywhere; color: Theme.text; font.pixelSize: 12 }
         }
     }
-    AppDialog {
+    Loader {
+        id: addDialogLoader
+        active: false
+        sourceComponent: AppDialog {
         id: addDialog
         objectName: "addToPlaylistDialog"
+        parent: Overlay.overlay
         anchors.centerIn: parent; width: Math.min(root.width - 40, 460)
         title: Theme.t("music.bulk.addToPlaylist"); standardButtons: Dialog.Close
+        onClosed: { addDialogLoader.active = false; pageTrimTimer.restart(); }
         property string pendingCreateName: ""
         property bool enteringCustomName: false
         onOpened: {
@@ -1247,15 +1314,28 @@ ApplicationWindow {
             }
         }
     }
-    AppDialog {
+    }
+    Loader {
+        id: addSongsLoader
+        active: false
+        sourceComponent: AppDialog {
         id: addSongsDialog
         objectName: "addSongsDialog"
+        parent: Overlay.overlay
         anchors.centerIn: parent; width: Math.min(root.width - 40, 540)
         title: Theme.t("music.addSongs"); standardButtons: Dialog.Cancel
         property var selectedIds: ({})
         property int anchorIndex: -1
         property string feedback: ""
         property string appliedSearch: ""
+        function openFresh() {
+            selectedIds = ({});
+            anchorIndex = -1;
+            feedback = "";
+            addSongSearch.text = "";
+            open();
+        }
+        onClosed: { addSongsLoader.active = false; pageTrimTimer.restart(); }
         Timer { id: addSongsSearchDelay; interval: 120; onTriggered: addSongsDialog.appliedSearch = addSongSearch.text.toLowerCase() }
         onOpened: { appliedSearch = addSongSearch.text.toLowerCase(); }
         readonly property var filteredTracks: {
@@ -1282,7 +1362,7 @@ ApplicationWindow {
             ListView {
                 id: songChoices
                 Layout.fillWidth: true; Layout.preferredHeight: Math.max(80, Math.min(360, root.height - 330)); clip: true
-                cacheBuffer: 480
+                cacheBuffer: 160
                 model: StableListModel { rows: addSongsDialog.filteredTracks }
                 ScrollBar.vertical: ScrollBar {}
                 Keys.onPressed: event => {
@@ -1327,10 +1407,25 @@ ApplicationWindow {
             }
         }
     }
+    }
 
+    Loader {
+        id: metadataDialogsLoader
+        active: false
+        sourceComponent: Item {
+        readonly property bool modalActive: metadataDialog.opened || catalogueDialog.opened
+        function openForTrack(t) {
+            titleInput.text = t.title || "";
+            artistInput.text = t.artist || "";
+            albumInput.text = t.album || "";
+            albumArtistInput.text = t.albumArtist || "";
+            metadataDialog.coverPath = "";
+            metadataDialog.open();
+        }
     AppDialog {
         id: metadataDialog
         objectName: "metadataDialog"
+        parent: Overlay.overlay
         anchors.centerIn: parent
         width: Math.min(root.width - 60, 440)
         title: Theme.t("player.metadata.title")
@@ -1409,6 +1504,8 @@ ApplicationWindow {
         onClosed: {
             catalogueDialog.close();
             catalogue.cancel();
+            metadataDialogsLoader.active = false;
+            pageTrimTimer.restart();
         }
         onAccepted: library.editTags(root.selectedTrack.id, {
                 "title": titleInput.text,
@@ -1421,6 +1518,7 @@ ApplicationWindow {
     AppDialog {
         id: catalogueDialog
         objectName: "catalogueDialog"
+        parent: Overlay.overlay
         anchors.centerIn: parent
         width: Math.min(root.width - 60, 660)
         title: Theme.t("player.metadata.dialogTitle")
@@ -1499,12 +1597,19 @@ ApplicationWindow {
             }
         }
     }
-    AppDialog {
+    }
+    }
+    Loader {
+        id: infoDialogLoader
+        active: false
+        sourceComponent: AppDialog {
         id: infoDialog
+        parent: Overlay.overlay
         anchors.centerIn: parent
         width: Math.min(root.width - 60, 560)
         title: Theme.t("player.songInfo")
         standardButtons: Dialog.Close
+        onClosed: { infoDialogLoader.active = false; pageTrimTimer.restart(); }
         ColumnLayout {
             width: parent.width
             spacing: 10
@@ -1538,14 +1643,31 @@ ApplicationWindow {
             }
         }
     }
-    SongVolumeDialog { id: songVolumeDialog }
-    AppDialog {
+    }
+    Loader {
+        id: songVolumeLoader
+        active: false
+        sourceComponent: SongVolumeDialog {
+            onClosed: { songVolumeLoader.active = false; pageTrimTimer.restart(); }
+        }
+    }
+    Loader {
+        id: speedDialogLoader
+        active: false
+        sourceComponent: AppDialog {
         id: speedDialog
         objectName: "speedDialog"
+        parent: Overlay.overlay
         anchors.centerIn: parent
         width: Math.min(root.width - 40, 400)
         property string trackId: ""
         property bool dirty: false
+        function openForTrack(saved) {
+            trackId = saved.id;
+            rate.value = saved.speed || 1.0;
+            nightcore.checked = !!saved.nightcore;
+            open();
+        }
         function commit() {
             speedPreview.stop();
             if (!dirty) return;
@@ -1557,7 +1679,7 @@ ApplicationWindow {
             interval: 80
             onTriggered: app.previewTrackSpeed(speedDialog.trackId, rate.value, nightcore.checked)
         }
-        onClosed: commit()
+        onClosed: { commit(); speedDialogLoader.active = false; pageTrimTimer.restart(); }
         title: Theme.t("player.speed")
         standardButtons: Dialog.Close
         ColumnLayout {
@@ -1632,9 +1754,14 @@ ApplicationWindow {
             }
         }
     }
-    AppDialog {
+    }
+    Loader {
+        id: eqDialogLoader
+        active: false
+        sourceComponent: AppDialog {
         id: eqDialog
         objectName: "eqDialog"
+        parent: Overlay.overlay
         anchors.centerIn: parent
         width: Math.min(root.width - 50, 620)
         title: Theme.t("player.eq")
@@ -1685,7 +1812,7 @@ ApplicationWindow {
             app.applyEq(eqEnabled.checked, gains, "Custom");
             syncCombo();
         }
-        onClosed: flushPendingEq()
+        onClosed: { flushPendingEq(); eqDialogLoader.active = false; pageTrimTimer.restart(); }
         function apply(values, presetName) {
             eqCommitPending = false;
             eqCommitTimer.stop();
@@ -1834,13 +1961,41 @@ ApplicationWindow {
             }
         }
     }
+    }
+    Loader {
+        id: downloadDialogsLoader
+        active: false
+        sourceComponent: Item {
+        readonly property bool modalActive: downloadDialog.opened || duplicateDialog.opened
+        function openDownload(details) {
+            formatBox.currentIndex = 0;
+            destination.text = app.settings.musicDir;
+            downloadDialog.open();
+        }
+        function startDownload(again) {
+            let result = online.enqueue(root.downloadDetails, root.downloadDetails.provider === "direct" || formatBox.currentIndex === 0 ? "Original" : "MP3", "best", destination.text, again);
+            if (result.startsWith("duplicate:")) {
+                root.duplicatePath = result.slice(10);
+                duplicateDialog.open();
+            } else if (result) {
+                downloadDialog.close();
+            }
+        }
+        function maybeUnload() {
+            if (!downloadDialog.opened && !duplicateDialog.opened) {
+                downloadDialogsLoader.active = false;
+                pageTrimTimer.restart();
+            }
+        }
     AppDialog {
         id: downloadDialog
         objectName: "downloadDialog"
+        parent: Overlay.overlay
         anchors.centerIn: parent
         width: Math.min(root.width - 60, 510)
         title: Theme.t("browse.download")
         standardButtons: Dialog.Cancel
+        onClosed: maybeUnload()
         ColumnLayout {
             width: parent.width
             spacing: 12
@@ -1911,9 +2066,11 @@ ApplicationWindow {
     }
     AppDialog {
         id: duplicateDialog
+        parent: Overlay.overlay
         anchors.centerIn: parent
         title: Theme.t("browse.duplicate.title")
         standardButtons: Dialog.Cancel
+        onClosed: maybeUnload()
         ColumnLayout {
             Label {
                 text: Theme.t("browse.duplicate.desc")
@@ -1944,5 +2101,7 @@ ApplicationWindow {
                 }
             }
         }
+    }
+    }
     }
 }

@@ -55,7 +55,7 @@ if [[ ! -f "$native_prefix/lib/pkgconfig/libavcodec.pc" || ! -f "$win_codec_stam
  )
 fi
 
-# Official Qt's WebP plugin imports these ABI-versioned names.
+# official Qt's WebP plugin imports these ABI-versioned names
 if [[ ! -f "$native_prefix/bin/libwebp-7__.dll" ]]; then
  if [[ ! -d "$windows_sdk/src/libwebp-1.6.0" ]]; then tar -xf "$windows_sdk/downloads/libwebp-1.6.0.tar.gz" -C "$windows_sdk/src"; fi
  webp_source="$windows_sdk/src/libwebp-1.6.0/CMakeLists.txt"
@@ -74,7 +74,8 @@ CMAKE
 fi
 
 # build minimal static libass deps (fribidi + freetype + harfbuzz + libass) and minimal audio-only libmpv-2.dll
-if [[ ! -f "$native_prefix/bin/libmpv-2.dll" ]]; then
+win_mpv_stamp="$native_prefix/.mpv-profile-v2"
+if [[ ! -f "$native_prefix/bin/libmpv-2.dll" || ! -f "$win_mpv_stamp" ]]; then
  meson_bin="$project_dir/.deps/root/usr/bin/meson"
  export PYTHONPATH="$project_dir/.deps/root/usr/lib/python3/dist-packages${PYTHONPATH:+:$PYTHONPATH}"
  export PKG_CONFIG_LIBDIR="$native_prefix/lib/pkgconfig"
@@ -110,6 +111,10 @@ if [[ ! -f "$native_prefix/bin/libmpv-2.dll" ]]; then
  mpv_arc="$project_dir/.deps/mpv-0.36.0.tar.gz"
  [[ -f "$mpv_arc" ]] || curl -fL --retry 2 -o "$mpv_arc" https://github.com/mpv-player/mpv/archive/refs/tags/v0.36.0.tar.gz
  [[ -d "$project_dir/.deps/mpv-0.36.0" ]] || tar -xzf "$mpv_arc" -C "$project_dir/.deps"
+ mpv_patch="$project_dir/packaging/patches/mpv-0.36.0-audio-batch-wakeup.patch"
+ if [[ -f "$mpv_patch" ]] && ! grep -q "batch producer wakeups" "$project_dir/.deps/mpv-0.36.0/filters/f_async_queue.c"; then
+  patch -d "$project_dir/.deps/mpv-0.36.0" -p1 < "$mpv_patch"
+ fi
  mpv_build="$windows_sdk/build/mpv"
  rm -rf "$mpv_build"
  "$meson_bin" setup "$mpv_build" "$project_dir/.deps/mpv-0.36.0" \
@@ -121,4 +126,5 @@ if [[ ! -f "$native_prefix/bin/libmpv-2.dll" ]]; then
   > "$windows_sdk/mpv-configure.log" 2>&1
  ninja -C "$mpv_build" -j "${BUILD_JOBS:-4}" > "$windows_sdk/mpv-build.log" 2>&1
  ninja -C "$mpv_build" install >> "$windows_sdk/mpv-build.log" 2>&1
+ touch "$win_mpv_stamp"
 fi

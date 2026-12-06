@@ -2,7 +2,8 @@ package dev.sillyplayer.data
 
 import java.io.File
 
-/** local reset only: never journal tombstones to another device. Keep recoverable Trash intact */
+// local reset only: never journal tombstones to another device
+// keep recoverable Trash intact
 val LibraryResetStatements =
     listOf(
         "DELETE FROM download_members",
@@ -21,7 +22,7 @@ val LibraryResetStatements =
         "UPDATE peers SET cursor=0",
     )
 
-/** never delete external originals or private files retained by recoverable Trash */
+// never delete external originals or private files retained by recoverable Trash
 fun clearPrivateSyncMedia(filesDir: File, protectedFiles: Set<File>) {
     val protected = protectedFiles.map { it.canonicalPath }.toSet()
     for (relative in listOf("music/Synced", "art/sync", "sync")) {

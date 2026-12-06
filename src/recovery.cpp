@@ -34,6 +34,7 @@ const QStringList kPortableSettings = {
     "eqCustomPresets",
     "eqStateUpdatedAt",
     "allowPlaylistDuplicates",
+    "useUploaderAsArtist",
     "pinnedPlaylists",
     "pinnedArtists",
     "discordRpcEnabled",

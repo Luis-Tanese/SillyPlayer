@@ -13,7 +13,7 @@ private const val MAX_JOURNAL_LINE = 64 * 1024
 
 internal data class RestorePublications(val uris: List<String>, val problem: String? = null)
 
-/** the record is durable before publication starts copying bytes into the new document */
+// the record is durable before publication starts copying bytes into the new document
 internal fun appendRestorePublication(file: File, uri: String) {
     val record = (JsonPrimitive(uri).toString() + "\n").toByteArray()
     require(record.size <= MAX_JOURNAL_LINE && file.length() + record.size <= MAX_JOURNAL_BYTES) {
@@ -43,7 +43,7 @@ private fun publicationUri(value: JsonElement): String {
     return primitive.content
 }
 
-/** accept old arrays and new JSON-string lines, retaining diagnostics for damaged complete records */
+// accept old arrays and new JSON-string lines, retaining diagnostics for damaged complete records
 private fun parseRestorePublications(source: Reader): RestorePublications {
     val reader = if (source is BufferedReader) source else source.buffered()
     var characters = 0

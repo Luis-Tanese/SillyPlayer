@@ -75,16 +75,21 @@ fun CompactPlayer(
     g: Graph,
     state: PlaybackState,
     track: Track?,
+    showOnline: Boolean = false,
     onExpand: () -> Unit,
+    onOpenOnline: () -> Unit = {},
     onQueue: () -> Unit,
 ) {
     val engine by g.engine.collectAsStateWithLifecycle()
+    val onlineTrack = if (showOnline) state.online else null
+    val activeOnline = onlineTrack != null
     var dragX by remember { mutableFloatStateOf(0f) }
     var dragY by remember { mutableFloatStateOf(0f) }
     val visualShift by animateFloatAsState(dragX.coerceIn(-120f, 120f), label = "compactSwipe")
-    val latestTrack by rememberUpdatedState(track)
+    val latestTrack by rememberUpdatedState(if (activeOnline) onlineTrack else track)
+    val latestActiveOnline by rememberUpdatedState(activeOnline)
     val latestEngine by rememberUpdatedState(engine)
-    val latestExpand by rememberUpdatedState(onExpand)
+    val latestOpen by rememberUpdatedState(if (activeOnline) onOpenOnline else onExpand)
     Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)) {
         Row(
             Modifier.fillMaxWidth()
@@ -104,11 +109,11 @@ fun CompactPlayer(
                             if (latestTrack != null) {
                                 when {
                                     dragY < -verticalThreshold && kotlin.math.abs(dragY) > kotlin.math.abs(dragX) ->
-                                        latestExpand()
+                                        latestOpen()
                                     dragX < -horizontalThreshold && kotlin.math.abs(dragX) > kotlin.math.abs(dragY) ->
-                                        latestEngine?.next()
+                                        if (latestActiveOnline) latestEngine?.skipNext() else latestEngine?.next()
                                     dragX > horizontalThreshold && kotlin.math.abs(dragX) > kotlin.math.abs(dragY) ->
-                                        latestEngine?.previous()
+                                        if (latestActiveOnline) latestEngine?.skipPrevious() else latestEngine?.previous()
                                 }
                             }
                             dragX = 0f
@@ -124,86 +129,134 @@ fun CompactPlayer(
                 .padding(start = 10.dp, end = 3.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Artwork(
-                track?.art ?: "",
-                48,
-                Modifier.clickable(enabled = track != null) { onExpand() },
-            )
-            Spacer(Modifier.width(8.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    track?.title ?: tr("player.chooseSong"),
-                    fontSize = 13.sp,
-                    lineHeight = 17.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            if (activeOnline && onlineTrack != null) {
+                val ytId =
+                    if (onlineTrack.sourceProvider == "youtube" || onlineTrack.sourceProvider == "youtube-video")
+                        onlineTrack.id.substringAfterLast(':')
+                    else ""
+                Artwork(
+                    onlineTrack.art,
+                    48,
+                    Modifier.clickable { onOpenOnline() },
+                    youtubeId = ytId,
                 )
-                Text(
-                    track?.let {
-                        it.artist +
-                            modifierLabel(it)
-                                .takeIf { label -> label.isNotBlank() }
-                                ?.let { label -> " · $label" }
-                                .orEmpty()
-                    } ?: tr("player.localLibrary"),
-                    fontSize = 11.sp,
-                    lineHeight = 15.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (track != null)
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f).clickable { onOpenOnline() }) {
                     Text(
-                        tr("player.from", "name" to state.context),
-                        fontSize = 10.sp,
-                        lineHeight = 14.sp,
+                        onlineTrack.title.ifBlank { "SillyPlayer" },
+                        fontSize = 13.sp,
+                        lineHeight = 17.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-            }
-            IconButton({ engine?.previous() }, Modifier.size(36.dp), enabled = track != null) {
-                Glyph("skip-back", tr("player.previous"), Modifier.size(20.dp))
-            }
-            IconButton({ engine?.toggleMusic() }, Modifier.size(42.dp), enabled = track != null) {
-                Glyph(
-                    if (state.owner == "music" && state.playing) "pause" else "play",
-                    tr("player.playPause"),
-                    Modifier.size(24.dp),
+                    Text(
+                        onlineTrackSubtitle(onlineTrack.uploader, onlineTrack.artist, onlineTrack.sourceProvider),
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton({ engine?.skipPrevious() }, Modifier.size(36.dp)) {
+                    Glyph("skip-back", tr("player.seekBack15"), Modifier.size(20.dp))
+                }
+                IconButton({ engine?.toggleOnline() }, Modifier.size(42.dp)) {
+                    Glyph(
+                        if (state.playing) "pause" else "play",
+                        tr("player.playPause"),
+                        Modifier.size(24.dp),
+                    )
+                }
+                IconButton({ engine?.skipNext() }, Modifier.size(36.dp)) {
+                    Glyph("skip-forward", tr("player.seekForward15"), Modifier.size(20.dp))
+                }
+                IconButton({ g.online.closePlayer() }, Modifier.size(36.dp)) {
+                    Glyph("x", tr("player.closeOnline"), Modifier.size(18.dp))
+                }
+            } else {
+                Artwork(
+                    track?.art ?: "",
+                    48,
+                    Modifier.clickable(enabled = track != null) { onExpand() },
                 )
-            }
-            IconButton({ engine?.next() }, Modifier.size(36.dp), enabled = track != null) {
-                Glyph("skip-forward", tr("player.next"), Modifier.size(20.dp))
-            }
-            IconButton(onQueue, Modifier.size(36.dp)) {
-                Glyph("list-music", tr("player.queue"), Modifier.size(20.dp))
-            }
-            IconButton({ engine?.cycleMode() }, Modifier.size(32.dp)) {
-                Glyph(
-                    when (state.mode) {
-                        1 -> "repeat-1"
-                        2 -> "shuffle"
-                        else -> "repeat"
-                    },
-                    when (state.mode) {
-                        1 -> tr("player.repeatOne")
-                        2 -> tr("player.shuffle")
-                        else -> tr("player.repeatQueue")
-                    },
-                    Modifier.size(20.dp),
-                    tint = if (state.mode != 0) MaterialTheme.colorScheme.primary else LocalContentColor.current,
-                )
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f).clickable(enabled = track != null) { onExpand() }) {
+                    Text(
+                        track?.title ?: tr("player.chooseSong"),
+                        fontSize = 13.sp,
+                        lineHeight = 17.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        track?.let {
+                            it.artist +
+                                modifierLabel(it)
+                                    .takeIf { label -> label.isNotBlank() }
+                                    ?.let { label -> " · $label" }
+                                    .orEmpty()
+                        } ?: tr("player.localLibrary"),
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (track != null)
+                        Text(
+                            tr("player.from", "name" to state.context),
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                }
+                IconButton({ engine?.previous() }, Modifier.size(36.dp), enabled = track != null) {
+                    Glyph("skip-back", tr("player.previous"), Modifier.size(20.dp))
+                }
+                IconButton({ engine?.toggleMusic() }, Modifier.size(42.dp), enabled = track != null) {
+                    Glyph(
+                        if (state.owner == "music" && state.playing) "pause" else "play",
+                        tr("player.playPause"),
+                        Modifier.size(24.dp),
+                    )
+                }
+                IconButton({ engine?.next() }, Modifier.size(36.dp), enabled = track != null) {
+                    Glyph("skip-forward", tr("player.next"), Modifier.size(20.dp))
+                }
+                IconButton(onQueue, Modifier.size(36.dp)) {
+                    Glyph("list-music", tr("player.queue"), Modifier.size(20.dp))
+                }
+                IconButton({ engine?.cycleMode() }, Modifier.size(32.dp)) {
+                    Glyph(
+                        when (state.mode) {
+                            1 -> "repeat-1"
+                            2 -> "shuffle"
+                            else -> "repeat"
+                        },
+                        when (state.mode) {
+                            1 -> tr("player.repeatOne")
+                            2 -> tr("player.shuffle")
+                            else -> tr("player.repeatQueue")
+                        },
+                        Modifier.size(20.dp),
+                        tint = if (state.mode != 0) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+                    )
+                }
             }
         }
-        PlaybackPosition(g) { position ->
+        PlaybackPosition(g, online = activeOnline) { position ->
             SeekLine(
                 position,
-                if (state.owner == "music") state.duration
+                if (activeOnline) state.duration.takeIf { it > 0L } ?: ((onlineTrack?.duration ?: 0.0) * 1000).toLong()
+                else if (state.owner == "music") state.duration
                 else ((track?.duration ?: 0.0) * 1000).toLong(),
-                track?.id ?: "",
+                if (activeOnline) onlineTrack?.sourceUrl ?: "" else track?.id ?: "",
                 flushTop = true,
             ) {
-                engine?.seek(it)
+                engine?.seek(it, music = !activeOnline)
             }
         }
     }

@@ -1,0 +1,21 @@
+--- a/filters/f_async_queue.c
++++ b/filters/f_async_queue.c
+@@ -297,9 +297,15 @@
+         account_frame(q, frame, -1);
+         assert(q->samples_size >= 0);
+         mp_pin_in_write(f->ppins[0], frame);
+-        // Notify writer that we need new frames.
+-        if (q->conn[0])
+-            mp_filter_wakeup(q->conn[0]);
++        // batch producer wakeups for sample-buffered audio queues until the queue drops below half full
++        if (q->conn[0]) {
++            bool batch = q->cfg.sample_unit == AQUEUE_UNIT_SAMPLES &&
++                         q->cfg.max_samples > 1 && q->cfg.max_duration <= 0;
++            if (!batch || q->eof_count > 0 || q->num_frames <= 1 ||
++                q->samples_size <= q->cfg.max_samples / 2) {
++                mp_filter_wakeup(q->conn[0]);
++            }
++        }
+     }
+     pthread_mutex_unlock(&q->lock);
+ }

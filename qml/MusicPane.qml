@@ -44,7 +44,8 @@ Item {
     property var selectedRows: orderedTracks.filter(t => !!selectedKeys[rowKey(t)])
     property int selectedCount: selectedRows.length
     property string resultMessage: ""
-    property bool bulkModalActive: bulkActions.modalActive
+    property bool bulkKeepAlive: false
+    property bool bulkModalActive: !!(bulkActionsLoader.item && bulkActionsLoader.item.modalActive)
     property bool listKeyboard: {
         let item = shell.activeFocusItem;
         while (item) {
@@ -117,8 +118,19 @@ Item {
             pane.dropSlot = Math.max(0, Math.min(songs.count, Math.round((songs.contentY + pane.dragY) / 75)));
         }
     }
-    BulkActions { id: bulkActions; pane: pane; shell: pane.shell }
-    function bulkAction(action) { bulkActions.run(action); }
+    Loader {
+        id: bulkActionsLoader
+        active: pane.selectionMode || pane.bulkKeepAlive
+        sourceComponent: BulkActions {
+            pane: pane
+            shell: pane.shell
+            onModalActiveChanged: if (!modalActive && !pane.selectionMode) pane.bulkKeepAlive = false
+        }
+    }
+    function bulkAction(action) {
+        pane.bulkKeepAlive = true;
+        if (bulkActionsLoader.item) bulkActionsLoader.item.run(action);
+    }
     function focusSearch() {
         if (tab === "Folders" && !collectionId) {
             folderFilter.forceActiveFocus();
@@ -599,13 +611,13 @@ Item {
                 spacing: 3
                 model: StableListModel {
                     id: folderTrackModel
-                    rows: pane.filteredFolderTracks
+                    rows: pane.tab === "Folders" && !pane.collectionId ? pane.filteredFolderTracks : []
                 }
                 ScrollBar.vertical: ScrollBar {}
                 header: Column {
                     width: folderList.width
                     Repeater {
-                        model: pane.filteredSubfolders
+                        model: pane.tab === "Folders" && !pane.collectionId ? pane.filteredSubfolders : []
                         CollectionRow {
                             required property var modelData
                             width: parent.width
@@ -675,7 +687,7 @@ Item {
             id: songs
             objectName: "musicSongList"
             reuseItems: false
-            cacheBuffer: 800
+            cacheBuffer: 160
             interactive: !pane.dragMember
             visible: pane.tab === "Songs" || !!pane.collectionId
             Layout.fillWidth: true
@@ -771,11 +783,11 @@ Item {
             visible: pane.tab !== "Songs" && pane.tab !== "Folders" && !pane.collectionId
             Layout.fillWidth: true
             Layout.fillHeight: true
-            cacheBuffer: 800
+            cacheBuffer: 160
             clip: true
             model: StableListModel {
                 id: collectionsModel
-                rows: pane.listCollections
+                rows: pane.tab !== "Songs" && pane.tab !== "Folders" && !pane.collectionId ? pane.listCollections : []
                 onRowsChanged: if (pane.pendingCollectionsTop) { pane.pendingCollectionsTop = false; Qt.callLater(() => collections.positionViewAtBeginning()); }
             }
             ScrollBar.vertical: ScrollBar {
@@ -783,7 +795,7 @@ Item {
             header: Column {
                 width: collections.width
                 Repeater {
-                    model: pane.pinnedMatchingPlaylists
+                    model: pane.tab !== "Songs" && pane.tab !== "Folders" && !pane.collectionId ? pane.pinnedMatchingPlaylists : []
                     delegate: CollectionRow {
                         required property var modelData
                         width: collections.width
@@ -851,10 +863,13 @@ Item {
             }
         }
     }
-    ColumnLayout {
+    Loader {
+        anchors.fill: parent
+        active: shell.expanded
+        visible: shell.expanded
+        sourceComponent: ColumnLayout {
         anchors.fill: parent
         anchors.margins: pane.height < 550 ? 16 : 24
-        visible: shell.expanded
         spacing: pane.height < 550 ? 4 : 8
         RowLayout {
             Layout.fillWidth: true
@@ -924,7 +939,7 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 Label {
-                    text: app.time(largeSeek.displayedPosition)
+                    text: app.time(largeSeek.displayedSeconds)
                     color: Theme.muted
                     font.pixelSize: 11
                 }
@@ -1003,5 +1018,6 @@ Item {
             Layout.fillHeight: true
             Layout.minimumHeight: 0
         }
+    }
     }
 }

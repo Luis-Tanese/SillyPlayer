@@ -48,7 +48,7 @@ fun syncFileHash(file: File, checkCancellation: () -> Unit = {}): String = syncS
     digest.digest().joinToString("") { "%02x".format(it) }
 }
 
-/** a complete cached chunk is checked before asking for a range at EOF */
+// a complete cached chunk is checked before asking for a range at EOF
 suspend fun downloadSyncBlob(
     http: OkHttpClient,
     request: () -> Request,
@@ -125,7 +125,7 @@ suspend fun downloadSyncBlob(
     }
 }
 
-/** persistent app storage, independent of cache cleanup or document-picker setup */
+// persistent app storage, independent of cache cleanup or document-picker setup
 fun publishSyncBlob(source: File, directory: File, hash: String, extension: String): File {
     require(hash.matches(Regex("[a-f0-9]{64}")))
     directory.mkdirs()

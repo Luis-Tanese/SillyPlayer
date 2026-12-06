@@ -14,6 +14,7 @@
 #include "globalhotkeys.h"
 #include <QNetworkAccessManager>
 #include <QVariantList>
+#include <functional>
 
 class App : public QObject {
   Q_OBJECT
@@ -150,6 +151,9 @@ public:
   Q_INVOKABLE QVariantMap saveEqPreset(const QString &name, const QVariantList &gains);
   Q_INVOKABLE QVariantMap deleteEqPreset(const QString &id);
   Q_INVOKABLE QString time(double value) const;
+  Q_INVOKABLE void trimMemory(bool deep = false);
+  void setUiVisible(bool visible);
+  void setTrimHook(std::function<void(bool)> hook) { trimHook = std::move(hook); }
   void save();
   void shutdown();
 signals:
@@ -168,6 +172,7 @@ signals:
 private:
   Store *s;
   QString cache;
+  std::function<void(bool)> trimHook;
   QNetworkAccessManager updateNet;
   QVariantMap m_updateInfo{{"checking", false}, {"available", false}, {"version", ""}, {"url", ""}, {"status", ""}};
   QVariantList entries;

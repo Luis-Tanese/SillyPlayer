@@ -261,10 +261,12 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                         }
                     else file
                 val cover = downloadCover(g.online.http, job.art, stage, job.sourceId.takeIf { job.provider == "youtube" }.orEmpty())
+                val resolvedArtist =
+                    resolveDownloadArtist(job.artist, job.uploader, g.prefs.state.value.useUploaderAsArtist)
                 val metadata =
                     buildJsonObject {
                             put("title", job.title)
-                            put("artist", job.artist.ifBlank { "Unknown artist" })
+                            put("artist", resolvedArtist)
                             put(
                                 "comment",
                                 "${job.url} · Uploader: ${job.uploader} · Original title: ${job.title}",
@@ -285,11 +287,11 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                         if (job.kind == "MP3") "audio/mpeg"
                         else if (extension == "ogg") "audio/ogg" else resolved.mime.ifBlank { "audio/*" },
                         job.destination,
-                        resolved.source,
+                        resolved.source.copy(artist = resolvedArtist),
                         cover,
                         { indexed = it },
                     )
-                update(job.copy(output = output, stage = "Indexing audio", progress = -1f))
+                update(job.copy(artist = resolvedArtist, output = output, stage = "Indexing audio", progress = -1f))
                 g.online.attach(job, indexed)
                 update(
                     job.copy(state = "Completed", stage = "Completed", progress = 100f, error = "")

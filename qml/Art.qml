@@ -6,10 +6,10 @@ Rectangle {
     id: art
     property string source: ""
     readonly property bool fillSquare: (typeof app !== "undefined" && app && app.settings && app.settings.cropArtwork !== undefined) ? !!app.settings.cropArtwork : true
-    // pick generous DPR-aware tiers so center-cropped 16:9 artwork stays crisp without excessive pixmap cache churn
+    // pick tight DPR-aware tiers so covers stay crisp without oversized pixmap allocations
     readonly property int decodeSize: {
         const px = Math.max(width, height) * Screen.devicePixelRatio;
-        return px > 256 ? 1024 : px > 128 ? 512 : 256;
+        return px <= 56 ? 80 : px <= 96 ? 128 : px <= 180 ? 224 : px <= 320 ? 384 : 512;
     }
     readonly property bool isLocalSource: !!art.source && !art.source.startsWith("http://") && !art.source.startsWith("https://") && !art.source.startsWith("image://") && !art.source.startsWith("qrc:/")
     readonly property real radiusFraction: Math.min(0.5, art.radius / Math.max(1, Math.min(art.width > 0 ? art.width : art.implicitWidth, art.height > 0 ? art.height : art.implicitHeight)))
@@ -35,7 +35,7 @@ Rectangle {
         sourceSize: Qt.size(art.decodeSize, art.decodeSize)
         fillMode: art.fillSquare ? Image.PreserveAspectCrop : Image.PreserveAspectFit
         smooth: true
-        mipmap: true
+        mipmap: false
         asynchronous: true
     }
     AppIcon {

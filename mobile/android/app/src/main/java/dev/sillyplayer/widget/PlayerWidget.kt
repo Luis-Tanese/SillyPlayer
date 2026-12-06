@@ -16,8 +16,14 @@ import android.widget.RemoteViews
 import dev.sillyplayer.MainActivity
 import dev.sillyplayer.R
 import dev.sillyplayer.media.PlaybackService
+import dev.sillyplayer.online.thumbnailCandidates
+import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 data class WidgetState(
@@ -29,6 +35,7 @@ data class WidgetState(
     val background: Int = 0xff1e1e2e.toInt(),
     val foreground: Int = 0xffcdd6f4.toInt(),
     val accent: Int = 0xffcba6f7.toInt(),
+    val isOnline: Boolean = false,
 )
 
 class PlayerWidget : AppWidgetProvider() {
@@ -72,6 +79,7 @@ class PlayerWidget : AppWidgetProvider() {
                 .putInt("background", state.background)
                 .putInt("foreground", state.foreground)
                 .putInt("accent", state.accent)
+                .putBoolean("isOnline", state.isOnline)
                 .apply()
             val ids =
                 AppWidgetManager.getInstance(context)
@@ -90,6 +98,7 @@ class PlayerWidget : AppWidgetProvider() {
                 p.getInt("background", 0xff1e1e2e.toInt()),
                 p.getInt("foreground", 0xffcdd6f4.toInt()),
                 p.getInt("accent", 0xffcba6f7.toInt()),
+                p.getBoolean("isOnline", false),
             )
         }
 
@@ -125,14 +134,78 @@ class PlayerWidget : AppWidgetProvider() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
+        private fun cachedRemoteArtwork(context: Context, value: String): File? {
+            val dir = File(context.cacheDir, "widget-art").also { it.mkdirs() }
+            val key =
+                MessageDigest.getInstance("SHA-256")
+                    .digest(value.toByteArray())
+                    .joinToString("") { "%02x".format(it) }
+                    .take(32)
+            val target = File(dir, "$key.img")
+            if (target.isFile && target.length() > 0L) {
+                target.setLastModified(System.currentTimeMillis())
+                return target
+            }
+            for (candidate in thumbnailCandidates(value)) {
+                val parsed = Uri.parse(candidate)
+                if (parsed.scheme != "http" && parsed.scheme != "https") continue
+                val tmp = File(dir, "$key.tmp")
+                val ok =
+                    runCatching {
+                            val conn =
+                                (URL(candidate).openConnection() as HttpURLConnection).apply {
+                                    connectTimeout = 4000
+                                    readTimeout = 4000
+                                    instanceFollowRedirects = true
+                                    setRequestProperty("User-Agent", "Mozilla/5.0")
+                                }
+                            try {
+                                if (conn.responseCode !in 200..299) return@runCatching false
+                                val maxBytes = 4L * 1024L * 1024L
+                                var written = 0L
+                                conn.inputStream.use { input ->
+                                    FileOutputStream(tmp).use { output ->
+                                        val buf = ByteArray(8192)
+                                        while (true) {
+                                            val n = input.read(buf)
+                                            if (n <= 0) break
+                                            written += n
+                                            if (written > maxBytes) return@runCatching false
+                                            output.write(buf, 0, n)
+                                        }
+                                    }
+                                }
+                                written > 0L
+                            } finally {
+                                conn.disconnect()
+                            }
+                        }
+                        .getOrDefault(false)
+                if (ok && tmp.renameTo(target)) {
+                    // keep widget thumbnail cache bounded on disk
+                    val entries = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".img") }.orEmpty()
+                    if (entries.size > 24) {
+                        entries.sortedBy { it.lastModified() }.dropLast(24).forEach { it.delete() }
+                    }
+                    return target
+                }
+                tmp.delete()
+            }
+            return null
+        }
+
         private fun artwork(context: Context, value: String): Bitmap? =
             runCatching {
                     if (value.isBlank()) return null
                     val uri = Uri.parse(value)
+                    val remoteFile =
+                        if (uri.scheme == "http" || uri.scheme == "https") cachedRemoteArtwork(context, value)
+                        else null
                     fun input(): InputStream? =
                         when (uri.scheme) {
                             "file" -> FileInputStream(uri.path!!)
                             "content" -> context.contentResolver.openInputStream(uri)
+                            "http", "https" -> remoteFile?.let { FileInputStream(it) }
                             else -> null
                         }
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -170,6 +243,14 @@ class PlayerWidget : AppWidgetProvider() {
             if (image != null) views.setImageViewBitmap(R.id.widget_art, image)
             else views.setImageViewResource(R.id.widget_art, R.drawable.widget_music_placeholder)
             views.setContentDescription(R.id.widget_play, if (state.playing) "Pause" else "Play")
+            views.setContentDescription(
+                R.id.widget_previous,
+                if (state.isOnline) "Back 15 seconds" else context.getString(R.string.widget_previous),
+            )
+            views.setContentDescription(
+                R.id.widget_next,
+                if (state.isOnline) "Forward 15 seconds" else context.getString(R.string.widget_next),
+            )
             val openIntent = open(context)
             views.setOnClickPendingIntent(R.id.widget_root, openIntent)
             views.setOnClickPendingIntent(R.id.widget_background, openIntent)
