@@ -255,24 +255,30 @@ desktop_entry = (
     "StartupWMClass=SillyPlayer\n"
 )
 
-# shared helper that cleans up older ./install.sh per-user installs without touching user library data or portable bin/data
+# shared helper that stops running instances and cleans up older ./install.sh per-user installs
+# works under sudo, doas, pkexec, and GUI installers (Captain, GDebi, Discover, Pamac) without touching user library data
 migration_snippet = '''
-cleanup_legacy_user_install() {
-  user_name="${SUDO_USER:-${DOAS_USER:-}}"
-  [ -n "$user_name" ] && [ "$user_name" != "root" ] || return 0
-  user_home="$(getent passwd "$user_name" 2>/dev/null | cut -d: -f6 || true)"
+stop_running_sillyplayer() {
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -x sillyplayer >/dev/null 2>&1 || true
+    i=0
+    while [ "$i" -lt 20 ] && pgrep -x sillyplayer >/dev/null 2>&1; do
+      sleep 0.1
+      i=$((i + 1))
+    done
+    pkill -KILL -x sillyplayer >/dev/null 2>&1 || true
+  fi
+}
+cleanup_user_home() {
+  user_home="$1"
   [ -n "$user_home" ] && [ -d "$user_home" ] || return 0
   old_root="$user_home/.local"
   old_app="$old_root/opt/sillyplayer"
-  [ -d "$old_app" ] || [ -L "$old_root/bin/sillyplayer" ] || return 0
+  [ -d "$old_app" ] || [ -L "$old_root/bin/sillyplayer" ] || [ -f "$old_root/share/applications/sillyplayer.desktop" ] || return 0
   if [ -d "$old_app/bin/data" ]; then
     echo "SillyPlayer: kept portable data in $old_app/bin/data; remove it manually if migrated." >&2
     return 0
   fi
-  if [ -f "$old_app/bin/data/instance.lock" ]; then
-    return 0
-  fi
-  # remove user-local launcher and desktop file so the system package takes over cleanly
   if [ -L "$old_root/bin/sillyplayer" ]; then
     case "$(readlink "$old_root/bin/sillyplayer" 2>/dev/null || true)" in
       *"/.local/opt/sillyplayer/"*) rm -f "$old_root/bin/sillyplayer" || true ;;
@@ -282,12 +288,25 @@ cleanup_legacy_user_install() {
     rm -f "$old_root/share/applications/sillyplayer.desktop" || true
   fi
   rm -f "$old_root/share/icons/hicolor/512x512/apps/sillyplayer.png" "$old_root/share/icons/hicolor/256x256/apps/sillyplayer.png" || true
-  if [ -d "$old_app" ] && ! pgrep -f "$old_app/bin/sillyplayer" >/dev/null 2>&1; then
+  if [ -d "$old_app" ]; then
     rm -rf "$old_app" || true
     for stale in "$old_root/opt"/.sillyplayer-stage.*; do
       [ -d "$stale" ] && rm -rf "$stale" || true
     done
   fi
+}
+cleanup_legacy_user_install() {
+  stop_running_sillyplayer
+  for user_name in "${SUDO_USER:-}" "${DOAS_USER:-}"; do
+    [ -n "$user_name" ] && [ "$user_name" != "root" ] || continue
+    cleanup_user_home "$(getent passwd "$user_name" 2>/dev/null | cut -d: -f6 || true)"
+  done
+  if [ -n "${PKEXEC_UID:-}" ] && [ "$PKEXEC_UID" != "0" ]; then
+    cleanup_user_home "$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f6 || true)"
+  fi
+  for user_home in /home/*; do
+    [ -d "$user_home" ] && cleanup_user_home "$user_home"
+  done
 }
 refresh_desktop_caches() {
   if command -v gtk-update-icon-cache >/dev/null 2>&1; then
