@@ -1,15 +1,20 @@
 #pragma once
 #include "store.h"
+#include <QElapsedTimer>
 #include <QFutureWatcher>
+#include <QHash>
 #include <QObject>
 #include <QPointer>
 #include <QSet>
 #include <QSslConfiguration>
 #include <QTcpServer>
-#include <QUdpSocket>
+#include <QThreadPool>
 #include <QTimer>
+#include <QUdpSocket>
 #include <QVariantMap>
+#include <atomic>
 #include <functional>
+#include <memory>
 class QSslSocket;
 class SyncServer : public QTcpServer {
 public:
@@ -21,21 +26,24 @@ protected:
 };
 class SyncManager : public QObject {
   Q_OBJECT
-  Q_PROPERTY(bool enabled READ enabled NOTIFY changed)
-  Q_PROPERTY(bool busy READ busy NOTIFY changed)
-  Q_PROPERTY(double progress READ progress NOTIFY changed)
-  Q_PROPERTY(QString status READ status NOTIFY changed)
-  Q_PROPERTY(QString pairingLink READ pairingLink NOTIFY changed)
-  Q_PROPERTY(QString pairingQr READ pairingQr NOTIFY changed)
-  Q_PROPERTY(QStringList addresses READ addresses NOTIFY changed)
-  Q_PROPERTY(QVariantList devices READ devices NOTIFY changed)
-  Q_PROPERTY(QVariantList conflicts READ conflicts NOTIFY changed)
+  Q_PROPERTY(bool enabled READ enabled NOTIFY statusChanged)
+  Q_PROPERTY(bool busy READ busy NOTIFY statusChanged)
+  Q_PROPERTY(double progress READ progress NOTIFY statusChanged)
+  Q_PROPERTY(QString status READ status NOTIFY statusChanged)
+  Q_PROPERTY(QString pairingLink READ pairingLink NOTIFY pairingChanged)
+  Q_PROPERTY(QString pairingQr READ pairingQr NOTIFY pairingChanged)
+  Q_PROPERTY(QStringList addresses READ addresses NOTIFY addressesChanged)
+  Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
+  Q_PROPERTY(QVariantList conflicts READ conflicts NOTIFY conflictsChanged)
   Q_PROPERTY(QVariantMap resolutionSummary READ resolutionSummary NOTIFY resolutionProgressChanged)
 public:
   explicit SyncManager(Store *store, QObject *parent = nullptr, quint16 port = 43817);
   ~SyncManager();
   bool enabled() const { return server.isListening(); }
-  bool busy() const { return preparing || exchanging || resolving; }
+  bool busy() const {
+    return preparing || scopedPreparing || exchanging || resolving || transferring ||
+           activeBlobReads > 0 || activeBlobWrites > 0;
+  }
   double progress() const { return progressValue; }
   QString status() const { return message; }
   QString pairingLink() const { return link; }
@@ -61,12 +69,20 @@ public:
   static QVariantMap mergeEqState(const QVariantMap &local, const QVariantMap &remote,
                                   const QVariantList &mergedPresets);
   void resetLocalState();
-  QVariantMap exchange(const QString &peer, const QVariantList &operations);
+  QVariantMap catalog() const;
+  QVariantMap scopedSnapshot(const QStringList &trackIds, const QStringList &collectionIds,
+                             bool includeLikes = true) const;
+  QVariantMap exchange(const QString &peer, const QVariantList &operations, bool scoped = false);
   QVariantMap changes(qint64 cursor, int limit = 200) const;
   void markDirty();
   void setMaintenanceGuard(std::function<bool()> guard) { maintenanceGuard = std::move(guard); }
 signals:
   void changed();
+  void statusChanged();
+  void pairingChanged();
+  void addressesChanged();
+  void devicesChanged();
+  void conflictsChanged();
   void applied();
   void presetsChanged();
   void aboutToApply();
@@ -81,25 +97,51 @@ private:
   QSslConfiguration tls;
   QString message = "Sync is off", link, qr, pairToken, fingerprint;
   QString certPath, keyPath, stateDir, pairReplacement;
+  mutable QStringList cachedAddresses;
   quint16 listenPort;
   qint64 pairUntil = 0, prepareTotal = 0;
   double progressValue = -1;
-  bool preparing = false, exchanging = false, resolving = false, resolutionCancelled = false, closing = false, legacyRepairRan = false;
+  bool preparing = false, scopedPreparing = false, exchanging = false, resolving = false,
+       transferring = false, resolutionCancelled = false, closing = false,
+       legacyRepairRan = false, pendingApplied = false;
+  int transferFiles = 0;
   QVariantMap resolutionResult;
   std::function<bool()> maintenanceGuard;
+  std::shared_ptr<std::atomic_bool> prepareStop = std::make_shared<std::atomic_bool>(false);
+  QThreadPool syncPool;
+  QElapsedTimer statusThrottle;
   bool maintenance() const { return maintenanceGuard && maintenanceGuard(); }
-  QVariantMap beginExchange();
+  void refreshAddresses();
+  void emitStatus(bool force = false);
+  void noteTransferActivity(const QString &detail = QString(), bool countFile = false);
+  void finishTransferActivity();
+  void scheduleApplied();
+  void flushApplied();
+  void cleanupStaleIncoming();
+  void touchPeerLastSeen(const QString &peer);
+  bool hasNonCounterDirty() const;
+  bool hasDirtyForOperations(const QVariantList &operations) const;
+  QVariantMap beginExchange(bool scoped = false, const QVariantList &operations = {});
   QVariantMap applyOperations(const QString &peer, const QVariantList &operations);
   void finishExchange();
-  void exchangeAsync(QSslSocket *socket, const QString &peer, const QVariantList &operations);
+  void exchangeAsync(QSslSocket *socket, const QString &peer, const QVariantList &operations,
+                     bool scoped = false);
+  void handleScopedPull(QSslSocket *socket, const QStringList &trackIds,
+                        const QStringList &collectionIds, bool includeLikes);
+  bool commitLightweightScope(const QStringList &trackIds, const QStringList &collectionIds,
+                              bool includeLikes);
+  QVariantList buildPrepareItems(const QVariantList &dirtyRows) const;
+  bool commitPreparedResult(const QVariantMap &result, QString *errorOut);
   QVariantMap resolveConflict(const QString &id, bool usePhone, qint64 expectedRevision,
                               const QString &expectedPhone, const QString &peer = QString(), bool tracksOnly = false);
   void startResolutions(const QVariantList &snapshots, bool usePhone, const QString &peer,
                         QSslSocket *socket = nullptr);
-  QTimer debounce, expiry;
+  QTimer debounce, expiry, appliedTimer, transferIdleTimer;
   QFutureWatcher<QVariantMap> worker;
   QSet<QSslSocket *> sockets, blobSockets;
-  int activeBlobReads = 0;
+  QSet<QString> activeUploads;
+  QHash<QString, qint64> lastSeenWritten;
+  int activeBlobReads = 0, activeBlobWrites = 0;
   QHash<QString, QPair<qint64, int>> pairingAttempts;
   void accept(qintptr descriptor);
   void startDiscovery();
@@ -108,6 +150,7 @@ private:
   void processRequest(QSslSocket *socket);
   void route(QSslSocket *socket, const QString &method, const QString &target,
              const QMap<QString, QString> &headers, const QByteArray &body);
+  void finishReply(QSslSocket *socket, bool keep);
   void reply(QSslSocket *socket, int status, const QVariantMap &json);
   void rawReply(QSslSocket *socket, int status, const QByteArray &body,
                 const QByteArray &type = "application/json",
@@ -119,7 +162,7 @@ private:
              QString *why);
   qint64 commitEntity(const QString &entity, const QString &key,
                       const QVariant &payload, const QString &author, bool force = false);
-  void finishUpload(QSslSocket *socket, const QString &hash,
+  void finishUpload(QSslSocket *socket, const QString &uploadKey, const QString &hash,
                     const QString &file);
   QString canonicalKey(const QString &peer, const QString &entity,
                        const QString &key) const;

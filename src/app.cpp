@@ -42,6 +42,10 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   // their structural notifications must also invalidate cached snapshots otherwise it gets messed up
   connect(this,&App::collectionsChanged,this,[this]{collectionSerial=quint64(-1);});
   sync.setMaintenanceGuard([this] { return library.inMaintenance(); });
+  library.setSyncBusyGuard([this] { return sync.busy(); });
+  connect(&sync, &SyncManager::statusChanged, this, [this] {
+    if (!sync.busy()) library.resumeDeferredScan();
+  });
   recovery.setFolderProvider([this] { return settings().value("musicDir").toString(); });
   recovery.setBusyGuard([this] { return library.scanning() || library.trashing() || library.inMaintenance() || sync.busy() || backup.busy(); });
   connect(&library,&Library::changed,&sync,&SyncManager::markDirty);
@@ -82,10 +86,11 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     emit collectionsChanged();
     emit settingsChanged();
   });
-  connect(&sync,&SyncManager::fileReceived,&library,&Library::importFile);
   connect(&sync,&SyncManager::error,this,&App::error);
   connect(&sync,&SyncManager::applied,this,[this]{
-    listening.reload();emit library.changed();emit collectionsChanged();
+    listening.reload();
+    // library.changed already cascades collectionsChanged, currentChanged, queueChanged, and recentChanged
+    emit library.changed();
     const auto t=current();if(!t.isEmpty()){music.setTrackVolume(t.value("volumePercent",100.0).toDouble());music.setSpeed(t.value("speed",1.0).toDouble(),t.value("nightcore",false).toBool());}
   });
   libraryTools.setCurrentTrack([this] {return current()["id"].toString();});

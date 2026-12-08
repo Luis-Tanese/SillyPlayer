@@ -120,11 +120,13 @@ Item {
     }
     Loader {
         id: bulkActionsLoader
+        // avoid shadowing BulkActions' required `pane` property against the root `id: pane`
+        readonly property var ownerPane: pane
         active: pane.selectionMode || pane.bulkKeepAlive
         sourceComponent: BulkActions {
-            pane: pane
-            shell: pane.shell
-            onModalActiveChanged: if (!modalActive && !pane.selectionMode) pane.bulkKeepAlive = false
+            pane: bulkActionsLoader.ownerPane
+            shell: bulkActionsLoader.ownerPane.shell
+            onModalActiveChanged: if (!modalActive && !bulkActionsLoader.ownerPane.selectionMode) bulkActionsLoader.ownerPane.bulkKeepAlive = false
         }
     }
     function bulkAction(action) {

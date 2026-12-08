@@ -506,4 +506,31 @@ class NewFeaturesTest {
         assertEquals(60_000L, dev.sillyplayer.media.clampRelativeSeek(55_000L, 15_000L, 60_000L))
         assertEquals(25_000L, dev.sillyplayer.media.clampRelativeSeek(10_000L, 15_000L, 0L))
     }
+
+    @Test
+    fun selectiveSyncCatalogParsingScopeFilteringAndRemapPreserveSelection() {
+        val raw =
+            JsonCodec.parseToJsonElement(
+                """{"deviceId":"desk-1","tracks":[{"id":"t1","title":"Song A","artist":"Artist A","audioSize":1234,"available":true}],"collections":[{"id":"c1","name":"Favorites","kind":"playlist","trackIds":["t1"]}]}"""
+            ) as kotlinx.serialization.json.JsonObject
+        val catalog = dev.sillyplayer.sync.parseRemoteCatalog(raw)
+        assertEquals("desk-1", catalog.deviceId)
+        assertEquals(1, catalog.tracks.size)
+        assertEquals("Song A", catalog.tracks.first().title)
+        assertEquals(1, catalog.collections.size)
+        assertEquals(listOf("t1"), catalog.collections.first().trackIds)
+
+        val scope = dev.sillyplayer.sync.parseSelectedScope("""["track:t1","collection:c1"]""")
+        assertEquals(setOf("t1"), scope.trackIds)
+        assertEquals(setOf("c1"), scope.collectionIds)
+
+        val remappedTrack = dev.sillyplayer.sync.remapSelectedScope("""["track:old-1","collection:c1"]""", "tracks", "old-1", "canon-1")
+        assertEquals(setOf("canon-1"), dev.sillyplayer.sync.parseSelectedScope(remappedTrack).trackIds)
+        val remappedCol = dev.sillyplayer.sync.remapSelectedScope(remappedTrack, "collections", "c1", "c-canon")
+        assertEquals(setOf("c-canon"), dev.sillyplayer.sync.parseSelectedScope(remappedCol).collectionIds)
+
+        val peer = Peer("desk-1", "PC", "127.0.0.1:43817", "a".repeat(64), "cred", allMedia = false, selected = """["track:t1"]""")
+        val tracks = listOf(Track(id = "t1", title = "A"), Track(id = "t2", title = "B"))
+        assertEquals(listOf("t1"), dev.sillyplayer.sync.selectedSyncTracks(peer, tracks, emptyList()).map { it.id })
+    }
 }

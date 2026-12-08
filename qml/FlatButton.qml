@@ -24,6 +24,37 @@ ToolButton {
     palette.buttonText: primary ? Theme.base : danger ? Theme.danger : checked ? Theme.accent : Theme.text
     font.pixelSize: 13
     opacity: enabled ? 1 : 0.4
+    // render plain text directly so ampersands in button labels are never consumed as mnemonics
+    contentItem: Item {
+        implicitWidth: contentRow.implicitWidth
+        implicitHeight: contentRow.implicitHeight
+        RowLayout {
+            id: contentRow
+            anchors.centerIn: parent
+            width: Math.min(parent.width, implicitWidth)
+            spacing: control.spacing
+            AppIcon {
+                visible: control.glyph.length > 0
+                glyph: control.glyph
+                width: control.icon.width
+                height: control.icon.height
+                color: control.icon.color
+                Layout.alignment: Qt.AlignVCenter
+            }
+            Text {
+                visible: control.text.length > 0
+                text: control.text
+                textFormat: Text.PlainText
+                font: control.font
+                color: control.palette.buttonText
+                elide: Text.ElideRight
+                verticalAlignment: Text.AlignVCenter
+                horizontalAlignment: Text.AlignHCenter
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignVCenter
+            }
+        }
+    }
     background: Rectangle {
         radius: 8
         border.width: control.outlined && !control.primary ? 1 : 0

@@ -1,11 +1,13 @@
 #include "sync.h"
 #include "contenthash.h"
+#include "platformfiles.h"
 #include "third_party/qrcodegen.hpp"
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QFileInfo>
 #include <QElapsedTimer>
 #include <memory>
@@ -79,6 +81,111 @@ QString filePath(QString path) {
   return QUrl(path).isLocalFile() ? QUrl(path).toLocalFile() : path;
 }
 QString uuid() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
+QVariantMap hashPrepareBatch(const QVariantList &items, const QVariantMap &byPath,
+                             const std::shared_ptr<std::atomic_bool> &stop) {
+  QVariantList result, blobs;
+  int skipped = 0;
+  try {
+    // collect unique uncached files to hash in parallel across a bounded worker pool
+    struct HashJob { QString path; qint64 size; qint64 mtime; };
+    struct HashResult { QString path; QString hash; qint64 size; qint64 mtime; bool ok = false; };
+    QHash<QString, HashJob> pendingHashes;
+    QHash<QString, QVariantMap> cachedHashes;
+    for (const auto &v : items) {
+      if (stop && stop->load()) return {{"cancelled", true}};
+      const auto item = v.toMap();
+      for (const auto &field : {"path", "art"}) {
+        const QString path = filePath(item[field].toString());
+        if (path.isEmpty() || cachedHashes.contains(path) || pendingHashes.contains(path))
+          continue;
+        const QFileInfo fi(path);
+        if (!fi.isFile())
+          continue;
+        const auto cached = byPath[path].toMap();
+        if (cached["size"].toLongLong() == fi.size() &&
+            cached["mtime"].toLongLong() == fi.lastModified().toMSecsSinceEpoch()) {
+          cachedHashes.insert(path, {{"hash", cached["hash"].toString()},
+                                     {"size", fi.size()},
+                                     {"mtime", fi.lastModified().toMSecsSinceEpoch()}});
+        } else {
+          pendingHashes.insert(path, {path, fi.size(), fi.lastModified().toMSecsSinceEpoch()});
+        }
+      }
+    }
+    if (!pendingHashes.isEmpty()) {
+      QList<HashJob> jobs = pendingHashes.values();
+      QThreadPool pool;
+      // keep hashing concurrency modest so desktop UI scrolling stays smooth
+      pool.setMaxThreadCount(qBound(1, QThread::idealThreadCount() / 2, 3));
+      const QList<HashResult> computed = QtConcurrent::blockingMapped(
+          &pool, jobs, [stop](const HashJob &job) -> HashResult {
+            if (stop && stop->load()) return {job.path, {}, job.size, job.mtime, false};
+            try {
+              const QString hash = hashFile(job.path);
+              const QFileInfo after(job.path);
+              if (!after.isFile() || after.size() != job.size ||
+                  after.lastModified().toMSecsSinceEpoch() != job.mtime)
+                return {job.path, {}, job.size, job.mtime, false};
+              return {job.path, hash, job.size, job.mtime, true};
+            } catch (const std::exception &) {
+              return {job.path, {}, job.size, job.mtime, false};
+            }
+          });
+      if (stop && stop->load()) return {{"cancelled", true}};
+      for (const auto &r : computed) {
+        if (!r.ok) {
+          // skip unreadable or mid-write files instead of deadlocking the whole prepare queue
+          ++skipped;
+          continue;
+        }
+        cachedHashes.insert(r.path, {{"hash", r.hash}, {"size", r.size}, {"mtime", r.mtime}});
+      }
+    }
+    QSet<QString> emittedBlobs;
+    for (auto v : items) {
+      if (stop && stop->load()) return {{"cancelled", true}};
+      auto item = v.toMap();
+      auto payload = item["payload"].toMap();
+      for (const auto &field : {"path", "art"}) {
+        const QString path = filePath(item[field].toString());
+        QString hash;
+        if (cachedHashes.contains(path)) {
+          const auto entry = cachedHashes.value(path);
+          hash = entry["hash"].toString();
+          const QString kind = field == QString("path") ? "audio" : "art";
+          const QString blobKey = kind + ":" + hash;
+          if (!emittedBlobs.contains(blobKey)) {
+            emittedBlobs.insert(blobKey);
+            blobs << QVariantMap{
+                {"hash", hash},
+                {"path", path},
+                {"size", entry["size"]},
+                {"mtime", entry["mtime"]},
+                {"kind", kind}};
+          }
+        } else {
+          hash = item["previous"]
+                     .toMap()
+                     .value(field == QString("path") ? "audioHash" : "artHash", "")
+                     .toString();
+        }
+        if (field == QString("path"))
+          item["audioHash"] = hash;
+        else {
+          item["artHash"] = hash;
+          if (item["entity"] == "collections" && !payload.isEmpty())
+            payload["artHash"] = hash;
+        }
+      }
+      if (item["entity"] == "collections" && !payload.isEmpty())
+        item["payload"] = payload;
+      result << item;
+    }
+    return QVariantMap{{"items", result}, {"blobs", blobs}, {"skipped", skipped}};
+  } catch (const std::exception &e) {
+    return QVariantMap{{"error", QString::fromUtf8(e.what())}};
+  }
+}
 } // namespace
 SyncManager::SyncManager(Store *store, QObject *parent, quint16 port)
     : QObject(parent), s(store), server(this), discovery(this), listenPort(port) {
@@ -86,16 +193,29 @@ SyncManager::SyncManager(Store *store, QObject *parent, quint16 port)
   if (!s->exec("CREATE TABLE IF NOT EXISTS sync_device_keys(key TEXT PRIMARY KEY,peer TEXT NOT NULL UNIQUE)"))
     throw std::runtime_error("Cannot initialize sync device identities");
   if (!s->exec("CREATE INDEX IF NOT EXISTS sync_blob_path ON sync_blobs(path,mtime)") ||
-      !s->exec("CREATE INDEX IF NOT EXISTS sync_audio_hash ON sync_entities(json_extract(payload,'$.audioHash')) WHERE entity='tracks' AND payload<>'null'"))
+      !s->exec("CREATE INDEX IF NOT EXISTS sync_audio_hash ON sync_entities(json_extract(payload,'$.audioHash')) WHERE entity='tracks' AND payload<>'null'") ||
+      !s->exec("CREATE INDEX IF NOT EXISTS sync_art_hash ON sync_entities(json_extract(payload,'$.artHash')) WHERE payload<>'null'"))
     throw std::runtime_error("Cannot initialize sync lookup indexes");
+  // isolate sync file I/O from the global 2-thread pool so UI scans and tag reads never stall
+  syncPool.setMaxThreadCount(qBound(2, QThread::idealThreadCount(), 4));
+  syncPool.setExpiryTimeout(15000);
   stateDir = QFileInfo(s->db().databaseName()).absolutePath() + "/sync";
   QDir().mkpath(stateDir + "/incoming");
+  cleanupStaleIncoming();
   certPath = stateDir + "/certificate.pem";
   keyPath = stateDir + "/private-key.pem";
   server.accept = [this](qintptr fd) { accept(fd); };
-  debounce.setInterval(1000);
+  statusThrottle.start();
+  debounce.setInterval(1200);
   debounce.setSingleShot(true);
   connect(&debounce, &QTimer::timeout, this, &SyncManager::prepare);
+  // coalesce library refresh notifications during active multi-file sync transfers
+  appliedTimer.setInterval(1500);
+  appliedTimer.setSingleShot(true);
+  connect(&appliedTimer, &QTimer::timeout, this, &SyncManager::flushApplied);
+  transferIdleTimer.setInterval(5000);
+  transferIdleTimer.setSingleShot(true);
+  connect(&transferIdleTimer, &QTimer::timeout, this, &SyncManager::finishTransferActivity);
   // start expiry timer only while a pairing link is active instead of waking every 5s while idle
   expiry.setInterval(5000);
   connect(&expiry, &QTimer::timeout, this, [this] {
@@ -109,6 +229,7 @@ SyncManager::SyncManager(Store *store, QObject *parent, quint16 port)
       link.clear();
       qr.clear();
       expiry.stop();
+      emit pairingChanged();
       emit changed();
     }
   });
@@ -118,84 +239,21 @@ SyncManager::SyncManager(Store *store, QObject *parent, quint16 port)
     const auto result = worker.result();
     worker.setFuture({});
     preparing = false;
+    if (result.value("cancelled").toBool() || !enabled()) {
+      prepareTotal = 0;
+      progressValue = -1;
+      emitStatus(true);
+      return;
+    }
     if (result.contains("error")) {
       message = result["error"].toString();
-      emit changed();
+      emitStatus(true);
       return;
     }
-    if (!s->db().transaction()) {
-      message = "Cannot update sync journal";
-      emit changed();
-      return;
-    }
-    bool ok = true;
-    try {
-      for (auto value : result["blobs"].toList()) {
-        const auto b = value.toMap();
-        ok = s->exec(
-                 "INSERT INTO sync_blobs(hash,path,size,mtime,kind) "
-                 "VALUES(?,?,?,?,?) ON CONFLICT(hash) DO UPDATE SET "
-                 "path=excluded.path,size=excluded.size,mtime=excluded.mtime",
-                 {b["hash"], b["path"], b["size"], b["mtime"], b["kind"]}) &&
-             ok;
-      }
-      const QString localAuthor = s->setting("libraryIdentity").toString();
-      for (auto value : result["items"].toList()) {
-        const auto item = value.toMap();
-        const auto dirty =
-            s->rows(
-                 "SELECT generation FROM sync_dirty WHERE entity=? AND key=?",
-                 {item["entity"], item["key"]})
-                .value(0)
-                .toMap();
-        if (dirty["generation"] != item["generation"])
-          continue;
-        auto payload = item["payload"];
-        if (item["entity"] == "tracks" && payload.isValid()) {
-          auto p = payload.toMap();
-          const auto pending = s->rows("SELECT desired,actual FROM "
-                                       "sync_media_pending WHERE track=?",
-                                       {item["key"]})
-                                   .value(0)
-                                   .toMap();
-          auto hash = item["audioHash"].toString();
-          if (!pending.isEmpty()) {
-            if (hash == pending["actual"].toString()) {
-              hash = pending["desired"].toString();
-              p["audioSize"] =
-                  decode(s->rows("SELECT payload FROM sync_entities WHERE "
-                                 "entity='tracks' AND key=?",
-                                 {item["key"]})
-                             .value(0)
-                             .toMap()["payload"]
-                             .toByteArray())
-                      .toMap()
-                      .value("audioSize", p["audioSize"]);
-            } else
-              s->exec("DELETE FROM sync_media_pending WHERE track=?",
-                      {item["key"]});
-          }
-          p["audioHash"] = hash;
-          p["artHash"] = item["artHash"];
-          payload = p;
-        }
-        commitEntity(item["entity"].toString(), item["key"].toString(), payload,
-                     localAuthor);
-        ok = s->exec("DELETE FROM sync_dirty WHERE entity=? AND key=? AND "
-                     "generation=?",
-                     {item["entity"], item["key"], item["generation"]}) &&
-             ok;
-      }
-    } catch (const std::exception &e) {
-      ok = false;
-      message = QString::fromUtf8(e.what());
-    }
-    if (ok)
-      ok = s->db().commit();
-    if (!ok)
-      s->db().rollback();
+    QString err;
+    const bool ok = commitPreparedResult(result, &err);
     const qint64 remaining = ok ? s->rows("SELECT COUNT(*) AS n FROM sync_dirty").value(0).toMap()["n"].toLongLong() : 0;
-    const bool more = ok && remaining > 0;
+    const bool more = ok && remaining > 0 && enabled();
     preparing = more;
     if (more) {
       if (prepareTotal < remaining) prepareTotal = remaining;
@@ -205,16 +263,26 @@ SyncManager::SyncManager(Store *store, QObject *parent, quint16 port)
     } else {
       prepareTotal = 0;
       progressValue = -1;
-      message = ok ? "Ready to sync" : "Could not save sync journal";
+      message = ok ? "Ready to sync" : (err.isEmpty() ? QStringLiteral("Could not save sync journal") : err);
     }
-    emit changed();
-    if (more) QTimer::singleShot(0, this, [this] { preparing = false; prepare(); });
+    emitStatus(!more);
+    // yield briefly between batches so QML painting and scrolling remain smooth
+    if (more) QTimer::singleShot(15, this, [this] { preparing = false; prepare(); });
   });
   if (s->setting("syncEnabled", false).toBool())
     QTimer::singleShot(0, this, [this] { setEnabled(true); });
 }
 SyncManager::~SyncManager() { shutdown(); }
-QStringList SyncManager::addresses() const {
+void SyncManager::cleanupStaleIncoming() {
+  const qint64 cutoff = QDateTime::currentMSecsSinceEpoch() - 24LL * 60 * 60 * 1000;
+  QDirIterator it(stateDir + "/incoming", {"*.part"}, QDir::Files);
+  while (it.hasNext()) {
+    const QString path = it.next();
+    if (it.fileInfo().lastModified().toMSecsSinceEpoch() < cutoff)
+      QFile::remove(path);
+  }
+}
+void SyncManager::refreshAddresses() {
   QStringList result;
   for (auto address : QNetworkInterface::allAddresses())
     if (address.protocol() == QAbstractSocket::IPv4Protocol &&
@@ -222,7 +290,88 @@ QStringList SyncManager::addresses() const {
       result << address.toString();
   if (result.isEmpty())
     result << "127.0.0.1";
-  return result;
+  if (result != cachedAddresses) {
+    cachedAddresses = result;
+    emit addressesChanged();
+  }
+}
+QStringList SyncManager::addresses() const {
+  if (cachedAddresses.isEmpty()) {
+    for (auto address : QNetworkInterface::allAddresses())
+      if (address.protocol() == QAbstractSocket::IPv4Protocol &&
+          !address.isLoopback())
+        cachedAddresses << address.toString();
+    if (cachedAddresses.isEmpty())
+      cachedAddresses << "127.0.0.1";
+  }
+  return cachedAddresses;
+}
+void SyncManager::emitStatus(bool force) {
+  if (!force && statusThrottle.isValid() && statusThrottle.elapsed() < 250)
+    return;
+  statusThrottle.restart();
+  emit statusChanged();
+  emit changed();
+}
+void SyncManager::noteTransferActivity(const QString &detail, bool countFile) {
+  const bool wasBusy = busy();
+  transferring = true;
+  if (countFile) ++transferFiles;
+  transferIdleTimer.start();
+  if (!preparing && !scopedPreparing && !resolving) {
+    if (!detail.isEmpty()) message = detail;
+    else if (transferFiles > 0)
+      message = QString("Syncing with phone · %1 %2 transferred")
+                    .arg(transferFiles)
+                    .arg(transferFiles == 1 ? QStringLiteral("file") : QStringLiteral("files"));
+    else message = "Syncing with phone…";
+  }
+  emitStatus(!wasBusy);
+}
+void SyncManager::finishTransferActivity() {
+  transferIdleTimer.stop();
+  const bool wasTransferring = transferring;
+  transferring = false;
+  transferFiles = 0;
+  if (wasTransferring && !preparing && !scopedPreparing && !exchanging && !resolving && enabled()) {
+    progressValue = -1;
+    message = "Ready to sync";
+  }
+  flushApplied();
+  if (wasTransferring) emitStatus(true);
+}
+void SyncManager::scheduleApplied() {
+  pendingApplied = true;
+  if (!appliedTimer.isActive()) appliedTimer.start();
+}
+void SyncManager::flushApplied() {
+  appliedTimer.stop();
+  if (!pendingApplied) return;
+  pendingApplied = false;
+  emit applied();
+}
+void SyncManager::touchPeerLastSeen(const QString &peer) {
+  const qint64 now = QDateTime::currentMSecsSinceEpoch();
+  if (now - lastSeenWritten.value(peer, 0) < 30000) return;
+  lastSeenWritten.insert(peer, now);
+  s->exec("UPDATE sync_peers SET lastSeen=? WHERE id=?", {now, peer});
+}
+bool SyncManager::hasNonCounterDirty() const {
+  return !s->rows("SELECT key FROM sync_dirty WHERE entity NOT IN ('counters','plays') LIMIT 1").isEmpty();
+}
+bool SyncManager::hasDirtyForOperations(const QVariantList &operations) const {
+  QSqlQuery q(s->db());
+  q.prepare("SELECT 1 FROM sync_dirty WHERE entity=? AND key=? LIMIT 1");
+  for (const auto &v : operations) {
+    const auto op = v.toMap();
+    const QString entity = op["entity"].toString();
+    const QString key = op["key"].toString();
+    if (entity == "counters" || entity == "plays" || key.isEmpty()) continue;
+    q.bindValue(0, entity);
+    q.bindValue(1, key);
+    if (q.exec() && q.next()) return true;
+  }
+  return false;
 }
 QVariantList SyncManager::devices() const {
   return s->rows("SELECT id,name,lastSeen,ack FROM sync_peers ORDER BY name");
@@ -323,17 +472,28 @@ void SyncManager::setEnabled(bool value) {
     return;
   if (value && !server.isListening()) {
     try {
+      prepareStop = std::make_shared<std::atomic_bool>(false);
       initializeTls();
       if (!server.listen(QHostAddress::AnyIPv4, listenPort))
         throw std::runtime_error(server.errorString().toStdString());
+      refreshAddresses();
       startDiscovery();
+      // avoid hashing the entire library on toggle so selective sync stays instant
       message = "Ready to pair / sync";
-      prepare();
     } catch (const std::exception &e) {
       message = QString::fromUtf8(e.what());
       emit error(message);
     }
   } else if (!value) {
+    prepareStop->store(true);
+    debounce.stop();
+    appliedTimer.stop();
+    transferIdleTimer.stop();
+    pendingApplied = false;
+    transferring = false;
+    transferFiles = 0;
+    progressValue = -1;
+    prepareTotal = 0;
     stopDiscovery();
     server.close();
     for (auto socket : QSet<QSslSocket *>(sockets))
@@ -345,15 +505,17 @@ void SyncManager::setEnabled(bool value) {
     link.clear();
     qr.clear();
     message = "Sync is off";
+    emit pairingChanged();
   }
   s->setSetting("syncEnabled", enabled());
-  emit changed();
+  emitStatus(true);
 }
 void SyncManager::pair(const QString &address, const QString &replacement) {
   if (!enabled())
     setEnabled(true);
   if (!enabled())
     return;
+  refreshAddresses();
   if (!addresses().contains(address))
     return;
   if (!replacement.isEmpty() && s->rows("SELECT id FROM sync_peers WHERE id=?", {replacement}).isEmpty()) return;
@@ -385,6 +547,7 @@ void SyncManager::pair(const QString &address, const QString &replacement) {
         svg += QString("M%1,%2h1v1h-1z").arg(x).arg(y);
   svg += "'/></svg>";
   qr = "data:image/svg+xml;base64," + svg.toUtf8().toBase64();
+  emit pairingChanged();
   emit changed();
 }
 void SyncManager::copyLink() { QGuiApplication::clipboard()->setText(link); }
@@ -392,10 +555,20 @@ void SyncManager::revoke(const QString &id) {
   s->exec("DELETE FROM sync_device_keys WHERE peer=?", {id});
   s->exec("DELETE FROM sync_peers WHERE id=?", {id});
   s->exec("DELETE FROM sync_conflicts WHERE peer=?", {id});
+  lastSeenWritten.remove(id);
+  emit devicesChanged();
+  emit conflictsChanged();
   emit changed();
 }
 void SyncManager::markDirty() {
-  if (enabled() && !debounce.isActive())
+  if (!enabled() || debounce.isActive() || preparing || scopedPreparing)
+    return;
+  // only auto-prepare small incremental edits when a full-library peer exists
+  // selective peers hash only the songs they request on demand
+  if (s->rows("SELECT 1 FROM sync_peers WHERE ack>0 LIMIT 1").isEmpty())
+    return;
+  const qint64 dirtyCount = s->rows("SELECT COUNT(*) AS n FROM sync_dirty").value(0).toMap()["n"].toLongLong();
+  if (dirtyCount > 0 && dirtyCount <= 50)
     debounce.start();
 }
 QVariantMap SyncManager::wire(const QString &entity, const QString &key,
@@ -413,11 +586,12 @@ QVariantMap SyncManager::wire(const QString &entity, const QString &key,
     p["audioSize"] = QFileInfo(t["path"].toString()).size();
     for (const auto &field :
          {"id", "title", "artist", "album", "albumArtist", "genre", "year",
-          "number", "duration", "speed", "volumePercent", "sourceUrl",
-          "uploader", "videoTitle", "sourceProvider", "sourceItemId", "added"})
+          "number", "disc", "duration", "speed", "volumePercent", "sourceUrl",
+          "uploader", "videoTitle", "videoId", "sourceProvider", "sourceItemId",
+          "added"})
       p[field] =
           t[field].isNull()
-              ? ((QStringList{"year", "number", "duration", "added"}.contains(
+              ? ((QStringList{"year", "number", "disc", "duration", "added"}.contains(
                      field))
                      ? QVariant(0)
                      : (QString(field) == "speed" ? QVariant(1)
@@ -481,37 +655,10 @@ QVariantMap SyncManager::wire(const QString &entity, const QString &key,
   }
   return {};
 }
-void SyncManager::prepare() {
-  if (closing || preparing || exchanging || resolving || maintenance())
-    return;
-  // run the legacy upload availability repair pass once instead of on every 100-item batch
-  if (!legacyRepairRan) {
-    legacyRepairRan = true;
-    for (const auto &value : s->rows("SELECT t.id,b.path,b.size,b.mtime FROM tracks t JOIN sync_entities e ON e.entity='tracks' AND e.key=t.id JOIN sync_blobs b ON b.hash=json_extract(e.payload,'$.audioHash') AND b.kind='audio' WHERE t.available=0 AND t.deleted=0 AND t.path=b.path")) {
-      const auto row=value.toMap(); const QFileInfo file(row["path"].toString());
-      if (file.isFile() && file.size()==row["size"].toLongLong() && file.lastModified().toMSecsSinceEpoch()==row["mtime"].toLongLong())
-        s->exec("UPDATE tracks SET available=1 WHERE id=?", {row["id"]});
-    }
-  }
-  auto dirty = s->rows("SELECT * FROM sync_dirty ORDER BY CASE entity WHEN "
-                       "'tracks' THEN 0 WHEN 'collections' THEN 1 WHEN "
-                       "'members' THEN 2 WHEN 'orders' THEN 3 ELSE 4 END,key LIMIT 100");
-  if (dirty.isEmpty()) {
-    prepareTotal = 0;
-    progressValue = -1;
-    message = "Ready to sync";
-    emit changed();
-    return;
-  }
-  const qint64 remaining = s->rows("SELECT COUNT(*) AS n FROM sync_dirty").value(0).toMap()["n"].toLongLong();
-  if (prepareTotal <= 0 || remaining > prepareTotal) prepareTotal = remaining;
-  const qint64 done = qMax<qint64>(0, prepareTotal - remaining);
-  preparing = true;
-  progressValue = prepareTotal > 0 ? qBound(0.0, double(done) / double(prepareTotal), 1.0) : -1;
-  message = QString("Preparing library for sync (%1/%2)").arg(done).arg(prepareTotal);
-  emit changed();
+QVariantList SyncManager::buildPrepareItems(const QVariantList &dirtyRows) const {
   QVariantList items;
-  for (auto value : dirty) {
+  items.reserve(dirtyRows.size());
+  for (auto value : dirtyRows) {
     auto item = value.toMap();
     const auto entity = item["entity"].toString(), key = item["key"].toString();
     auto payload = wire(entity, key);
@@ -541,6 +688,117 @@ void SyncManager::prepare() {
     }
     items << item;
   }
+  return items;
+}
+bool SyncManager::commitPreparedResult(const QVariantMap &result, QString *errorOut) {
+  if (!s->db().transaction()) {
+    if (errorOut) *errorOut = "Cannot update sync journal";
+    return false;
+  }
+  bool ok = true;
+  try {
+    for (auto value : result["blobs"].toList()) {
+      const auto b = value.toMap();
+      ok = s->exec(
+               "INSERT INTO sync_blobs(hash,path,size,mtime,kind) "
+               "VALUES(?,?,?,?,?) ON CONFLICT(hash) DO UPDATE SET "
+               "path=excluded.path,size=excluded.size,mtime=excluded.mtime",
+               {b["hash"], b["path"], b["size"], b["mtime"], b["kind"]}) &&
+           ok;
+    }
+    const QString localAuthor = s->setting("libraryIdentity").toString();
+    for (auto value : result["items"].toList()) {
+      const auto item = value.toMap();
+      const bool checkGen = item.contains("generation") && item["generation"].toLongLong() > 0;
+      if (checkGen) {
+        const auto dirty =
+            s->rows("SELECT generation FROM sync_dirty WHERE entity=? AND key=?",
+                    {item["entity"], item["key"]})
+                .value(0)
+                .toMap();
+        if (dirty["generation"] != item["generation"])
+          continue;
+      }
+      auto payload = item["payload"];
+      if (item["entity"] == "tracks" && payload.isValid()) {
+        auto p = payload.toMap();
+        const auto pending = s->rows("SELECT desired,actual FROM "
+                                     "sync_media_pending WHERE track=?",
+                                     {item["key"]})
+                                 .value(0)
+                                 .toMap();
+        auto hash = item["audioHash"].toString();
+        if (!pending.isEmpty()) {
+          if (hash == pending["actual"].toString()) {
+            hash = pending["desired"].toString();
+            p["audioSize"] =
+                decode(s->rows("SELECT payload FROM sync_entities WHERE "
+                               "entity='tracks' AND key=?",
+                               {item["key"]})
+                           .value(0)
+                           .toMap()["payload"]
+                           .toByteArray())
+                    .toMap()
+                    .value("audioSize", p["audioSize"]);
+          } else
+            s->exec("DELETE FROM sync_media_pending WHERE track=?",
+                    {item["key"]});
+        }
+        p["audioHash"] = hash;
+        p["artHash"] = item["artHash"];
+        payload = p;
+      }
+      commitEntity(item["entity"].toString(), item["key"].toString(), payload,
+                   localAuthor);
+      if (checkGen) {
+        ok = s->exec("DELETE FROM sync_dirty WHERE entity=? AND key=? AND "
+                     "generation=?",
+                     {item["entity"], item["key"], item["generation"]}) &&
+             ok;
+      } else {
+        ok = s->exec("DELETE FROM sync_dirty WHERE entity=? AND key=?",
+                     {item["entity"], item["key"]}) &&
+             ok;
+      }
+    }
+  } catch (const std::exception &e) {
+    ok = false;
+    if (errorOut) *errorOut = QString::fromUtf8(e.what());
+  }
+  if (ok) ok = s->db().commit();
+  if (!ok) s->db().rollback();
+  return ok;
+}
+void SyncManager::prepare() {
+  if (closing || preparing || scopedPreparing || exchanging || resolving || maintenance())
+    return;
+  // run the legacy upload availability repair pass once instead of on every batch
+  if (!legacyRepairRan) {
+    legacyRepairRan = true;
+    for (const auto &value : s->rows("SELECT t.id,b.path,b.size,b.mtime FROM tracks t JOIN sync_entities e ON e.entity='tracks' AND e.key=t.id JOIN sync_blobs b ON b.hash=json_extract(e.payload,'$.audioHash') AND b.kind='audio' WHERE t.available=0 AND t.deleted=0 AND t.path=b.path")) {
+      const auto row=value.toMap(); const QFileInfo file(row["path"].toString());
+      if (file.isFile() && file.size()==row["size"].toLongLong() && file.lastModified().toMSecsSinceEpoch()==row["mtime"].toLongLong())
+        s->exec("UPDATE tracks SET available=1 WHERE id=?", {row["id"]});
+    }
+  }
+  auto dirty = s->rows("SELECT * FROM sync_dirty ORDER BY CASE entity WHEN "
+                       "'tracks' THEN 0 WHEN 'collections' THEN 1 WHEN "
+                       "'members' THEN 2 WHEN 'orders' THEN 3 ELSE 4 END,key LIMIT 60");
+  if (dirty.isEmpty()) {
+    prepareTotal = 0;
+    progressValue = -1;
+    message = "Ready to sync";
+    emitStatus(true);
+    return;
+  }
+  const qint64 remaining = s->rows("SELECT COUNT(*) AS n FROM sync_dirty").value(0).toMap()["n"].toLongLong();
+  if (prepareTotal <= 0 || remaining > prepareTotal) prepareTotal = remaining;
+  const qint64 done = qMax<qint64>(0, prepareTotal - remaining);
+  preparing = true;
+  progressValue = prepareTotal > 0 ? qBound(0.0, double(done) / double(prepareTotal), 1.0) : -1;
+  message = QString("Preparing library for sync (%1/%2)").arg(done).arg(prepareTotal);
+  emitStatus(false);
+  QVariantList items = buildPrepareItems(dirty);
   // only this bounded batch's paths are needed, retaining every historical blob on each pass made preparation memory grow with the whole library
   QSet<QString> paths;
   for (const auto &value : items) {
@@ -554,103 +812,245 @@ void SyncManager::prepare() {
     const auto row = s->rows("SELECT * FROM sync_blobs WHERE path=? ORDER BY mtime DESC LIMIT 1", {path}).value(0);
     if (row.isValid()) byPath[path] = row;
   }
-  worker.setFuture(QtConcurrent::run([items, byPath] {
-    QVariantList result, blobs;
-    try {
-      // collect unique uncached files to hash in parallel across a bounded thread pool
-      struct HashJob { QString path; qint64 size; qint64 mtime; };
-      struct HashResult { QString path; QString hash; qint64 size; qint64 mtime; QString error; };
-      QHash<QString, HashJob> pendingHashes;
-      QHash<QString, QVariantMap> cachedHashes;
-      for (const auto &v : items) {
-        const auto item = v.toMap();
-        for (const auto &field : {"path", "art"}) {
-          const QString path = filePath(item[field].toString());
-          if (path.isEmpty() || cachedHashes.contains(path) || pendingHashes.contains(path))
-            continue;
-          const QFileInfo fi(path);
-          if (!fi.isFile())
-            continue;
-          const auto cached = byPath[path].toMap();
-          if (cached["size"].toLongLong() == fi.size() &&
-              cached["mtime"].toLongLong() == fi.lastModified().toMSecsSinceEpoch()) {
-            cachedHashes.insert(path, {{"hash", cached["hash"].toString()},
-                                       {"size", fi.size()},
-                                       {"mtime", fi.lastModified().toMSecsSinceEpoch()}});
-          } else {
-            pendingHashes.insert(path, {path, fi.size(), fi.lastModified().toMSecsSinceEpoch()});
-          }
-        }
+  const auto stop = prepareStop;
+  worker.setFuture(QtConcurrent::run(&syncPool, [items, byPath, stop] {
+    return hashPrepareBatch(items, byPath, stop);
+  }));
+}
+QVariantMap SyncManager::catalog() const {
+  QVariantList tracks;
+  {
+    QSqlQuery q(s->db());
+    q.setForwardOnly(true);
+    if (q.exec("SELECT id,title,artist,album,duration,size,available,path FROM tracks "
+               "WHERE deleted=0 AND mergedInto='' ORDER BY added DESC,title COLLATE NOCASE")) {
+      while (q.next()) {
+        const QString path = q.value(7).toString();
+        const qint64 size = q.value(5).toLongLong();
+        tracks << QVariantMap{
+            {"id", q.value(0).toString()},
+            {"title", q.value(1).toString()},
+            {"artist", q.value(2).toString()},
+            {"album", q.value(3).toString()},
+            {"duration", q.value(4).toDouble()},
+            {"audioSize", size > 0 ? size : (path.startsWith("sync://") ? 0 : QFileInfo(path).size())},
+            {"available", q.value(6).toBool() && !path.startsWith("sync://")},
+        };
       }
-      if (!pendingHashes.isEmpty()) {
-        QList<HashJob> jobs = pendingHashes.values();
-        QThreadPool pool;
-        pool.setMaxThreadCount(qBound(2, QThread::idealThreadCount(), 6));
-        const QList<HashResult> computed = QtConcurrent::blockingMapped(
-            &pool, jobs, [](const HashJob &job) -> HashResult {
-              try {
-                const QString hash = hashFile(job.path);
-                const QFileInfo after(job.path);
-                if (!after.isFile() || after.size() != job.size ||
-                    after.lastModified().toMSecsSinceEpoch() != job.mtime)
-                  return {job.path, {}, job.size, job.mtime,
-                          "A file changed while preparing sync; retry"};
-                return {job.path, hash, job.size, job.mtime, {}};
-              } catch (const std::exception &e) {
-                return {job.path, {}, job.size, job.mtime, QString::fromUtf8(e.what())};
-              }
-            });
-        for (const auto &r : computed) {
-          if (!r.error.isEmpty())
-            throw std::runtime_error(r.error.toStdString());
-          cachedHashes.insert(r.path, {{"hash", r.hash}, {"size", r.size}, {"mtime", r.mtime}});
-        }
-      }
-      QSet<QString> emittedBlobs;
-      for (auto v : items) {
-        auto item = v.toMap();
-        auto payload = item["payload"].toMap();
-        for (const auto &field : {"path", "art"}) {
-          const QString path = filePath(item[field].toString());
-          QString hash;
-          if (cachedHashes.contains(path)) {
-            const auto entry = cachedHashes.value(path);
-            hash = entry["hash"].toString();
-            const QString kind = field == QString("path") ? "audio" : "art";
-            const QString blobKey = kind + ":" + hash;
-            if (!emittedBlobs.contains(blobKey)) {
-              emittedBlobs.insert(blobKey);
-              blobs << QVariantMap{
-                  {"hash", hash},
-                  {"path", path},
-                  {"size", entry["size"]},
-                  {"mtime", entry["mtime"]},
-                  {"kind", kind}};
-            }
-          } else {
-            hash =
-                item["previous"]
-                    .toMap()
-                    .value(field == QString("path") ? "audioHash" : "artHash",
-                           "")
-                    .toString();
-          }
-          if (field == QString("path"))
-            item["audioHash"] = hash;
-          else {
-            item["artHash"] = hash;
-            if (item["entity"] == "collections" && !payload.isEmpty())
-              payload["artHash"] = hash;
-          }
-        }
-        if (item["entity"] == "collections" && !payload.isEmpty())
-          item["payload"] = payload;
-        result << item;
-      }
-      return QVariantMap{{"items", result}, {"blobs", blobs}};
-    } catch (const std::exception &e) {
-      return QVariantMap{{"error", QString::fromUtf8(e.what())}};
     }
+  }
+  QHash<QString, QVariantList> membersByCollection;
+  {
+    QSqlQuery q(s->db());
+    q.setForwardOnly(true);
+    if (q.exec("SELECT collection,track FROM members ORDER BY position,id")) {
+      while (q.next()) {
+        membersByCollection[q.value(0).toString()] << q.value(1).toString();
+      }
+    }
+  }
+  QVariantList collections;
+  {
+    QSqlQuery q(s->db());
+    q.setForwardOnly(true);
+    if (q.exec("SELECT id,name,kind FROM collections ORDER BY name COLLATE NOCASE")) {
+      while (q.next()) {
+        const QString id = q.value(0).toString();
+        collections << QVariantMap{
+            {"id", id},
+            {"name", q.value(1).toString()},
+            {"kind", q.value(2).toString()},
+            {"trackIds", membersByCollection.value(id)},
+        };
+      }
+    }
+  }
+  return {{"deviceId", s->setting("libraryIdentity")},
+          {"tracks", tracks},
+          {"collections", collections}};
+}
+bool SyncManager::commitLightweightScope(const QStringList &trackIds,
+                                         const QStringList &collectionIds,
+                                         bool includeLikes) {
+  if (!s->db().transaction()) return false;
+  bool ok = true;
+  const QString localAuthor = s->setting("libraryIdentity").toString();
+  try {
+    auto ensureCommitted = [&](const QString &entity, const QString &key) {
+      const bool dirty = !s->rows("SELECT 1 FROM sync_dirty WHERE entity=? AND key=? LIMIT 1",
+                                  {entity, key}).isEmpty();
+      const bool hasEntity = !s->rows("SELECT 1 FROM sync_entities WHERE entity=? AND key=? LIMIT 1",
+                                      {entity, key}).isEmpty();
+      if (!dirty && hasEntity) return;
+      const auto payload = wire(entity, key);
+      if (payload.isEmpty() && !hasEntity && !dirty) return;
+      commitEntity(entity, key, payload.isEmpty() ? QVariant() : QVariant(payload), localAuthor);
+      if (dirty) s->exec("DELETE FROM sync_dirty WHERE entity=? AND key=?", {entity, key});
+    };
+    for (const auto &cid : collectionIds) {
+      for (const auto &row : s->rows("SELECT id FROM members WHERE collection=?", {cid}))
+        ensureCommitted("members", row.toMap()["id"].toString());
+      ensureCommitted("orders", cid);
+    }
+    if (includeLikes) {
+      for (const auto &tid : trackIds)
+        ensureCommitted("likes", tid);
+    }
+  } catch (const std::exception &) {
+    ok = false;
+  }
+  if (ok) ok = s->db().commit();
+  if (!ok) s->db().rollback();
+  return ok;
+}
+QVariantMap SyncManager::scopedSnapshot(const QStringList &trackIds,
+                                        const QStringList &collectionIds,
+                                        bool includeLikes) const {
+  QSet<QString> trackSet(trackIds.begin(), trackIds.end());
+  QSet<QString> collectionSet(collectionIds.begin(), collectionIds.end());
+  QStringList memberIds;
+  for (const auto &cid : collectionSet) {
+    for (const auto &row : s->rows("SELECT id,track FROM members WHERE collection=? ORDER BY position,id", {cid})) {
+      const auto m = row.toMap();
+      memberIds << m["id"].toString();
+      trackSet.insert(m["track"].toString());
+    }
+  }
+  QVariantList changes;
+  auto appendEntity = [&](const QString &entity, const QString &key) {
+    const auto row = s->rows("SELECT revision,payload FROM sync_entities WHERE entity=? AND key=?",
+                             {entity, key}).value(0).toMap();
+    if (row.isEmpty()) return;
+    changes << QVariantMap{{"revision", row["revision"].toLongLong()},
+                           {"entity", entity},
+                           {"key", key},
+                           {"payload", decode(row["payload"].toByteArray())}};
+  };
+  for (const auto &tid : trackSet) appendEntity("tracks", tid);
+  for (const auto &cid : collectionSet) appendEntity("collections", cid);
+  for (const auto &mid : memberIds) appendEntity("members", mid);
+  for (const auto &cid : collectionSet) appendEntity("orders", cid);
+  if (includeLikes) {
+    for (const auto &tid : trackSet) appendEntity("likes", tid);
+  }
+  return {{"changes", changes}, {"deviceId", s->setting("libraryIdentity")}};
+}
+void SyncManager::handleScopedPull(QSslSocket *socket, const QStringList &requestedTracks,
+                                   const QStringList &requestedCollections, bool includeLikes) {
+  if (maintenance()) {
+    reply(socket, 503, {{"error", "Library maintenance is in progress"}, {"retry", true}});
+    return;
+  }
+  if (preparing || scopedPreparing || exchanging || resolving) {
+    reply(socket, 503, {{"error", "Preparing selected music"}, {"retry", true}});
+    return;
+  }
+  noteTransferActivity("Preparing selected music…", false);
+  QSet<QString> collectionSet;
+  for (const auto &cid : requestedCollections) {
+    if (!cid.isEmpty() && cid.size() <= 200) collectionSet.insert(cid);
+  }
+  QSet<QString> trackSet;
+  for (const auto &tid : requestedTracks) {
+    if (!tid.isEmpty() && tid.size() <= 200) trackSet.insert(tid);
+  }
+  for (const auto &cid : collectionSet) {
+    for (const auto &row : s->rows("SELECT track FROM members WHERE collection=?", {cid}))
+      trackSet.insert(row.toMap()["track"].toString());
+  }
+  const QStringList expandedTracks = trackSet.values();
+  const QStringList expandedCollections = collectionSet.values();
+  // collect only tracks and collections inside this scope that are dirty or not yet hashed
+  QVariantList needPrep;
+  QSqlQuery dirtyQ(s->db()), entityQ(s->db()), trackExistsQ(s->db()), colExistsQ(s->db());
+  dirtyQ.prepare("SELECT generation FROM sync_dirty WHERE entity=? AND key=? LIMIT 1");
+  entityQ.prepare("SELECT 1 FROM sync_entities WHERE entity=? AND key=? LIMIT 1");
+  trackExistsQ.prepare("SELECT 1 FROM tracks WHERE id=? AND deleted=0 AND mergedInto='' LIMIT 1");
+  colExistsQ.prepare("SELECT 1 FROM collections WHERE id=? LIMIT 1");
+  auto checkScopeItem = [&](const QString &entity, const QString &key, QSqlQuery &existsQ) {
+    dirtyQ.bindValue(0, entity);
+    dirtyQ.bindValue(1, key);
+    qint64 gen = 0;
+    const bool isDirty = dirtyQ.exec() && dirtyQ.next();
+    if (isDirty) gen = dirtyQ.value(0).toLongLong();
+    entityQ.bindValue(0, entity);
+    entityQ.bindValue(1, key);
+    const bool hasEntity = entityQ.exec() && entityQ.next();
+    if (isDirty) {
+      needPrep << QVariantMap{{"entity", entity}, {"key", key}, {"generation", gen}};
+    } else if (!hasEntity) {
+      existsQ.bindValue(0, key);
+      if (existsQ.exec() && existsQ.next())
+        needPrep << QVariantMap{{"entity", entity}, {"key", key}, {"generation", 0}};
+    }
+  };
+  for (const auto &tid : expandedTracks) checkScopeItem("tracks", tid, trackExistsQ);
+  for (const auto &cid : expandedCollections) checkScopeItem("collections", cid, colExistsQ);
+  if (needPrep.isEmpty()) {
+    commitLightweightScope(expandedTracks, expandedCollections, includeLikes);
+    reply(socket, 200, scopedSnapshot(expandedTracks, expandedCollections, includeLikes));
+    return;
+  }
+  const int totalNeed = needPrep.size();
+  const bool partial = totalNeed > 100;
+  QVariantList batch = partial ? needPrep.mid(0, 100) : needPrep;
+  QVariantList items = buildPrepareItems(batch);
+  QSet<QString> paths;
+  for (const auto &value : items) {
+    const auto item = value.toMap();
+    if (!item["path"].toString().isEmpty()) paths.insert(item["path"].toString());
+    const auto art = filePath(item["art"].toString());
+    if (!art.isEmpty()) paths.insert(art);
+  }
+  QVariantMap byPath;
+  for (const auto &path : paths) {
+    const auto row = s->rows("SELECT * FROM sync_blobs WHERE path=? ORDER BY mtime DESC LIMIT 1", {path}).value(0);
+    if (row.isValid()) byPath[path] = row;
+  }
+  scopedPreparing = true;
+  message = QString("Preparing selected music (0/%1)").arg(totalNeed);
+  emitStatus(false);
+  auto watcher = new QFutureWatcher<QVariantMap>(this);
+  QPointer<QSslSocket> connection(socket);
+  const auto stop = prepareStop;
+  connect(watcher, &QFutureWatcher<QVariantMap>::finished, this,
+          [this, watcher, connection, expandedTracks, expandedCollections, includeLikes, partial, totalNeed] {
+            const auto result = watcher->result();
+            watcher->deleteLater();
+            scopedPreparing = false;
+            if (closing || result.value("cancelled").toBool()) {
+              emitStatus(true);
+              return;
+            }
+            if (result.contains("error")) {
+              emitStatus(true);
+              if (connection) reply(connection, 500, result);
+              return;
+            }
+            QString err;
+            const bool ok = commitPreparedResult(result, &err);
+            if (!ok) {
+              emitStatus(true);
+              if (connection) reply(connection, 500, {{"error", err.isEmpty() ? QStringLiteral("Could not prepare selected music") : err}});
+              return;
+            }
+            if (partial) {
+              message = QString("Preparing selected music (%1 remaining)").arg(qMax(0, totalNeed - 100));
+              emitStatus(false);
+              if (connection) {
+                reply(connection, 503,
+                      {{"error", QString("Preparing selected music (%1 remaining)").arg(qMax(0, totalNeed - 100))},
+                       {"retry", true}});
+              }
+              return;
+            }
+            commitLightweightScope(expandedTracks, expandedCollections, includeLikes);
+            emitStatus(false);
+            if (connection)
+              reply(connection, 200, scopedSnapshot(expandedTracks, expandedCollections, includeLikes));
+          });
+  watcher->setFuture(QtConcurrent::run(&syncPool, [items, byPath, stop] {
+    return hashPrepareBatch(items, byPath, stop);
   }));
 }
 qint64 SyncManager::commitEntity(const QString &entity, const QString &key,
@@ -775,10 +1175,13 @@ bool SyncManager::apply(const QString &entity, const QString &key,
         return reject("Invalid content hash");
     auto old =
         s->rows("SELECT * FROM tracks WHERE id=?", {key}).value(0).toMap();
+    const qint64 addedVal = p.value("added").toLongLong() > 0
+                                ? p.value("added").toLongLong()
+                                : QDateTime::currentMSecsSinceEpoch();
     if (old.isEmpty() &&
         !s->exec("INSERT INTO tracks(id,path,added,available,managed) "
                  "VALUES(?,?,?,0,1)",
-                 {key, "sync://" + key, QDateTime::currentMSecsSinceEpoch()}))
+                 {key, "sync://" + key, addedVal}))
       return reject(s->error());
     QStringList sets;
     QVariantList args;
@@ -814,14 +1217,14 @@ bool SyncManager::apply(const QString &entity, const QString &key,
       s->exec("DELETE FROM sync_media_pending WHERE track=?", {key});
     for (const auto &field :
          {"title", "artist", "album", "albumArtist", "genre", "sourceUrl",
-          "uploader", "videoTitle", "sourceProvider", "sourceItemId"}) {
+          "uploader", "videoTitle", "videoId", "sourceProvider", "sourceItemId"}) {
       const auto text = p.value(field, QString("")).toString();
       if (text.size() > 16384)
         return reject("Metadata field is too long");
       sets << QString(field) + "=?";
       args << text;
     }
-    for (const auto &field : {"year", "number", "duration"}) {
+    for (const auto &field : {"year", "number", "disc", "duration"}) {
       sets << QString(field) + "=?";
       args << p.value(field, 0);
     }
@@ -954,10 +1357,12 @@ bool SyncManager::apply(const QString &entity, const QString &key,
   }
   return reject("Unknown sync entity");
 }
-QVariantMap SyncManager::beginExchange() {
+QVariantMap SyncManager::beginExchange(bool scoped, const QVariantList &operations) {
   if (maintenance())
     return {{"error", "Library maintenance is in progress"}, {"retry", true}};
-  if (preparing || !s->rows("SELECT key FROM sync_dirty LIMIT 1").isEmpty()) {
+  if (preparing || scopedPreparing)
+    return {{"error", "Preparing desktop library"}, {"retry", true}};
+  if (!scoped && hasNonCounterDirty()) {
     prepare();
     return {{"error", "Preparing desktop library"}, {"retry", true}};
   }
@@ -973,19 +1378,54 @@ QVariantMap SyncManager::beginExchange() {
     s->exec("DELETE FROM sync_dirty WHERE entity=? AND key=? AND generation=?",
             {row["entity"], row["key"], row["generation"]});
   }
-  if (!s->rows("SELECT key FROM sync_dirty LIMIT 1").isEmpty()) {
+  if (!scoped && hasNonCounterDirty()) {
     prepare();
     return {{"error", "Preparing latest library changes"}, {"retry", true}};
   }
+  if (scoped && hasDirtyForOperations(operations)) {
+    // prepare only the specific overlapping dirty items for this scoped push
+    QVariantList scopedDirty;
+    QSet<QString> seen;
+    for (const auto &v : operations) {
+      const auto op = v.toMap();
+      const QString entity = op["entity"].toString(), key = op["key"].toString();
+      if (entity == "counters" || entity == "plays" || key.isEmpty()) continue;
+      const QString id = entity + ":" + key;
+      if (seen.contains(id)) continue;
+      seen.insert(id);
+      const auto row = s->rows("SELECT * FROM sync_dirty WHERE entity=? AND key=? LIMIT 1", {entity, key}).value(0).toMap();
+      if (!row.isEmpty()) scopedDirty << row;
+    }
+    if (!scopedDirty.isEmpty()) {
+      const QVariantList items = buildPrepareItems(scopedDirty);
+      QSet<QString> paths;
+      for (const auto &value : items) {
+        const auto item = value.toMap();
+        if (!item["path"].toString().isEmpty()) paths.insert(item["path"].toString());
+        const auto art = filePath(item["art"].toString());
+        if (!art.isEmpty()) paths.insert(art);
+      }
+      QVariantMap byPath;
+      for (const auto &path : paths) {
+        const auto row = s->rows("SELECT * FROM sync_blobs WHERE path=? ORDER BY mtime DESC LIMIT 1", {path}).value(0);
+        if (row.isValid()) byPath[path] = row;
+      }
+      QString err;
+      const auto prepared = hashPrepareBatch(items, byPath, prepareStop);
+      if (!prepared.contains("error") && !prepared.value("cancelled").toBool())
+        commitPreparedResult(prepared, &err);
+    }
+  }
   return {};
 }
-QVariantMap SyncManager::exchange(const QString &peer, const QVariantList &operations) {
+QVariantMap SyncManager::exchange(const QString &peer, const QVariantList &operations, bool scoped) {
   if (operations.size() > 500) return {{"error", "Too many operations"}};
   if (exchanging || resolving) return {{"error", "Another sync request is in progress"}, {"retry", true}};
-  const auto ready = beginExchange();
+  const auto ready = beginExchange(scoped, operations);
   if (!ready.isEmpty()) return ready;
   const auto response = applyOperations(peer, operations);
   finishExchange();
+  flushApplied();
   return response;
 }
 QVariantMap SyncManager::applyOperations(const QString &peer, const QVariantList &operations) {
@@ -1223,36 +1663,38 @@ void SyncManager::finishExchange() {
           "COALESCE(SUM(milliseconds),0) FROM sync_counters) WHERE id=1");
   s->exec("UPDATE sync_control SET applying=0 WHERE id=1");
   s->db().commit();
-  emit applied();
-  emit changed();
+  scheduleApplied();
+  emitStatus(false);
 }
 // each operation commits before yielding, so painting, cancellation and local actions keep working without exposing a half-written SQLite transaction
 void SyncManager::exchangeAsync(QSslSocket *socket, const QString &peer,
-                                const QVariantList &operations) {
+                                const QVariantList &operations, bool scoped) {
   if (operations.size() > 500) {
     reply(socket, 400, {{"error", "Too many operations"}}); return;
   }
   if (exchanging || resolving) {
     reply(socket, 503, {{"error", "Another sync request is in progress"}, {"retry", true}}); return;
   }
-  const auto ready = beginExchange();
+  const auto ready = beginExchange(scoped, operations);
   if (!ready.isEmpty()) { reply(socket, ready.value("retry").toBool() ? 503 : 500, ready); return; }
-  struct Batch { QVariantList operations, results, aliases; qsizetype next = 0; };
+  noteTransferActivity("Syncing library changes…", false);
+  struct Batch { QVariantList operations, results, aliases; qsizetype next = 0; bool anyConflicts = false; };
   auto batch = std::make_shared<Batch>();
   batch->operations = operations;
   auto timer = new QTimer(this);
   timer->setSingleShot(true);
   QPointer<QSslSocket> connection(socket);
   exchanging = true;
-  emit changed();
-  connect(timer, &QTimer::timeout, this, [this, timer, batch, connection, peer] {
+  emitStatus(false);
+  connect(timer, &QTimer::timeout, this, [this, timer, batch, connection, peer, scoped] {
     auto complete = [&](int code, const QVariantMap &response) {
       exchanging = false;
       timer->deleteLater();
       finishExchange();
+      if (batch->anyConflicts) emit conflictsChanged();
       if (connection) reply(connection, code, response);
-      if (!s->rows("SELECT key FROM sync_dirty LIMIT 1").isEmpty())
-        QTimer::singleShot(0, this, &SyncManager::prepare);
+      if (!scoped && hasNonCounterDirty())
+        QTimer::singleShot(15, this, &SyncManager::prepare);
     };
     if (closing || !connection || connection->state() == QAbstractSocket::UnconnectedState) {
       complete(503, {{"error", "Sync connection closed"}, {"retry", true}}); return;
@@ -1260,7 +1702,8 @@ void SyncManager::exchangeAsync(QSslSocket *socket, const QString &peer,
     if (maintenance()) {
       complete(503, {{"error", "Library maintenance is in progress"}, {"retry", true}}); return;
     }
-    if (!s->rows("SELECT key FROM sync_dirty LIMIT 1").isEmpty()) {
+    // ignore listening counter/play flushes mid-batch so active playback never aborts sync
+    if (!scoped && hasNonCounterDirty()) {
       complete(503, {{"error", "Desktop library changed during sync"}, {"retry", true}}); return;
     }
     QElapsedTimer slice; slice.start();
@@ -1268,7 +1711,10 @@ void SyncManager::exchangeAsync(QSslSocket *socket, const QString &peer,
     while (batch->next < batch->operations.size()) {
       const auto response = applyOperations(peer, {batch->operations[batch->next++]});
       if (response.contains("error")) { complete(500, response); return; }
-      batch->results += response.value("results").toList();
+      const auto resList = response.value("results").toList();
+      for (const auto &rv : resList)
+        if (rv.toMap().value("status").toString() == "conflict") batch->anyConflicts = true;
+      batch->results += resList;
       batch->aliases += response.value("aliases").toList();
       if (++processed >= 8 || slice.elapsed() >= 5) break;
     }
@@ -1320,20 +1766,21 @@ QVariantMap SyncManager::resolveConflict(const QString &id, bool usePhone,
 
 void SyncManager::resolve(const QString &id, bool usePhone, qint64 expectedRevision, const QString &expectedPhone) {
   if (maintenance() || exchanging || resolving) { emit error("Wait for the current task to finish"); return; }
-  if (preparing || !s->rows("SELECT key FROM sync_dirty LIMIT 1").isEmpty()) {
+  if (preparing || scopedPreparing || hasNonCounterDirty()) {
     prepare(); emit error("Preparing the latest library changes; review this choice again shortly"); return;
   }
   emit aboutToApply();
   const auto result = resolveConflict(id, usePhone, expectedRevision, expectedPhone);
   if (result["status"] == "resolved") emit applied();
   else if (result["status"] != "missing") emit error(result["message"].toString());
-  emit changed();
+  emit conflictsChanged();
+  emitStatus(true);
 }
 
 void SyncManager::resolveMany(const QVariantList &snapshots, bool usePhone) {
   if (snapshots.isEmpty()) return;
-  if (maintenance() || busy()) { emit error("Wait for the current task to finish"); return; }
-  if (!s->rows("SELECT key FROM sync_dirty LIMIT 1").isEmpty()) {
+  if (maintenance() || preparing || scopedPreparing || exchanging || resolving) { emit error("Wait for the current task to finish"); return; }
+  if (hasNonCounterDirty()) {
     prepare(); emit error("Preparing the latest library changes; review these choices again shortly"); return;
   }
   const auto peer = snapshots.first().toMap()["peer"].toString();
@@ -1359,7 +1806,7 @@ void SyncManager::startResolutions(const QVariantList &snapshots, bool usePhone,
   message = "Applying song choices";
   emit aboutToApply();
   emit resolutionProgressChanged();
-  emit changed();
+  emitStatus(true);
   connect(timer, &QTimer::timeout, this, [this, timer, batch, connection, peer, remote, usePhone] {
     const bool interrupted = closing || resolutionCancelled || maintenance() ||
         (remote && (!connection || connection->state() == QAbstractSocket::UnconnectedState));
@@ -1390,14 +1837,15 @@ void SyncManager::startResolutions(const QVariantList &snapshots, bool usePhone,
       progressValue = -1;
       timer->deleteLater();
       if (batch->resolved) emit applied();
+      emit conflictsChanged();
       emit resolutionProgressChanged();
-      emit changed();
+      emitStatus(true);
       if (connection) reply(connection, 200, {{"results", batch->results}, {"summary", resolutionResult}});
-      if (!s->rows("SELECT key FROM sync_dirty LIMIT 1").isEmpty()) QTimer::singleShot(0, this, &SyncManager::prepare);
+      if (hasNonCounterDirty()) QTimer::singleShot(15, this, &SyncManager::prepare);
     } else {
       progressValue = batch->rows.isEmpty() ? 1.0 : qBound(0.0, double(batch->next) / double(batch->rows.size()), 1.0);
-      if (batch->progress.elapsed() >= 100) {
-        batch->progress.restart(); emit resolutionProgressChanged(); emit changed();
+      if (batch->progress.elapsed() >= 150) {
+        batch->progress.restart(); emit resolutionProgressChanged(); emitStatus(false);
       }
       timer->start(0);
     }
@@ -1419,14 +1867,11 @@ void SyncManager::accept(qintptr descriptor) {
   sockets.insert(socket);
   socket->setSslConfiguration(tls);
   socket->setReadBufferSize(9 * 1024 * 1024);
+  // reap idle connections without cutting off long active transfers
   auto timeout = new QTimer(socket);
   timeout->setObjectName("idleTimeout");
   timeout->setSingleShot(true);
-  timeout->start(30000);
-  auto deadline = new QTimer(socket);
-  deadline->setSingleShot(true);
-  deadline->start(10 * 60 * 1000);
-  connect(deadline, &QTimer::timeout, socket, [socket] { socket->abort(); });
+  timeout->start(45000);
   connect(timeout, &QTimer::timeout, socket, [socket] { socket->abort(); });
   connect(socket, &QSslSocket::disconnected, this, [this, socket] {
     sockets.remove(socket);
@@ -1443,7 +1888,7 @@ void SyncManager::processRequest(QSslSocket *socket) {
     return;
   auto timeout = socket->findChild<QTimer *>("idleTimeout");
   if (timeout)
-    timeout->start(30000);
+    timeout->start(45000);
   auto buffer = socket->property("request").toByteArray();
   socket->setProperty("request", QVariant());
   if (socket->bytesAvailable() > 0)
@@ -1510,7 +1955,7 @@ void SyncManager::processRequest(QSslSocket *socket) {
   const auto remainder = buffer.mid(totalSize);
   const int count = socket->property("keepAliveCount").toInt();
   const bool wantKeepAlive =
-      headers.value("connection").toLower() != "close" && count < 200;
+      headers.value("connection").toLower() != "close" && count < 400;
   socket->setProperty("keepAlive", wantKeepAlive);
   socket->setProperty("handled", true);
   socket->setProperty("request", remainder.isEmpty() ? QVariant() : QVariant(remainder));
@@ -1519,34 +1964,16 @@ void SyncManager::processRequest(QSslSocket *socket) {
   route(socket, QString::fromLatin1(first[0]), QString::fromLatin1(first[1]),
         headers, body);
 }
-void SyncManager::rawReply(QSslSocket *socket, int code, const QByteArray &body,
-                           const QByteArray &type, const QByteArray &headers) {
+void SyncManager::finishReply(QSslSocket *socket, bool keep) {
   if (!socket || socket->state() == QAbstractSocket::UnconnectedState)
     return;
   blobSockets.remove(socket);
-  const bool keep = socket->property("keepAlive").toBool() && code != 400 &&
-                    code != 413 && !closing;
-  socket->setProperty("handled", true);
-  const auto reason = code >= 200 && code < 300 ? "OK"
-                      : code == 503             ? "Service Unavailable"
-                      : code == 401             ? "Unauthorized"
-                      : code == 404             ? "Not Found"
-                      : code == 409             ? "Conflict"
-                                                : "Bad Request";
-  const QByteArray connectionHeader =
-      keep ? "Connection: keep-alive\r\nKeep-Alive: timeout=30, max=200\r\n"
-           : "Connection: close\r\n";
-  socket->write("HTTP/1.1 " + QByteArray::number(code) + " " + reason +
-                "\r\nContent-Type: " + type +
-                "\r\nContent-Length: " + QByteArray::number(body.size()) +
-                "\r\n" + connectionHeader + headers + "\r\n");
-  socket->write(body);
-  if (keep) {
+  if (keep && !closing) {
     socket->setProperty("keepAliveCount",
                         socket->property("keepAliveCount").toInt() + 1);
     socket->setProperty("handled", false);
     if (auto timeout = socket->findChild<QTimer *>("idleTimeout"))
-      timeout->start(30000);
+      timeout->start(45000);
     if (socket->bytesAvailable() > 0 ||
         !socket->property("request").toByteArray().isEmpty()) {
       QPointer<QSslSocket> conn(socket);
@@ -1558,6 +1985,77 @@ void SyncManager::rawReply(QSslSocket *socket, int code, const QByteArray &body,
   } else {
     socket->disconnectFromHost();
   }
+}
+void SyncManager::rawReply(QSslSocket *socket, int code, const QByteArray &body,
+                           const QByteArray &type, const QByteArray &headers) {
+  if (!socket || socket->state() == QAbstractSocket::UnconnectedState)
+    return;
+  const bool keep = socket->property("keepAlive").toBool() && code != 400 &&
+                    code != 413 && !closing;
+  socket->setProperty("handled", true);
+  const auto reason = code >= 200 && code < 300 ? "OK"
+                      : code == 503             ? "Service Unavailable"
+                      : code == 401             ? "Unauthorized"
+                      : code == 404             ? "Not Found"
+                      : code == 409             ? "Conflict"
+                                                : "Bad Request";
+  const QByteArray connectionHeader =
+      keep ? "Connection: keep-alive\r\nKeep-Alive: timeout=45, max=400\r\n"
+           : "Connection: close\r\n";
+  const QByteArray head =
+      "HTTP/1.1 " + QByteArray::number(code) + " " + reason +
+      "\r\nContent-Type: " + type +
+      "\r\nContent-Length: " + QByteArray::number(body.size()) +
+      "\r\n" + connectionHeader + headers + "\r\n";
+  if (body.size() <= 128 * 1024) {
+    socket->write(head);
+    if (!body.isEmpty()) socket->write(body);
+    finishReply(socket, keep);
+    return;
+  }
+  // stream large blob payloads in bounded slices so TLS encryption never blocks QML painting
+  struct StreamState {
+    QByteArray data;
+    qsizetype offset = 0;
+    bool keep = false;
+    bool finished = false;
+  };
+  auto stream = std::make_shared<StreamState>();
+  stream->data = body;
+  stream->keep = keep;
+  QPointer<QSslSocket> conn(socket);
+  auto conn1 = std::make_shared<QMetaObject::Connection>();
+  auto conn2 = std::make_shared<QMetaObject::Connection>();
+  auto pump = [this, conn, stream, conn1, conn2]() {
+    if (stream->finished) return;
+    if (!conn || conn->state() != QAbstractSocket::ConnectedState || closing) {
+      stream->finished = true;
+      QObject::disconnect(*conn1);
+      QObject::disconnect(*conn2);
+      blobSockets.remove(conn.data());
+      return;
+    }
+    if (auto timeout = conn->findChild<QTimer *>("idleTimeout"))
+      timeout->start(45000);
+    while (stream->offset < stream->data.size() &&
+           (conn->bytesToWrite() + conn->encryptedBytesToWrite()) < 256 * 1024) {
+      const qsizetype n = qMin<qsizetype>(128 * 1024, stream->data.size() - stream->offset);
+      const qint64 written = conn->write(stream->data.constData() + stream->offset, n);
+      if (written <= 0) break;
+      stream->offset += written;
+    }
+    if (stream->offset >= stream->data.size()) {
+      stream->finished = true;
+      QObject::disconnect(*conn1);
+      QObject::disconnect(*conn2);
+      stream->data.clear();
+      finishReply(conn, stream->keep);
+    }
+  };
+  *conn1 = connect(socket, &QIODevice::bytesWritten, this, [pump](qint64) { pump(); });
+  *conn2 = connect(socket, &QSslSocket::encryptedBytesWritten, this, [pump](qint64) { pump(); });
+  socket->write(head);
+  pump();
 }
 void SyncManager::reply(QSslSocket *socket, int status,
                         const QVariantMap &value) {
@@ -1641,6 +2139,9 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
            {"name", QHostInfo::localHostName()},
            {"credential", credential},
            {"protocol", 1}});
+    emit pairingChanged();
+    emit devicesChanged();
+    emit conflictsChanged();
     emit changed();
     return;
   }
@@ -1656,18 +2157,44 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
     reply(socket, 401, {{"error", "Device is not paired"}});
     return;
   }
-  s->exec("UPDATE sync_peers SET lastSeen=? WHERE id=?",
-          {QDateTime::currentMSecsSinceEpoch(), peer});
+  touchPeerLastSeen(peer);
   if (maintenance() && (method == "POST" || method == "PUT")) {
     reply(socket, 503, {{"error", "Library maintenance is in progress"}, {"retry", true}}); return;
   }
+  if (path == "/sync/v1/catalog" && method == "GET") {
+    reply(socket, 200, catalog());
+    return;
+  }
+  if (path == "/sync/v1/scoped-pull" && method == "POST") {
+    const auto req = QJsonDocument::fromJson(body);
+    if (!req.isObject()) {
+      reply(socket, 400, {{"error", "Expected a scoped sync request object"}});
+      return;
+    }
+    const auto obj = req.object();
+    QStringList trackIds, collectionIds;
+    for (const auto &v : obj.value("trackIds").toArray()) {
+      if (trackIds.size() >= 50000) break;
+      const auto id = v.toString();
+      if (!id.isEmpty()) trackIds << id;
+    }
+    for (const auto &v : obj.value("collectionIds").toArray()) {
+      if (collectionIds.size() >= 10000) break;
+      const auto id = v.toString();
+      if (!id.isEmpty()) collectionIds << id;
+    }
+    const bool includeLikes = obj.value("includeLikes").toBool(true);
+    handleScopedPull(socket, trackIds, collectionIds, includeLikes);
+    return;
+  }
   if (path == "/sync/v1/changes" && method == "GET") {
-    if (preparing || !s->rows("SELECT key FROM sync_dirty LIMIT 1").isEmpty()) {
+    if (preparing || scopedPreparing || hasNonCounterDirty()) {
       prepare();
       reply(socket, 503,
             {{"error", "Preparing desktop library"}, {"retry", true}});
       return;
     }
+    noteTransferActivity("Syncing library changes…", false);
     QUrlQuery query(url);
     reply(socket, 200, changes(query.queryItemValue("cursor").toLongLong()));
     return;
@@ -1677,17 +2204,20 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
     if (!request.isObject() || !request.object().value("operations").isArray()) {
       reply(socket, 400, {{"error", "Expected a sync operations array"}}); return;
     }
-    exchangeAsync(socket, peer, request.object().value("operations").toArray().toVariantList());
+    const bool scoped = request.object().value("scoped").toBool(false);
+    exchangeAsync(socket, peer, request.object().value("operations").toArray().toVariantList(), scoped);
     return;
   }
   if (path == "/sync/v1/ack" && method == "POST") {
-    s->exec("UPDATE sync_peers SET ack=MAX(ack,?) WHERE id=?",
-            {decode(body).toMap()["cursor"].toLongLong(), peer});
+    const qint64 cursor = decode(body).toMap().value("cursor", 0).toLongLong();
+    if (cursor > 0)
+      s->exec("UPDATE sync_peers SET ack=MAX(ack,?) WHERE id=?", {cursor, peer});
+    finishTransferActivity();
     reply(socket, 200, {{"ok", true}});
     return;
   }
   if (path == "/sync/v1/review" && method == "POST") {
-    if (preparing || !s->rows("SELECT key FROM sync_dirty LIMIT 1").isEmpty()) {
+    if (preparing || scopedPreparing || hasNonCounterDirty()) {
       prepare(); reply(socket,503,{{"error","Preparing desktop library"},{"retry",true}}); return;
     }
     const auto request=decode(body).toMap();
@@ -1701,7 +2231,7 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
     if (phone.isNull() || !phone.isValid() || desktop.isNull() || !desktop.isValid()) changedFields<<"deletion";
     else {
       const auto left=desktop.toMap(),right=phone.toMap();
-      for (const auto &field : {"title","artist","album","albumArtist","genre","year","number","duration","speed","nightcore","volumePercent","sourceUrl","uploader","videoTitle","sourceProvider","sourceItemId","audioHash","artHash"}) {
+      for (const auto &field : {"title","artist","album","albumArtist","genre","year","number","disc","duration","speed","nightcore","volumePercent","sourceUrl","uploader","videoTitle","videoId","sourceProvider","sourceItemId","audioHash","artHash"}) {
         const auto lv = left.value(field), rv = right.value(field);
         bool lvNum = false, rvNum = false;
         const double ln = lv.toDouble(&lvNum), rn = rv.toDouble(&rvNum);
@@ -1718,7 +2248,7 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
          {id,peer,QString("review"),key,QString::fromUtf8(json(desktop)),QString::fromUtf8(json(phone)),current["revision"],QString::fromUtf8(json(changedFields))})) {
       reply(socket,500,{{"error","Could not save the review"}});return;
     }
-    reply(socket,200,{{"conflict",id},{"revision",current["revision"]},{"desktop",desktop}});emit changed();return;
+    reply(socket,200,{{"conflict",id},{"revision",current["revision"]},{"desktop",desktop}});emit conflictsChanged();emit changed();return;
   }
   if (path == "/sync/v1/conflicts" && method == "GET") {
     reply(socket, 200,
@@ -1729,10 +2259,10 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
     return;
   }
   if ((path == "/sync/v1/resolve" || path == "/sync/v1/resolve-batch") && method == "POST") {
-    if (maintenance() || busy()) {
+    if (maintenance() || preparing || scopedPreparing || exchanging || resolving) {
       reply(socket, 503, {{"error", "Another library operation is in progress"}, {"retry", true}}); return;
     }
-    if (!s->rows("SELECT key FROM sync_dirty LIMIT 1").isEmpty()) {
+    if (hasNonCounterDirty()) {
       prepare(); reply(socket, 503, {{"error", "Preparing desktop library"}, {"retry", true}}); return;
     }
     const auto r = decode(body).toMap();
@@ -1751,7 +2281,9 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
     auto result = resolveConflict(id, r["usePhone"].toBool(), r.value("revision", -1).toLongLong(), r["phoneVersion"].toString(), peer);
     result["ok"] = result["status"] == "resolved";
     if (result["status"] == "resolved") emit applied();
-    emit changed(); reply(socket, 200, result); return;
+    emit conflictsChanged();
+    emitStatus(true);
+    reply(socket, 200, result); return;
   }
   if (path == "/sync/v1/presets") {
     auto currentEqState = [&]() -> QVariantMap {
@@ -1827,6 +2359,7 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
       checks.append(std::move(item));
     }
     // stat up to 5000 blob files off the UI thread
+    noteTransferActivity("Checking synced media…", false);
     QPointer<QSslSocket> sock(socket);
     auto *watcher = new QFutureWatcher<QVariantList>(this);
     connect(watcher, &QFutureWatcher<QVariantList>::finished, this, [this, watcher, sock] {
@@ -1835,7 +2368,7 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
       if (closing || !sock || sock->state() != QAbstractSocket::ConnectedState) return;
       reply(sock, 200, {{"missing", missing}});
     });
-    watcher->setFuture(QtConcurrent::run([checks = std::move(checks)] {
+    watcher->setFuture(QtConcurrent::run(&syncPool, [checks = std::move(checks)] {
       QVariantList missing;
       for (const auto &item : checks) {
         bool ok = false;
@@ -1897,6 +2430,7 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
       // bound both file reads and replies waiting for a slow peer, rather than buffering a library in RAM
       blobSockets.insert(socket);
       ++activeBlobReads;
+      noteTransferActivity({}, offset == 0);
       auto watcher = new QFutureWatcher<QVariantMap>(this);
       QPointer<QSslSocket> connection(socket);
       connect(watcher, &QFutureWatcher<QVariantMap>::finished, this,
@@ -1914,11 +2448,12 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
                  QByteArray::number(offset + data.size() - 1) + "/" +
                  QByteArray::number(total) + "\r\n");
       });
-      watcher->setFuture(QtConcurrent::run([fi, offset] {
+      watcher->setFuture(QtConcurrent::run(&syncPool, [fi, offset] {
         QFile file(fi.filePath());
         if (!file.open(QIODevice::ReadOnly) || !file.seek(offset))
           return QVariantMap{{"error", "Cannot open content"}, {"status", 404}};
-        const auto count = qMin(qint64(8 * 1024 * 1024), fi.size() - offset);
+        // read 2 MiB ranges so peak buffer memory and UI-thread TLS streaming stay lightweight
+        const auto count = qMin(qint64(2 * 1024 * 1024), fi.size() - offset);
         const auto data = file.read(count);
         const QFileInfo after(fi.filePath());
         if (data.size() != count || after.size() != fi.size() || after.lastModified() != fi.lastModified())
@@ -1929,43 +2464,73 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
     }
     if (method == "PUT") {
       const auto offset = headers.value("x-offset").toLongLong();
-      const auto filePath =
-          stateDir + "/incoming/" + peer + "-" + hash + ".part";
-      QFile file(filePath);
-      if (!file.open(QIODevice::ReadWrite)) {
-        reply(socket, 400, {{"error", "Cannot stage incoming content"}});
+      const bool complete = headers.value("x-complete") == "1";
+      const QString uploadKey = peer + ":" + hash;
+      if (activeUploads.contains(uploadKey) || activeBlobWrites >= 4) {
+        reply(socket, 503, {{"error", "Desktop upload is busy"}, {"retry", true}});
         return;
       }
-      if (offset != file.size()) {
-        reply(socket, 409, {{"offset", file.size()}});
-        return;
-      }
-      if (!file.seek(offset) || file.write(body) != body.size() ||
-          !file.flush()) {
-        reply(socket, 400,
-              {{"error", "Could not write content; check disk space"}});
-        return;
-      }
-      file.close();
-      if (headers.value("x-complete") == "1")
-        finishUpload(socket, hash, filePath);
-      else
-        reply(socket, 200, {{"offset", offset + body.size()}});
+      activeUploads.insert(uploadKey);
+      ++activeBlobWrites;
+      noteTransferActivity({}, false);
+      const auto stagePath = stateDir + "/incoming/" + peer + "-" + hash + ".part";
+      auto watcher = new QFutureWatcher<QVariantMap>(this);
+      QPointer<QSslSocket> connection(socket);
+      connect(watcher, &QFutureWatcher<QVariantMap>::finished, this,
+              [this, watcher, connection, uploadKey, hash, stagePath, complete] {
+        --activeBlobWrites;
+        const auto result = watcher->result();
+        watcher->deleteLater();
+        if (result.contains("error") || result.contains("conflict")) {
+          activeUploads.remove(uploadKey);
+          if (!connection) return;
+          if (result.contains("conflict"))
+            reply(connection, 409, {{"offset", result["offset"]}});
+          else
+            reply(connection, 400, {{"error", result["error"]}});
+          return;
+        }
+        if (complete) {
+          if (!connection) {
+            activeUploads.remove(uploadKey);
+            return;
+          }
+          finishUpload(connection, uploadKey, hash, stagePath);
+        } else {
+          activeUploads.remove(uploadKey);
+          if (connection) reply(connection, 200, {{"offset", result["offset"]}});
+        }
+      });
+      watcher->setFuture(QtConcurrent::run(&syncPool, [stagePath, offset, body] {
+        QFile file(stagePath);
+        if (!file.open(QIODevice::ReadWrite))
+          return QVariantMap{{"error", "Cannot stage incoming content"}};
+        if (offset != file.size())
+          return QVariantMap{{"conflict", true}, {"offset", file.size()}};
+        if (!file.seek(offset) || file.write(body) != body.size())
+          return QVariantMap{{"error", "Could not write content; check disk space"}};
+        file.close();
+        return QVariantMap{{"offset", offset + body.size()}};
+      }));
       return;
     }
   }
   reply(socket, 404, {{"error", "Unknown endpoint"}});
 }
-void SyncManager::finishUpload(QSslSocket *socket, const QString &hash,
-                               const QString &file) {
+void SyncManager::finishUpload(QSslSocket *socket, const QString &uploadKey,
+                               const QString &hash, const QString &file) {
+  // query both indexed partial paths instead of scanning the entire sync_entities table
   auto reference =
-      s->rows("SELECT entity,key,payload FROM sync_entities WHERE "
-              "payload<>'null' AND (json_extract(payload,'$.audioHash')=? OR "
-              "json_extract(payload,'$.artHash')=?) LIMIT 1",
+      s->rows("SELECT entity,key,payload FROM ("
+              "SELECT entity,key,payload FROM sync_entities WHERE entity='tracks' AND payload<>'null' AND json_extract(payload,'$.audioHash')=? "
+              "UNION ALL "
+              "SELECT entity,key,payload FROM sync_entities WHERE payload<>'null' AND json_extract(payload,'$.artHash')=?"
+              ") LIMIT 1",
               {hash, hash})
           .value(0)
           .toMap();
   if (reference.isEmpty()) {
+    activeUploads.remove(uploadKey);
     reply(socket, 400,
           {{"error", "Content is not referenced by the shared library"}});
     return;
@@ -2000,7 +2565,8 @@ void SyncManager::finishUpload(QSslSocket *socket, const QString &hash,
   QPointer<QSslSocket> connection(socket);
   connect(
       watcher, &QFutureWatcher<QVariantMap>::finished, this,
-      [this, watcher, connection, hash, target, audio, reference] {
+      [this, watcher, connection, uploadKey, hash, target, audio] {
+        activeUploads.remove(uploadKey);
         auto result = watcher->result();
         watcher->deleteLater();
         if (result.contains("error")) {
@@ -2008,43 +2574,39 @@ void SyncManager::finishUpload(QSslSocket *socket, const QString &hash,
             reply(connection, 400, result);
           return;
         }
-        QFileInfo fi(target);
+        const qint64 size = result["size"].toLongLong();
+        const qint64 mtime = result["mtime"].toLongLong();
+        const QString fileId = result["identity"].toString();
+        s->db().transaction();
         s->exec("INSERT INTO sync_blobs VALUES(?,?,?,?,?) ON CONFLICT(hash) DO "
                 "UPDATE SET "
                 "path=excluded.path,size=excluded.size,mtime=excluded.mtime",
-                {hash, target, fi.size(), fi.lastModified().toMSecsSinceEpoch(),
-                 audio ? "audio" : "art"});
-        s->db().transaction();
+                {hash, target, size, mtime, audio ? "audio" : "art"});
         s->exec("UPDATE sync_control SET applying=1 WHERE id=1");
         const auto rows =
-            s->rows("SELECT entity,key,payload FROM sync_entities WHERE "
-                    "json_extract(payload,'$.audioHash')=? OR "
-                    "json_extract(payload,'$.artHash')=?",
+            s->rows("SELECT entity,key,payload FROM sync_entities WHERE entity='tracks' AND payload<>'null' AND json_extract(payload,'$.audioHash')=? "
+                    "UNION "
+                    "SELECT entity,key,payload FROM sync_entities WHERE payload<>'null' AND json_extract(payload,'$.artHash')=?",
                     {hash, hash});
         QString why;
         for (auto v : rows) {
           auto r = v.toMap();
           auto p = decode(r["payload"].toByteArray()).toMap();
           if (audio && r["entity"] == "tracks")
-            s->exec("UPDATE tracks SET path=?,available=0,managed=1 WHERE id=?",
-                    {target, r["key"]});
+            s->exec("UPDATE tracks SET path=?,size=?,mtime=?,identity=?,available=1,deleted=0,managed=1 WHERE id=?",
+                    {target, size, mtime, fileId, r["key"]});
           apply(r["entity"].toString(), r["key"].toString(), p, &why);
-          if (audio && r["entity"] == "tracks")
-            emit fileReceived(target, {{"provider", p["sourceProvider"]},
-                                       {"id", p["sourceItemId"]},
-                                       {"webpage_url", p["sourceUrl"]},
-                                       {"uploader", p["uploader"]},
-                                       {"title", p["videoTitle"]}});
         }
         s->exec("UPDATE sync_control SET applying=0 WHERE id=1");
         s->db().commit();
         if (connection)
           reply(connection, 200,
-                {{"complete", true}, {"hash", hash}, {"offset", fi.size()}});
-        emit applied();
-        emit changed();
+                {{"complete", true}, {"hash", hash}, {"offset", size}});
+        // coalesce UI library refreshes across multi-file transfers instead of rebuilding models per file
+        noteTransferActivity({}, true);
+        scheduleApplied();
       });
-  watcher->setFuture(QtConcurrent::run([file, target, hash] {
+  watcher->setFuture(QtConcurrent::run(&syncPool, [file, target, hash] {
     try {
       if (hashFile(file) != hash) {
         QFile::remove(file);
@@ -2067,7 +2629,11 @@ void SyncManager::finishUpload(QSslSocket *socket, const QString &hash,
       if (!output.commit())
         throw std::runtime_error("Could not publish verified content");
       QFile::remove(file);
-      return QVariantMap{{"ok", true}};
+      const QFileInfo fi(target);
+      return QVariantMap{{"ok", true},
+                         {"size", fi.size()},
+                         {"mtime", fi.lastModified().toMSecsSinceEpoch()},
+                         {"identity", fileIdentity(target)}};
     } catch (const std::exception &e) {
       return QVariantMap{{"error", QString::fromUtf8(e.what())}};
     }
@@ -2183,8 +2749,11 @@ QVariantMap SyncManager::mergeEqState(const QVariantMap &local, const QVariantMa
 }
 void SyncManager::resetLocalState() {
   resolutionResult.clear();
+  lastSeenWritten.clear();
   emit resolutionProgressChanged();
-  emit changed();
+  emit conflictsChanged();
+  emit devicesChanged();
+  emitStatus(true);
 }
 QByteArray SyncManager::discoveryReplyPayload(const QString &deviceId, const QString &name,
                                               quint16 port, const QString &fp) {
@@ -2233,13 +2802,19 @@ void SyncManager::shutdown() {
   if (closing)
     return;
   closing = true;
+  prepareStop->store(true);
   stopDiscovery();
   server.close();
   debounce.stop();
   expiry.stop();
+  appliedTimer.stop();
+  transferIdleTimer.stop();
+  for (auto socket : QSet<QSslSocket *>(sockets))
+    socket->abort();
   worker.waitForFinished();
   for (auto child : findChildren<QFutureWatcher<QVariantMap> *>())
     child->waitForFinished();
-  for (auto socket : QSet<QSslSocket *>(sockets))
-    socket->abort();
+  for (auto child : findChildren<QFutureWatcher<QVariantList> *>())
+    child->waitForFinished();
+  syncPool.waitForDone();
 }

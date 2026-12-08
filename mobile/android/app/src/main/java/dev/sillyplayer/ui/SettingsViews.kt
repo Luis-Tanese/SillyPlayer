@@ -1,5 +1,7 @@
 package dev.sillyplayer.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -107,7 +109,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
     val roots by g.library.roots.collectAsStateWithLifecycle()
     val status by g.library.status.collectAsStateWithLifecycle()
     val backup by g.backup.state.collectAsStateWithLifecycle()
-    val sync by g.sync.state.collectAsStateWithLifecycle()
+    val syncBusy by g.sync.busy.collectAsStateWithLifecycle()
     val resetting by g.resetting.collectAsStateWithLifecycle()
     val trash by g.library.trash.collectAsStateWithLifecycle()
     val playbackError by g.playbackError.collectAsStateWithLifecycle()
@@ -343,7 +345,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                         IconAction(
                             "trash-2",
                             "Move Folder Songs to Trash",
-                            enabled = root.available && !sync.busy && !backup.busy && !resetting,
+                            enabled = root.available && !syncBusy && !backup.busy && !resetting,
                         ) { clearWatchedRoot = root }
                         IconAction("x", "Remove Watched Folder") { g.task { g.library.removeRoot(root.id) } }
                     }
@@ -401,7 +403,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                     SettingsAction(
                         "Clear Folder",
                         "trash-2",
-                        prefs.musicDir.isNotBlank() && !sync.busy && !backup.busy && !copyingMusic && !clearingFolder && !resetting,
+                        prefs.musicDir.isNotBlank() && !syncBusy && !backup.busy && !copyingMusic && !clearingFolder && !resetting,
                         danger = true,
                     ) {
                         clearFolder = true
@@ -541,7 +543,28 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                 if (update.status.isNotBlank()) Hint(update.status)
             }
             SettingsCard("SillyPlayer", "Silly Cat Productions · Version ${dev.sillyplayer.BuildConfig.VERSION_NAME}") {
-                SettingsAction("Third-Party Licenses", "info") { licenses = true }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SettingsAction(tr("settings.about.github"), "external-link") {
+                        runCatching {
+                            g.context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Luis-Tanese/SillyPlayer"))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
+                    }
+                    SettingsAction(tr("settings.about.discord"), "external-link") {
+                        runCatching {
+                            g.context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse("https://discord.gg/Nh6yb6fvrU"))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
+                    }
+                    SettingsAction("Third-Party Licenses", "info") { licenses = true }
+                }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Choice("Developer Mode", prefs.developerMode) { enabled ->
                     g.task { g.prefs.update { it.copy(developerMode = enabled) } }
@@ -773,14 +796,31 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
             }
         }
         if (sync.busy) {
-            Progress(sync.stage, sync.progress)
+            val transferInfo =
+                if (sync.transferred > 0L) {
+                    val mb = sync.transferred / (1024.0 * 1024.0)
+                    " · ${String.format(Locale.US, "%.1f", mb)} MiB"
+                } else ""
+            Progress(sync.stage + transferInfo, sync.progress)
             SettingsAction("Cancel Sync", "x", danger = true) { g.sync.cancel() }
         }
         Hint(sync.message)
         if (resolution.message.isNotBlank() && resolution.message != sync.message) Hint(resolution.message)
     }
     for (peer in peers) {
-        SettingsCard(peer.name, peer.host) {
+        val peerScope = remember(peer.allMedia, peer.selected) {
+            if (peer.allMedia) "Entire library"
+            else {
+                val parsed = dev.sillyplayer.sync.parseSelectedScope(peer.selected)
+                val parts = mutableListOf<String>()
+                if (parsed.collectionIds.isNotEmpty())
+                    parts += "${parsed.collectionIds.size} ${if (parsed.collectionIds.size == 1) "playlist" else "playlists"}"
+                if (parsed.trackIds.isNotEmpty())
+                    parts += "${parsed.trackIds.size} ${if (parsed.trackIds.size == 1) "song" else "songs"}"
+                if (parts.isEmpty()) "No music selected" else parts.joinToString(" · ")
+            }
+        }
+        SettingsCard(peer.name, "${peer.host} · $peerScope") {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -880,21 +920,121 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
 
 @Composable
 private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: () -> Unit) {
-    val tracks by g.library.tracks.collectAsStateWithLifecycle()
-    val collections by g.library.collections.collectAsStateWithLifecycle()
+    val localTracks by g.library.tracks.collectAsStateWithLifecycle()
+    val localCollections by g.library.collections.collectAsStateWithLifecycle()
+    val localMembersByCol by g.library.membersByCollection.collectAsStateWithLifecycle()
     var all by remember { mutableStateOf(peer.allMedia) }
     var selected by remember {
         mutableStateOf(
             runCatching {
-                    JsonCodec.parseToJsonElement(peer.selected)
-                        .jsonArray
-                        .map { it.jsonPrimitive.content }
-                        .toSet()
-                }
-                .getOrDefault(emptySet())
+                JsonCodec.parseToJsonElement(peer.selected)
+                    .jsonArray
+                    .map { it.jsonPrimitive.content }
+                    .toSet()
+            }.getOrDefault(emptySet())
         )
     }
     var query by remember { mutableStateOf("") }
+    var debouncedQuery by remember { mutableStateOf("") }
+    var scopeTab by remember { mutableStateOf("All") }
+    var catalog by remember { mutableStateOf<dev.sillyplayer.sync.RemoteCatalog?>(null) }
+    var loadingCatalog by remember { mutableStateOf(true) }
+    var catalogError by remember { mutableStateOf("") }
+
+    LaunchedEffect(peer.id, peer.host) {
+        loadingCatalog = true
+        catalogError = ""
+        try {
+            catalog = g.sync.fetchCatalog(peer)
+        } catch (e: Exception) {
+            catalogError = e.message ?: "Could not load desktop library"
+        } finally {
+            loadingCatalog = false
+        }
+    }
+    LaunchedEffect(query) {
+        kotlinx.coroutines.delay(140)
+        debouncedQuery = query.trim()
+    }
+
+    data class ScopeItem(
+        val key: String,
+        val title: String,
+        val subtitle: String,
+        val isCollection: Boolean,
+        val sourceTag: String,
+    )
+
+    val mergedItems by produceState<List<ScopeItem>>(
+        emptyList(), localTracks, localCollections, localMembersByCol, catalog, debouncedQuery, scopeTab,
+    ) {
+        value = withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val remote = catalog
+            val localColById = localCollections.associateBy { it.id }
+            val remoteColById = remote?.collections?.associateBy { it.id }.orEmpty()
+            val colIds = LinkedHashSet<String>().apply {
+                addAll(remoteColById.keys)
+                addAll(localColById.keys)
+            }
+            val collectionRows = mutableListOf<ScopeItem>()
+            if (scopeTab == "All" || scopeTab == "Playlists") {
+                for (id in colIds) {
+                    val rc = remoteColById[id]
+                    val lc = localColById[id]
+                    val name = rc?.name ?: lc?.name ?: continue
+                    if (debouncedQuery.isNotBlank() && !name.contains(debouncedQuery, true)) continue
+                    val count = rc?.trackIds?.size ?: localMembersByCol[id]?.size ?: 0
+                    val tag = when {
+                        rc != null && lc != null -> "Both"
+                        rc != null -> "Desktop"
+                        else -> "Phone"
+                    }
+                    collectionRows += ScopeItem(
+                        key = "collection:$id",
+                        title = name,
+                        subtitle = "$count ${if (count == 1) "song" else "songs"} · $tag",
+                        isCollection = true,
+                        sourceTag = tag,
+                    )
+                }
+                collectionRows.sortBy { it.title.lowercase(Locale.ROOT) }
+            }
+
+            val localTrackById = localTracks.associateBy { it.id }
+            val remoteTrackById = remote?.tracks?.associateBy { it.id }.orEmpty()
+            val trackIds = LinkedHashSet<String>().apply {
+                addAll(remoteTrackById.keys)
+                addAll(localTrackById.keys)
+            }
+            val trackRows = mutableListOf<ScopeItem>()
+            if (scopeTab == "All" || scopeTab == "Songs") {
+                for (id in trackIds) {
+                    val rt = remoteTrackById[id]
+                    val lt = localTrackById[id]
+                    val title = rt?.title ?: lt?.title ?: continue
+                    val artist = rt?.artist ?: lt?.artist ?: ""
+                    if (debouncedQuery.isNotBlank() &&
+                        !title.contains(debouncedQuery, true) &&
+                        !artist.contains(debouncedQuery, true)) continue
+                    val tag = when {
+                        rt != null && lt != null && lt.available -> "Both"
+                        rt != null -> "Desktop"
+                        else -> "Phone"
+                    }
+                    trackRows += ScopeItem(
+                        key = "track:$id",
+                        title = title,
+                        subtitle = if (artist.isNotBlank()) "$artist · $tag" else tag,
+                        isCollection = false,
+                        sourceTag = tag,
+                    )
+                }
+            }
+            collectionRows + trackRows
+        }
+    }
+
+    val selectedCount = selected.size
     AppModalDialog(
         onDismissRequest = onDismiss,
         title = tr("sync.musicToSync"),
@@ -920,35 +1060,74 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
             Hint(tr("sync.entireLibraryHint"))
         }
         if (!all) {
-            val filteredCollections =
-                remember(collections, query) {
-                    if (query.isBlank()) collections else collections.filter { it.name.contains(query, true) }
+            if (loadingCatalog) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Hint("Loading ${peer.name} library…")
                 }
-            val filteredTracks =
-                remember(tracks, query) {
-                    if (query.isBlank()) tracks
-                    else tracks.filter { it.title.contains(query, true) || it.artist.contains(query, true) }
+            } else if (catalogError.isNotBlank()) {
+                Hint("Showing phone library only (${catalogError})")
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (tabName in listOf("All", "Playlists", "Songs")) {
+                    FilterChip(
+                        selected = scopeTab == tabName,
+                        onClick = { scopeTab = tabName },
+                        label = { Text(tabName, fontSize = 12.sp) },
+                    )
                 }
-            SearchBarField(query, { query = it }, tr("sync.searchSongsOrPlaylists"))
-            LazyColumn(Modifier.heightIn(max = 320.dp)) {
-                items(
-                    filteredCollections,
-                    key = { "collection:" + it.id },
-                    contentType = { "collection" },
-                ) { c ->
-                    val key = "collection:" + c.id
-                    Choice(c.name, key in selected) {
-                        selected = if (it) selected + key else selected - key
+                Spacer(Modifier.weight(1f))
+                if (selectedCount > 0) {
+                    TextButton(onClick = { selected = emptySet() }) {
+                        Text("Clear ($selectedCount)", fontSize = 12.sp)
                     }
                 }
+            }
+            SearchBarField(query, { query = it }, tr("sync.searchSongsOrPlaylists"))
+            LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                if (!loadingCatalog && mergedItems.isEmpty()) {
+                    item { Hint("No matching playlists or songs") }
+                }
                 items(
-                    filteredTracks,
-                    key = { "track:" + it.id },
-                    contentType = { "track" },
-                ) { t ->
-                    val key = "track:" + t.id
-                    Choice(t.title + " · " + t.artist, key in selected) {
-                        selected = if (it) selected + key else selected - key
+                    mergedItems,
+                    key = { it.key },
+                    contentType = { if (it.isCollection) "collection" else "track" },
+                ) { item ->
+                    val checked = item.key in selected
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable {
+                                selected = if (checked) selected - item.key else selected + item.key
+                            }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = { on ->
+                                selected = if (on) selected + item.key else selected - item.key
+                            },
+                        )
+                        Glyph(
+                            if (item.isCollection) "list-music" else "music-2",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                            Text(
+                                item.subtitle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
@@ -959,11 +1138,13 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
 @Composable
 fun SyncReviewPrompt(g: Graph) {
     val conflicts by g.sync.conflicts.collectAsStateWithLifecycle()
-    val sync by g.sync.state.collectAsStateWithLifecycle()
+    val syncBusy by g.sync.busy.collectAsStateWithLifecycle()
+    val resolvingChoices by g.sync.resolvingChoices.collectAsStateWithLifecycle()
     val deferred = remember { mutableStateListOf<String>() }
     val songGroups = remember(conflicts) { conflicts.filter { it.entity == "tracks" }.groupBy { it.peer } }
     val conflict = conflicts.firstOrNull { it.id !in deferred }
-    if (sync.busy && sync.stage.startsWith("Applying song choices")) {
+    if (resolvingChoices) {
+        val sync by g.sync.state.collectAsStateWithLifecycle()
         AppModalDialog(
             onDismissRequest = {},
             title = tr("sync.applyingChoices"),
@@ -974,7 +1155,7 @@ fun SyncReviewPrompt(g: Graph) {
             ModalSectionCard { Progress(sync.stage, sync.progress) }
         }
     }
-    if (conflict != null && !sync.busy) {
+    if (conflict != null && !syncBusy) {
         val sameDesktopSongs = songGroups[conflict.peer].orEmpty()
         var bulk by remember(conflict.id, conflict.revision) { mutableStateOf<List<SyncConflict>?>(null) }
         var applying by remember(conflict.id, conflict.revision) { mutableStateOf(false) }
@@ -1004,17 +1185,17 @@ fun SyncReviewPrompt(g: Graph) {
             actions = {
                 TextButton(
                     onClick = { deferred.add(conflict.id) },
-                    enabled = !sync.busy && !applying,
+                    enabled = !syncBusy && !applying,
                 ) {
                     Text(tr("common.later"), maxLines = 1)
                 }
                 ModalTonalButton(
                     "${tr("sync.conflict.keepPhone")}$countSuffix",
-                    enabled = !sync.busy && !applying,
+                    enabled = !syncBusy && !applying,
                 ) { choose(true) }
                 ModalPrimaryButton(
                     "${tr("sync.conflict.keepDesktop")}$countSuffix",
-                    enabled = !sync.busy && !applying,
+                    enabled = !syncBusy && !applying,
                 ) { choose(false) }
             },
         ) {
@@ -1030,7 +1211,7 @@ fun SyncReviewPrompt(g: Graph) {
                     g,
                     conflict,
                     sameDesktopSongs,
-                    syncBusy = sync.busy || applying,
+                    syncBusy = syncBusy || applying,
                     trackById = trackById,
                     memberById = memberById,
                     collectionById = collectionById,
@@ -1589,14 +1770,14 @@ private fun LicensesDialog(g: Graph, onDismiss: () -> Unit) {
 @Composable
 private fun DeveloperSettings(g: Graph) {
     val resetting by g.resetting.collectAsStateWithLifecycle()
-    val sync by g.sync.state.collectAsStateWithLifecycle()
+    val syncBusy by g.sync.busy.collectAsStateWithLifecycle()
     val backup by g.backup.state.collectAsStateWithLifecycle()
     var confirming by remember { mutableStateOf(false) }
     var text by remember { mutableStateOf("") }
     var removeFiles by remember { mutableStateOf(false) }
     Section(tr("settings.about.devTools"))
     Hint(tr("settings.about.resetPhoneDesc"))
-    SettingsAction(tr("settings.about.resetPhone"), "trash-2", !resetting && !sync.busy && !backup.busy, danger = true) {
+    SettingsAction(tr("settings.about.resetPhone"), "trash-2", !resetting && !syncBusy && !backup.busy, danger = true) {
         text = ""
         removeFiles = false
         confirming = true

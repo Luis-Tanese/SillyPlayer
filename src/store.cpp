@@ -234,6 +234,15 @@ Store::Store(const QString &path) {
   }
   orderOk=exec("INSERT OR IGNORE INTO sync_dirty(entity,key) SELECT 'orders',id FROM collections WHERE NOT EXISTS(SELECT 1 FROM sync_entities e WHERE e.entity='orders' AND e.key=collections.id)")&&orderOk;
   if(!orderOk||!m_db.commit()){m_db.rollback();throw std::runtime_error("Cannot initialize collection order journal");}
+  // keep the track update trigger aware of file replacement and disc/videoId metadata changes
+  const QString trackTriggerSql = rows("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='sync_tracks_UPDATE'").value(0).toMap()["sql"].toString();
+  if (!trackTriggerSql.contains("mtime")) {
+    if (m_db.transaction()) {
+      const bool ok = exec("DROP TRIGGER IF EXISTS sync_tracks_UPDATE") &&
+        exec("CREATE TRIGGER sync_tracks_UPDATE AFTER UPDATE OF path,title,artist,album,albumArtist,genre,year,number,disc,duration,art,mtime,size,speed,nightcore,volumePercent,sourceUrl,uploader,videoTitle,videoId,sourceProvider,sourceItemId,deleted,mergedInto ON tracks WHEN (SELECT applying FROM sync_control WHERE id=1)=0 BEGIN INSERT INTO sync_dirty(entity,key,generation) VALUES('tracks',NEW.id,1) ON CONFLICT(entity,key) DO UPDATE SET generation=generation+1; END");
+      if (!ok || !m_db.commit()) m_db.rollback();
+    }
+  }
   exec("UPDATE sync_control SET applying=0 WHERE id=1");
   if(setting("libraryIdentity").toString().isEmpty())
     setSetting("libraryIdentity",QUuid::createUuid().toString(QUuid::WithoutBraces));

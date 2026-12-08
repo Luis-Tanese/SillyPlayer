@@ -28,8 +28,19 @@ Download the latest release for your platform from the [GitHub Releases](https:/
 
 ### Linux (x86_64)
 
-1. Download `SillyPlayer-<version>-linux-x86_64.tar.xz`.
-2. Extract the archive and run the bundled installer:
+- **Debian / Ubuntu / Linux Mint / Pop!_OS:** download `SillyPlayer-<version>-linux-amd64.deb` and install it with:
+
+```bash
+sudo apt install ./SillyPlayer-<version>-linux-amd64.deb
+```
+
+- **Arch Linux / EndeavourOS / CachyOS / Manjaro:** download `SillyPlayer-<version>-linux-x86_64.pkg.tar.zst` and install it with:
+
+```bash
+sudo pacman -U SillyPlayer-<version>-linux-x86_64.pkg.tar.zst
+```
+
+- **Other Linux distros / portable install:** download `SillyPlayer-<version>-linux-x86_64.tar.xz`, extract it, and run `./install.sh` (or `./sillyplayer` directly):
 
 ```bash
 tar -xf SillyPlayer-<version>-linux-x86_64.tar.xz
@@ -37,10 +48,9 @@ cd SillyPlayer-<version>-linux-x86_64
 ./install.sh
 ```
 
-This installs SillyPlayer to `~/.local/opt/sillyplayer`, adds the `sillyplayer` command to `~/.local/bin`, and creates an application menu launcher.
-
-> **Updating:** Exit SillyPlayer first, then run `./install.sh` from the new release folder. Your library, playlists, and settings are saved.  
-> **Uninstalling:** Run `~/.local/opt/sillyplayer/uninstall.sh`.
+> **Migrating from `./install.sh`:** Installing the `.deb` or `.pkg.tar.zst` package automatically cleans up older `~/.local/opt/sillyplayer` installs while preserving your library, playlists, and settings.  
+> **Updating `.tar.xz`:** Exit SillyPlayer first, then run `./install.sh` from the new release folder.  
+> **Uninstalling `.tar.xz`:** Run `~/.local/opt/sillyplayer/uninstall.sh`.
 
 ### Windows (x86_64)
 

@@ -19,10 +19,10 @@ private const val SYNC_REQUEST_BYTES = 8 * 1024 * 1024
 internal data class SyncBatch(val entries: List<Outbox>, val body: JsonObject)
 
 // the target is soft for a single large playlist order so the protocol ceiling is hard (bricked up even)
-internal fun nextSyncBatch(pending: List<Outbox>): SyncBatch {
+internal fun nextSyncBatch(pending: List<Outbox>, scoped: Boolean = false): SyncBatch {
     val entries = ArrayList<Outbox>(minOf(pending.size, SYNC_BATCH_OPERATIONS))
     val operations = ArrayList<JsonElement>(entries.size)
-    var bytes = "{\"operations\":[]}".toByteArray().size
+    var bytes = "{\"operations\":[],\"scoped\":true}".toByteArray().size
     for (entry in pending) {
         if (entries.size == SYNC_BATCH_OPERATIONS) break
         val wire = buildJsonObject {
@@ -42,7 +42,13 @@ internal fun nextSyncBatch(pending: List<Outbox>): SyncBatch {
         operations += wire
         bytes = next
     }
-    return SyncBatch(entries, buildJsonObject { put("operations", JsonArray(operations)) })
+    return SyncBatch(
+        entries,
+        buildJsonObject {
+            put("operations", JsonArray(operations))
+            if (scoped) put("scoped", true)
+        },
+    )
 }
 
 internal class SyncHttpException(val status: Int, message: String) : IOException(message)

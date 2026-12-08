@@ -119,9 +119,12 @@ class LibraryRepository(private val g: Graph) {
                             android.os.Handler(android.os.Looper.getMainLooper())
                         ) {
                         private fun isRecoveryWriteEvent(uri: Uri?): Boolean {
-                            if (recovery.saving.value) return true
+                            if (recovery.saving.value || g.sync.isSyncing()) return true
                             val completedAt = recovery.lastWriteCompletedAt
                             if (completedAt > 0L && android.os.SystemClock.elapsedRealtime() - completedAt in 0L..3000L)
+                                return true
+                            val syncDoneAt = g.sync.lastSyncCompletedAt
+                            if (syncDoneAt > 0L && android.os.SystemClock.elapsedRealtime() - syncDoneAt in 0L..3000L)
                                 return true
                             return uri?.toString()?.contains(".sillyplayer-library-") == true
                         }
@@ -216,6 +219,10 @@ class LibraryRepository(private val g: Graph) {
 
     suspend fun reconcile(force: Boolean = false) {
         if (g.resetting.value) return
+        if (!force && g.sync.isSyncing()) {
+            scanPending.set(true)
+            return
+        }
         if (!scanning.compareAndSet(false, true)) {
             scanPending.set(true)
             return
@@ -607,13 +614,17 @@ class LibraryRepository(private val g: Graph) {
     }
 
     suspend fun journal(entity: String, key: String, payload: JsonElement?) {
-        for (peer in g.dao.peers().map { it.id }.ifEmpty { listOf("") }) {
-            val pending = g.dao.pending(peer, entity, key)
-            val base = pending?.base ?: g.dao.replica(peer, entity, key)?.revision ?: 0
-            g.dao.deletePending(peer, entity, key)
+        val peers = g.dao.peers()
+        if (peers.isEmpty()) return
+        for (peer in peers) {
+            // selective peers only push mutations for tracks/collections inside their scope or already replicated
+            if (!peer.allMedia && !isEntityInPeerScope(peer, entity, key, payload)) continue
+            val pending = g.dao.pending(peer.id, entity, key)
+            val base = pending?.base ?: g.dao.replica(peer.id, entity, key)?.revision ?: 0
+            g.dao.deletePending(peer.id, entity, key)
             g.dao.putOutbox(
                 Outbox(
-                    peer = peer,
+                    peer = peer.id,
                     entity = entity,
                     key = key,
                     base = base,
@@ -624,6 +635,32 @@ class LibraryRepository(private val g: Graph) {
                             ?.toString(),
                 )
             )
+        }
+    }
+
+    private suspend fun isEntityInPeerScope(
+        peer: Peer,
+        entity: String,
+        key: String,
+        payload: JsonElement?,
+    ): Boolean {
+        if (g.dao.replica(peer.id, entity, key) != null) return true
+        val scope = dev.sillyplayer.sync.parseSelectedScope(peer.selected)
+        return when (entity) {
+            "tracks", "likes" -> key in scope.trackIds ||
+                g.dao.membersForTrack(key).any { it.collection in scope.collectionIds }
+            "collections", "orders" -> key in scope.collectionIds
+            "members" -> {
+                val col = (payload as? JsonObject)?.get("collection")?.jsonPrimitive?.contentOrNull
+                    ?: g.dao.member(key)?.collection
+                col != null && col in scope.collectionIds
+            }
+            "counters", "plays" -> {
+                val trackId = (payload as? JsonObject)?.get("track")?.jsonPrimitive?.contentOrNull.orEmpty()
+                trackId.isNotBlank() && (trackId in scope.trackIds ||
+                    g.dao.membersForTrack(trackId).any { it.collection in scope.collectionIds })
+            }
+            else -> false
         }
     }
 
@@ -1194,12 +1231,44 @@ class LibraryRepository(private val g: Graph) {
         }
     }
 
+    data class DocumentMeta(val name: String, val size: Long, val modified: Long)
+
+    fun documentMeta(uri: String): DocumentMeta {
+        var name = Uri.parse(uri).lastPathSegment ?: "Audio"
+        var size = 0L
+        var modified = 0L
+        if (uri.startsWith("content:")) {
+            runCatching {
+                g.context.contentResolver.query(Uri.parse(uri), null, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            .takeIf { it >= 0 }
+                            ?.let { name = c.getString(it) ?: name }
+                        c.getColumnIndex(OpenableColumns.SIZE)
+                            .takeIf { it >= 0 }
+                            ?.let { size = c.getLong(it) }
+                        c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                            .takeIf { it >= 0 }
+                            ?.let { modified = c.getLong(it) }
+                    }
+                }
+            }
+        } else {
+            val f = File(Uri.parse(uri).path ?: uri)
+            name = f.name
+            size = f.length()
+            modified = f.lastModified()
+        }
+        return DocumentMeta(name, size, modified)
+    }
+
     suspend fun publish(
         file: File,
         name: String,
         mime: String,
         folder: String = g.prefs.state.value.musicDir,
         created: (String) -> Unit = {},
+        expectedHash: String? = null,
     ): String {
         val target = destination(name, mime, folder)
         try {
@@ -1208,8 +1277,14 @@ class LibraryRepository(private val g: Graph) {
                 g.output(target.uri.toString()).use { out ->
                     file.inputStream().use { it.copyAndSha256(out) }
                 }
-            require(g.input(target.uri.toString()).use { it.sha256() } == sourceHash) {
-                "Published file failed checksum verification"
+            if (expectedHash != null) {
+                require(sourceHash == expectedHash && target.length() == file.length()) {
+                    "Published file failed checksum verification"
+                }
+            } else {
+                require(g.input(target.uri.toString()).use { it.sha256() } == sourceHash) {
+                    "Published file failed checksum verification"
+                }
             }
             return target.uri.toString()
         } catch (e: Exception) {

@@ -942,6 +942,25 @@ Item {
                         }
                     }
                     Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.separator }
+                    Flow {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        FlatButton {
+                            objectName: "aboutGithubLink"
+                            text: Theme.t("settings.about.github")
+                            glyph: "external-link"
+                            outlined: true
+                            onClicked: Qt.openUrlExternally("https://github.com/Luis-Tanese/SillyPlayer")
+                        }
+                        FlatButton {
+                            objectName: "aboutDiscordLink"
+                            text: Theme.t("settings.about.discord")
+                            glyph: "external-link"
+                            outlined: true
+                            onClicked: Qt.openUrlExternally("https://discord.gg/Nh6yb6fvrU")
+                        }
+                    }
+                    Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.separator }
                     AppCheck {
                         objectName: "developerModeEnabled"
                         text: Theme.t("settings.about.developerMode")

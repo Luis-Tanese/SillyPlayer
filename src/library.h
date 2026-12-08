@@ -6,6 +6,7 @@
 #include <QTimer>
 #include <QHash>
 #include <atomic>
+#include <functional>
 #include <memory>
 
 class Library : public QObject {
@@ -43,6 +44,8 @@ public:
   bool inMaintenance() const { return maintenance; }
   bool beginMaintenance();
   void endMaintenance();
+  void setSyncBusyGuard(std::function<bool()> guard) { syncBusyGuard = std::move(guard); }
+  void resumeDeferredScan();
   void importFile(const QString &path, const QVariantMap &source = {});
   Q_INVOKABLE void editTags(const QString &id, const QVariantMap &tags);
   Q_INVOKABLE bool editTagsBatch(const QStringList &ids, const QVariantMap &tags);
@@ -68,6 +71,7 @@ private:
   mutable quint64 tracksSerial=0,tracksCatalogueSerial=0,foldersSerial=0;
   bool m_busy = false, pending = false, m_trashing = false;
   bool maintenance=false;
+  std::function<bool()> syncBusyGuard;
   std::shared_ptr<std::atomic_bool> stopFlag = std::make_shared<std::atomic_bool>(false);
   QList<QPair<QString,QVariantMap>> deferredImports;
   QFutureWatcher<QVariantMap> trashWorker;

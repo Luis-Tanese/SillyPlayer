@@ -551,6 +551,8 @@
   "settings.backup.createBackup": "Create Backup",
   "settings.backup.mergeLibrary": "Merge Library",
   "settings.about.version": "Version {version}",
+  "settings.about.github": "GitHub",
+  "settings.about.discord": "Discord",
   "settings.about.developerMode": "Developer Mode",
   "settings.about.exit": "Exit SillyPlayer",
   "settings.about.thirdParty": "Third-Party Software",

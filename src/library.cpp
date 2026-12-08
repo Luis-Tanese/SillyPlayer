@@ -436,8 +436,16 @@ void Library::removeFolder(const QString &id) {
   rescan();
 }
 void Library::rescan() { startScan(true); }
+void Library::resumeDeferredScan() {
+  if (!pending || m_busy || m_trashing || maintenance) return;
+  if (syncBusyGuard && syncBusyGuard()) return;
+  const bool force = pendingForce;
+  pending = false;
+  pendingForce = false;
+  startScan(force);
+}
 void Library::startScan(bool force) {
-  if (m_busy || m_trashing || maintenance) {
+  if (m_busy || m_trashing || maintenance || (!force && syncBusyGuard && syncBusyGuard())) {
     pending = true;
     pendingForce |= force;
     return;
@@ -652,7 +660,7 @@ bool Library::applyTrack(const QVariantMap &data, const QString &root,
       if (!saved.isEmpty()) value=saved;
       else if (!metaArtist.isEmpty()) value=metaArtist;
     }
-    if (f=="art" && data.contains("fallbackTitle") && value.toString().isEmpty()) value=previous.value("art",value);
+    if (f=="art" && value.toString().isEmpty() && (data.contains("fallbackTitle") || previous.value("art").toString().contains("/sync/art/"))) value=previous.value("art",value);
     if(previous.value(f)!=value)metadataChanged=true;
     set << f + "=?";
     args << value;

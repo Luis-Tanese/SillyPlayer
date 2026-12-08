@@ -145,19 +145,21 @@ fun MusicScreen(
         }
     }
     val showingSongs = tab == "Songs" || collectionId.isNotBlank()
+    // avoid depending on both tracks and trackById so each sync DB flush triggers one sort instead of two
     val orderedState by produceState<Pair<String, List<SongRow>>>(
-        "" to emptyList(), showingSongs, tracks, trackById, membersByCollection, likes, recent, collectionId, sort, sortAsc, playlistSort, playlistSortAsc,
+        "" to emptyList(), showingSongs, tracks, membersByCollection, likes, recent, collectionId, sort, sortAsc, playlistSort, playlistSortAsc,
     ) {
         if (!showingSongs) {
             return@produceState
         }
         value = withContext(Dispatchers.Default) {
+            val byId = if (collectionId == "recent" || (collectionId.isNotBlank() && collectionId != "liked")) tracks.associateBy { it.id } else emptyMap()
             val values: List<SongRow> =
                 when {
                     collectionId == "liked" ->
                         tracks.filter { it.id in likes }.map { SongRow(it.id, it) }
                     collectionId == "recent" ->
-                        recent.mapNotNull { trackById[it]?.let { t -> SongRow(t.id, t) } }
+                        recent.mapNotNull { byId[it]?.let { t -> SongRow(t.id, t) } }
                     collectionId.startsWith("artist:") -> {
                         val targetArtist = collectionId.removePrefix("artist:")
                         tracks
@@ -177,7 +179,7 @@ fun MusicScreen(
                     }
                     collectionId.isNotBlank() ->
                         (membersByCollection[collectionId] ?: emptyList())
-                            .mapNotNull { m -> trackById[m.track]?.let { SongRow(m.id, it, m) } }
+                            .mapNotNull { m -> byId[m.track]?.let { SongRow(m.id, it, m) } }
                     else -> tracks.map { SongRow(it.id, it) }
                 }
             val ordered =

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Bundle the build and its ELF/QML dependencies, then create a max-compressed .tar.xz."""
+import gzip
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from extractor_bundle import QUICKJS, YT_DLP, install_extractor
 
 root = Path(__file__).resolve().parent.parent
@@ -31,17 +33,9 @@ media = root / ".deps/media"
 env = dict(os.environ, LD_LIBRARY_PATH=str(media / "lib")+":"+str(qtlib))
 copied = set()
 origins = {}
-# OS C library/loader, host graphics drivers, and standard ABI-stable Linux desktop/audio/TLS baseline libs
-# stay unbundled so Linux shares clean code pages across processes (saves ~25-30 MiB PSS and avoids
-# loading duplicate libcrypto/libssl alongside host audio/X11 plugins).
-system = re.compile(
-    r"^(ld-linux|lib(c|m|pthread|dl|rt|resolv|util|nss_.*|anl|stdc\+\+|gcc_s|z|expat)\.so"
-    r"|lib(GL|EGL|GLX|GLdispatch|OpenGL|drm).*"
-    r"|lib(X11|Xau|Xdmcp|xcb)\.so"
-    r"|lib(glib-2\.0|gobject-2\.0|gio-2\.0|gmodule-2\.0|dbus-1)\.so"
-    r"|lib(fontconfig|freetype|harfbuzz|sqlite3|pipewire-0\.3|asound)\.so"
-    r"|lib(crypto|ssl)\.so\.3)"
-)
+# keep all desktop, audio, tls, and c++ runtime libs self-contained so rolling and older distros never hit symbol mismatches
+# only the os c library/loader and host graphics drivers come from the host
+system = re.compile(r"^(ld-linux|lib(c|m|pthread|dl|rt|resolv|util|nss_.*|anl)\.so|lib(GL|EGL|GLX|GLdispatch|OpenGL|drm).*)")
 
 def elf(path):
     try:
@@ -135,6 +129,26 @@ for required in ("ipod", "mp3", "ogg"):
 demuxers = subprocess.run([str(output / "bin/ffmpeg"), "-hide_banner", "-demuxers"], env=packaged_env, text=True, capture_output=True, check=True).stdout.split()
 if "ffmetadata" not in demuxers:
     raise SystemExit("Bundled FFmpeg is missing chapter metadata demuxing (ffmetadata)")
+# verify no unbundled host library gets hijacked by a bundled sub-dependency in lib/
+bundled_names = {p.name for p in (output / "lib").iterdir() if p.is_file()}
+host_paths = set()
+for target_bin in [output / "bin/sillyplayer", *(output / "plugins").rglob("*.so")]:
+    ldd_out = subprocess.run(["ldd", str(target_bin)], env=packaged_env, text=True, capture_output=True, check=True).stdout
+    if "not found" in ldd_out:
+        raise SystemExit(f"Missing packaged dependency for {target_bin}:\n{ldd_out}")
+    for line in ldd_out.splitlines():
+        m = re.search(r"\s*(\S+) => (/\S+)", line)
+        if m and m.group(1) not in bundled_names:
+            host_paths.add(m.group(2))
+for host_lib in sorted(host_paths):
+    needed = re.findall(
+        r"\(NEEDED\)\s+Shared library: \[(.+?)\]",
+        subprocess.run(["readelf", "-d", host_lib], text=True, capture_output=True, check=True).stdout,
+    )
+    allowed_bridge = {"libX11.so.6"} if Path(host_lib).name.startswith("libGLX.so") else set()
+    hijacked = [n for n in needed if n in bundled_names and n not in allowed_bridge]
+    if hijacked:
+        raise SystemExit(f"Host library {host_lib} would load bundled sub-dependencies: {', '.join(hijacked)}")
 (output / "sillyplayer").write_text('''#!/bin/sh
 set -eu
 APP_DIR=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
@@ -228,5 +242,193 @@ with open(archive, "wb") as out_fh:
 digest = hashlib.sha256(archive.read_bytes()).hexdigest()
 (sha_dir / (archive.name + ".sha256")).write_text(digest + "  " + archive.name + "\n")
 print(f"TAR.XZ: {archive.stat().st_size / 1048576:.1f} MiB")
-print(f"Installed: {sum(f.stat().st_size for f in output.rglob('*') if f.is_file()) / 1048576:.1f} MiB")
+
+desktop_entry = (
+    "[Desktop Entry]\n"
+    "Type=Application\n"
+    "Name=SillyPlayer\n"
+    "Comment=Fast, local-first music player\n"
+    "Exec=/usr/bin/sillyplayer %U\n"
+    "Icon=sillyplayer\n"
+    "Categories=AudioVideo;Audio;Player;\n"
+    "Terminal=false\n"
+    "StartupWMClass=SillyPlayer\n"
+)
+
+# shared helper that cleans up older ./install.sh per-user installs without touching user library data or portable bin/data
+migration_snippet = '''
+cleanup_legacy_user_install() {
+  user_name="${SUDO_USER:-${DOAS_USER:-}}"
+  [ -n "$user_name" ] && [ "$user_name" != "root" ] || return 0
+  user_home="$(getent passwd "$user_name" 2>/dev/null | cut -d: -f6 || true)"
+  [ -n "$user_home" ] && [ -d "$user_home" ] || return 0
+  old_root="$user_home/.local"
+  old_app="$old_root/opt/sillyplayer"
+  [ -d "$old_app" ] || [ -L "$old_root/bin/sillyplayer" ] || return 0
+  if [ -d "$old_app/bin/data" ]; then
+    echo "SillyPlayer: kept portable data in $old_app/bin/data; remove it manually if migrated." >&2
+    return 0
+  fi
+  if [ -f "$old_app/bin/data/instance.lock" ]; then
+    return 0
+  fi
+  # remove user-local launcher and desktop file so the system package takes over cleanly
+  if [ -L "$old_root/bin/sillyplayer" ]; then
+    case "$(readlink "$old_root/bin/sillyplayer" 2>/dev/null || true)" in
+      *"/.local/opt/sillyplayer/"*) rm -f "$old_root/bin/sillyplayer" || true ;;
+    esac
+  fi
+  if [ -f "$old_root/share/applications/sillyplayer.desktop" ] && grep -q "/.local/opt/sillyplayer/" "$old_root/share/applications/sillyplayer.desktop" 2>/dev/null; then
+    rm -f "$old_root/share/applications/sillyplayer.desktop" || true
+  fi
+  rm -f "$old_root/share/icons/hicolor/512x512/apps/sillyplayer.png" "$old_root/share/icons/hicolor/256x256/apps/sillyplayer.png" || true
+  if [ -d "$old_app" ] && ! pgrep -f "$old_app/bin/sillyplayer" >/dev/null 2>&1; then
+    rm -rf "$old_app" || true
+    for stale in "$old_root/opt"/.sillyplayer-stage.*; do
+      [ -d "$stale" ] && rm -rf "$stale" || true
+    done
+  fi
+}
+refresh_desktop_caches() {
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+  fi
+}
+'''.strip()
+
+def populate_system_root(stage_root: Path):
+    if stage_root.exists():
+        shutil.rmtree(stage_root)
+    opt_dir = stage_root / "opt/sillyplayer"
+    shutil.copytree(output, opt_dir, symlinks=True)
+    for unused in ("install.sh", "uninstall.sh"):
+        p = opt_dir / unused
+        if p.exists():
+            p.unlink()
+    (stage_root / "usr/bin").mkdir(parents=True, exist_ok=True)
+    os.symlink("/opt/sillyplayer/sillyplayer", stage_root / "usr/bin/sillyplayer")
+    apps_dir = stage_root / "usr/share/applications"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    (apps_dir / "sillyplayer.desktop").write_text(desktop_entry)
+    icon_dir = stage_root / "usr/share/icons/hicolor/512x512/apps"
+    icon_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(root / "assets/sillyplayer.png", icon_dir / "sillyplayer.png")
+
+installed_bytes = sum(f.stat().st_size for f in output.rglob("*") if f.is_file())
+installed_kib = max(1, (installed_bytes + 1023) // 1024)
+
+# build native Debian/Ubuntu/Mint .deb package
+if shutil.which("dpkg-deb"):
+    deb_stage = root / "build/release/linux/deb-stage"
+    populate_system_root(deb_stage)
+    debian_dir = deb_stage / "DEBIAN"
+    debian_dir.mkdir(parents=True, exist_ok=True)
+    (debian_dir / "control").write_text(
+        f"Package: sillyplayer\n"
+        f"Version: {version}\n"
+        f"Section: sound\n"
+        f"Priority: optional\n"
+        f"Architecture: amd64\n"
+        f"Installed-Size: {installed_kib}\n"
+        f"Maintainer: Luis Tanese <https://github.com/Luis-Tanese/SillyPlayer>\n"
+        f"Homepage: https://github.com/Luis-Tanese/SillyPlayer\n"
+        f"Depends: libc6 (>= 2.38), libgl1\n"
+        f"Description: Fast, local-first music player\n"
+        f" SillyPlayer is a fast, local-first music player with playlists,\n"
+        f" equalizer, online browsing/downloads, and local Wi-Fi phone sync.\n"
+    )
+    postinst = debian_dir / "postinst"
+    postinst.write_text("#!/bin/sh\nset -e\n" + migration_snippet + "\ncleanup_legacy_user_install\nrefresh_desktop_caches\n")
+    postinst.chmod(0o755)
+    postrm = debian_dir / "postrm"
+    postrm.write_text("#!/bin/sh\nset -e\n" + migration_snippet + "\nrefresh_desktop_caches\n")
+    postrm.chmod(0o755)
+    deb_path = release_dir / f"SillyPlayer-{version}-linux-amd64.deb"
+    subprocess.run(
+        ["dpkg-deb", "--root-owner-group", "-Zxz", "-z9", "--build", str(deb_stage), str(deb_path)],
+        check=True,
+    )
+    deb_digest = hashlib.sha256(deb_path.read_bytes()).hexdigest()
+    (sha_dir / (deb_path.name + ".sha256")).write_text(deb_digest + "  " + deb_path.name + "\n")
+    print(f"DEB: {deb_path.stat().st_size / 1048576:.1f} MiB")
+    print(deb_path)
+
+# build native Arch Linux .pkg.tar.zst package
+if shutil.which("zstd"):
+    arch_stage = root / "build/release/linux/arch-stage"
+    populate_system_root(arch_stage)
+    builddate = int(time.time())
+    stage_bytes = sum(f.stat().st_size for f in arch_stage.rglob("*") if f.is_file() and not f.is_symlink())
+    (arch_stage / ".PKGINFO").write_text(
+        f"pkgname = sillyplayer\n"
+        f"pkgbase = sillyplayer\n"
+        f"pkgver = {version}-1\n"
+        f"pkgdesc = Fast, local-first music player\n"
+        f"url = https://github.com/Luis-Tanese/SillyPlayer\n"
+        f"builddate = {builddate}\n"
+        f"packager = Luis Tanese <https://github.com/Luis-Tanese/SillyPlayer>\n"
+        f"size = {stage_bytes}\n"
+        f"arch = x86_64\n"
+        f"license = GPL-3.0-or-later\n"
+        f"depend = glibc\n"
+        f"depend = libglvnd\n"
+    )
+    (arch_stage / ".INSTALL").write_text(
+        migration_snippet + "\n"
+        "post_install() {\n  cleanup_legacy_user_install\n  refresh_desktop_caches\n}\n"
+        "post_upgrade() {\n  cleanup_legacy_user_install\n  refresh_desktop_caches\n}\n"
+        "post_remove() {\n  refresh_desktop_caches\n}\n"
+    )
+    # generate a valid gzipped pacman .MTREE manifest so pacman -Qkk verifies every file
+    def mtree_escape(rel: str) -> str:
+        return rel.replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011")
+
+    mtree_lines = [
+        "#mtree",
+        "/set type=file uid=0 gid=0 mode=644",
+    ]
+    all_entries = sorted(arch_stage.rglob("*"), key=lambda p: p.relative_to(arch_stage).as_posix())
+    for entry in all_entries:
+        rel = "./" + entry.relative_to(arch_stage).as_posix()
+        st = entry.lstat()
+        mtime = f"{int(st.st_mtime)}.0"
+        if entry.is_symlink():
+            target = mtree_escape(os.readlink(entry))
+            mtree_lines.append(f"{mtree_escape(rel)} time={mtime} mode=777 type=link link={target}")
+        elif entry.is_dir():
+            mode = oct(st.st_mode & 0o777)[2:]
+            mtree_lines.append(f"{mtree_escape(rel)} time={mtime} mode={mode} type=dir")
+        else:
+            mode = oct(st.st_mode & 0o777)[2:]
+            data = entry.read_bytes()
+            sha = hashlib.sha256(data).hexdigest()
+            md5 = hashlib.md5(data).hexdigest()
+            mtree_lines.append(
+                f"{mtree_escape(rel)} time={mtime} mode={mode} size={len(data)} md5digest={md5} sha256digest={sha}"
+            )
+    (arch_stage / ".MTREE").write_bytes(gzip.compress(("\n".join(mtree_lines) + "\n").encode("utf-8")))
+    pkg_path = release_dir / f"SillyPlayer-{version}-linux-x86_64.pkg.tar.zst"
+    top_entries = [".PKGINFO", ".MTREE", ".INSTALL", "opt", "usr"]
+    tar_proc = subprocess.Popen(
+        ["tar", "--format=posix", "--owner=0", "--group=0", "--sort=name", "-cf", "-", "-C", str(arch_stage), *top_entries],
+        stdout=subprocess.PIPE,
+    )
+    zstd_proc = subprocess.Popen(
+        ["zstd", "-19", "-T0", "-q", "-f", "-o", str(pkg_path)],
+        stdin=tar_proc.stdout,
+    )
+    tar_proc.stdout.close()
+    zstd_rc = zstd_proc.wait()
+    tar_rc = tar_proc.wait()
+    if tar_rc != 0 or zstd_rc != 0:
+        raise SystemExit(f"Arch package creation failed (tar={tar_rc}, zstd={zstd_rc})")
+    pkg_digest = hashlib.sha256(pkg_path.read_bytes()).hexdigest()
+    (sha_dir / (pkg_path.name + ".sha256")).write_text(pkg_digest + "  " + pkg_path.name + "\n")
+    print(f"PKG.TAR.ZST: {pkg_path.stat().st_size / 1048576:.1f} MiB")
+    print(pkg_path)
+
+print(f"Installed: {installed_bytes / 1048576:.1f} MiB")
 print(archive)

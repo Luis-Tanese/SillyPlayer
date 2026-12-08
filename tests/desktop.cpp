@@ -1073,6 +1073,43 @@ int main(int argc, char **argv) {
       }
     }
 
+    // v1.3.4 sync catalog and selective scoped sync checks
+    {
+      const auto cat = app.sync.catalog();
+      CHECK(cat["tracks"].toList().size() >= 3);
+      CHECK(cat["collections"].toList().size() >= 1);
+      // prepare only one selected track via scopedSnapshot / scoped exchange without hashing the rest of the library
+      const QString scopedTrack = "fa1";
+      CHECK(store.exec("INSERT OR REPLACE INTO sync_entities(entity,key,revision,payload,author) VALUES('tracks',?,1,?,?)",
+                       {scopedTrack, QStringLiteral(R"({"id":"fa1","title":"Scoped Alpha","artist":"Alpha Artist"})"),
+                        store.setting("libraryIdentity").toString()}));
+      const auto snap = app.sync.scopedSnapshot({scopedTrack}, {}, true);
+      const auto snapChanges = snap["changes"].toList();
+      CHECK(snapChanges.size() >= 1);
+      bool sawFa1 = false, sawFa2 = false;
+      for (const auto &v : snapChanges) {
+        const auto m = v.toMap();
+        if (m["entity"].toString() == "tracks" && m["key"].toString() == "fa1") sawFa1 = true;
+        if (m["entity"].toString() == "tracks" && m["key"].toString() == "fa2") sawFa2 = true;
+      }
+      CHECK(sawFa1 && !sawFa2);
+      // scoped exchange succeeds even when unrelated dirty tracks exist
+      CHECK(store.exec("INSERT OR REPLACE INTO sync_dirty(entity,key,generation) VALUES('tracks','unrelated-dirty',1)"));
+      const auto scopedRes = app.sync.exchange(
+          "peer-test",
+          QVariantList{QVariantMap{
+              {"opId", "scoped-op-1"},
+              {"entity", "likes"},
+              {"key", scopedTrack},
+              {"base", 0},
+              {"payload", QVariantMap{{"track", scopedTrack}}},
+          }},
+          true);
+      CHECK(!scopedRes.contains("error"));
+      CHECK(scopedRes["results"].toList().size() == 1);
+      CHECK(scopedRes["results"].toList().first().toMap()["status"].toString() == "applied");
+    }
+
     const auto resetRes = app.resetDesktopLibrary(false);
     if (!resetRes["ok"].toBool()) qWarning("resetDesktopLibrary failed: %s", qPrintable(resetRes["message"].toString()));
     CHECK(resetRes["ok"].toBool() == true);

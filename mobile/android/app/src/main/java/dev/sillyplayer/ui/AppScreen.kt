@@ -24,6 +24,9 @@ import dev.sillyplayer.R
 import dev.sillyplayer.data.*
 import dev.sillyplayer.media.PlaybackState
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 
 data class Pickers(
     val folder: (String) -> Unit,
@@ -48,7 +51,13 @@ fun AppScreen(g: Graph, pickers: Pickers) {
     val engine by g.engine.collectAsStateWithLifecycle()
     val fallback = remember { MutableStateFlow(PlaybackState()) }
     val playback by (engine?.state ?: fallback).collectAsStateWithLifecycle()
-    val trackById by g.library.trackById.collectAsStateWithLifecycle()
+    // observe only the active playing track so batch sync updates to other songs never recompose AppScreen
+    val activeTrackId = playback.music?.id
+    val currentFromDb by
+        remember(activeTrackId) {
+            if (activeTrackId == null) flowOf(null)
+            else g.library.trackById.map { it[activeTrackId] }.distinctUntilChanged()
+        }.collectAsStateWithLifecycle(playback.music)
     var page by rememberSaveable { mutableStateOf("Music") }
     var expanded by rememberSaveable { mutableStateOf(false) }
     var queue by remember { mutableStateOf(false) }
@@ -99,7 +108,7 @@ fun AppScreen(g: Graph, pickers: Pickers) {
             else -> page = "Music"
         }
     }
-    val current = trackById[playback.music?.id] ?: playback.music
+    val current = currentFromDb ?: playback.music
     val strings = remember(prefs.language) { I18nCatalog.load(g.context, prefs.language) }
     SillyTheme(prefs) {
         CompositionLocalProvider(
@@ -312,10 +321,14 @@ fun AppScreen(g: Graph, pickers: Pickers) {
                 SyncReviewPrompt(g)
                 if (queue) QueuePanel(g, playback) { queue = false }
                 action?.let { (track, name) ->
+                    val liveTrack by
+                        remember(track.id) {
+                            g.library.trackById.map { it[track.id] }.distinctUntilChanged()
+                        }.collectAsStateWithLifecycle(track)
                     SongActionDialog(
                         g,
                         pickers,
-                        trackById[track.id] ?: track,
+                        liveTrack ?: track,
                         name,
                     ) {
                         action = null
