@@ -19,7 +19,7 @@ signals:
   void updated(const QVariantMap &changes);
   void finished(const QString &state, const QString &path, const QString &error);
 private:
-  QNetworkAccessManager network;
+  QNetworkAccessManager *network = nullptr;
   QNetworkReply *reply=nullptr;
   QProcess *probe=nullptr;
   QFile file;

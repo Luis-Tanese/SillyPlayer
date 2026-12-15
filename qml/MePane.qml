@@ -33,9 +33,9 @@ Item {
     Timer { interval: 60000; repeat: true; running: pane.visible; onTriggered: pane.revision++ }
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: pane.width > 700 ? 32 : 20
-        spacing: 16
-        Label { text: Theme.t("nav.me"); color: Theme.text; font.pixelSize: 22; font.weight: Font.DemiBold }
+        anchors.margins: Theme.pageMargin(pane.width)
+        spacing: Theme.pageGap
+        Label { text: Theme.t("nav.me"); color: Theme.text; font.pixelSize: Theme.titleSize; font.weight: Font.DemiBold }
         ColumnLayout {
             spacing: 2
             Label { text: Theme.t("me.totalListeningTime"); color: Theme.muted; font.pixelSize: 12 }
@@ -235,7 +235,8 @@ Item {
             objectName: "statsRankings"
             Layout.fillWidth: true; Layout.fillHeight: true
             clip: true
-            spacing: 3
+            spacing: 0
+            Component.onCompleted: Theme.tuneScroll(this)
             model: StableListModel { id: rankingModel; rows: pane.rows }
             property var scrollPositions: ({})
             property string shownView: "week:songs"
@@ -243,7 +244,7 @@ Item {
                 scrollPositions[shownView] = contentY;
                 shownView = pane.period + (pane.artists ? ":artists" : ":songs");
                 const saved = scrollPositions[shownView] || 0;
-                Qt.callLater(function() { rankings.contentY = Math.max(0, Math.min(saved, rankings.contentHeight - rankings.height)); });
+                Qt.callLater(function() { rankings.cancelFlick(); rankings.contentY = Math.max(0, Math.min(saved, Math.max(0, rankings.contentHeight - rankings.height))); });
             }
             Connections {
                 target: pane
@@ -253,7 +254,7 @@ Item {
             ScrollBar.vertical: ScrollBar {}
             delegate: Item {
                 required property var record
-                width: rankings.width; height: 72
+                width: rankings.width; height: Theme.rowHeight
                 TrackRow {
                     anchors.fill: parent
                     visible: !pane.artists

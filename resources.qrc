@@ -1,10 +1,7 @@
 <RCC><qresource prefix="/">
-  <file>assets/brand/silly-cat.svg</file>
-  <file>assets/brand/silly-cat.png</file>
   <file>qml/RemoteThumbnail.qml</file>
   <file>qml/ThumbnailQueue.js</file>
   <file>qml/SettingsPane.qml</file>
-
   <file>qml/BulkActions.qml</file>
   <file>qml/AppBusy.qml</file>
   <file>qml/AppIcon.qml</file>
@@ -15,13 +12,26 @@
   <file>qml/AppCombo.qml</file>
   <file>qml/AppDialog.qml</file>
   <file>qml/AppCheck.qml</file>
+  <file>qml/HelpButton.qml</file>
+  <file>qml/ShuffleBlacklist.qml</file>
   <file>qml/AppProgress.qml</file>
   <file>qml/AppMenu.qml</file>
   <file>qml/AppMenuItem.qml</file>
+  <file>qml/MenuIcons.js</file>
   <file>qml/Art.qml</file>
   <file>qml/CollectionRow.qml</file>
   <file>qml/FlatButton.qml</file>
   <file>qml/Main.qml</file>
+  <file>qml/AddSongsDialog.qml</file>
+  <file>qml/AddToPlaylistDialog.qml</file>
+  <file>qml/DownloadDialogs.qml</file>
+  <file>qml/DownloadsPane.qml</file>
+  <file>qml/EqDialog.qml</file>
+  <file>qml/ExpandedPlayer.qml</file>
+  <file>qml/MetadataDialogs.qml</file>
+  <file>qml/QueueDrawerContent.qml</file>
+  <file>qml/SongInfoDialog.qml</file>
+  <file>qml/SpeedDialog.qml</file>
   <file>qml/KeyboardShortcuts.qml</file>
   <file>qml/SleepDialog.qml</file>
   <file>qml/BackupSettings.qml</file>
@@ -36,45 +46,4 @@
   <file>qml/TrackRow.qml</file>
   <file>qml/YouTubePane.qml</file>
   <file>qml/qmldir</file>
-  <file>assets/sillyplayer.png</file>
-  <file>assets/icons/arrow-down.svg</file>
-  <file>assets/icons/arrow-left.svg</file>
-  <file>assets/icons/arrow-up.svg</file>
-  <file>assets/icons/check.svg</file>
-  <file>assets/icons/clock.svg</file>
-  <file>assets/icons/chevron-down.svg</file>
-  <file>assets/icons/chevron-right.svg</file>
-  <file>assets/icons/chevron-up.svg</file>
-  <file>assets/icons/download.svg</file>
-  <file>assets/icons/ellipsis.svg</file>
-  <file>assets/icons/external-link.svg</file>
-  <file>assets/icons/folder.svg</file>
-  <file>assets/icons/grip-vertical.svg</file>
-  <file>assets/icons/heart.svg</file>
-  <file>assets/icons/image.svg</file>
-  <file>assets/icons/info.svg</file>
-  <file>assets/icons/list-music.svg</file>
-  <file>assets/icons/list-checks.svg</file>
-  <file>assets/icons/maximize.svg</file>
-  <file>assets/icons/minimize.svg</file>
-  <file>assets/icons/moon.svg</file>
-  <file>assets/icons/music-2.svg</file>
-  <file>assets/icons/pause.svg</file>
-  <file>assets/icons/pencil.svg</file>
-  <file>assets/icons/pin.svg</file>
-  <file>assets/icons/play.svg</file>
-  <file>assets/icons/plus.svg</file>
-  <file>assets/icons/repeat-1.svg</file>
-  <file>assets/icons/repeat.svg</file>
-  <file>assets/icons/rotate-ccw.svg</file>
-  <file>assets/icons/search.svg</file>
-  <file>assets/icons/settings.svg</file>
-  <file>assets/icons/shuffle.svg</file>
-  <file>assets/icons/skip-back.svg</file>
-  <file>assets/icons/skip-forward.svg</file>
-  <file>assets/icons/sun.svg</file>
-  <file>assets/icons/trash-2.svg</file>
-  <file>assets/icons/volume-2.svg</file>
-  <file>assets/icons/volume-x.svg</file>
-  <file>assets/icons/x.svg</file>
 </qresource></RCC>

@@ -8,7 +8,7 @@ InstallDir "$LOCALAPPDATA\Programs\SillyPlayer"
 InstallDirRegKey HKCU "Software\SillyPlayer" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-SetCompressorDictSize 64
+SetCompressorDictSize 16
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "SillyPlayer"
 VIAddVersionKey "FileDescription" "SillyPlayer installer"

@@ -159,7 +159,7 @@ fun CompactPlayer(
                     )
                 }
                 IconButton({ engine?.skipPrevious() }, Modifier.size(36.dp)) {
-                    Glyph("skip-back", tr("player.seekBack15"), Modifier.size(20.dp))
+                    Glyph("rewind", tr("player.seekBack15"), Modifier.size(20.dp))
                 }
                 IconButton({ engine?.toggleOnline() }, Modifier.size(42.dp)) {
                     Glyph(
@@ -169,7 +169,7 @@ fun CompactPlayer(
                     )
                 }
                 IconButton({ engine?.skipNext() }, Modifier.size(36.dp)) {
-                    Glyph("skip-forward", tr("player.seekForward15"), Modifier.size(20.dp))
+                    Glyph("fast-forward", tr("player.seekForward15"), Modifier.size(20.dp))
                 }
                 IconButton({ g.online.closePlayer() }, Modifier.size(36.dp)) {
                     Glyph("x", tr("player.closeOnline"), Modifier.size(18.dp))
@@ -189,21 +189,17 @@ fun CompactPlayer(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        track?.let {
-                            it.artist +
-                                modifierLabel(it)
-                                    .takeIf { label -> label.isNotBlank() }
-                                    ?.let { label -> " · $label" }
-                                    .orEmpty()
-                        } ?: tr("player.localLibrary"),
-                        fontSize = 11.sp,
-                        lineHeight = 15.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (track != null)
+                    if (track != null) {
+                        Text(
+                            listOf(track.artist, modifierLabel(track)).filter { it.isNotBlank() }.joinToString(" · "),
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (track != null && state.context.isNotBlank() && state.context != "Songs")
                         Text(
                             tr("player.from", "name" to state.context),
                             fontSize = 10.sp,
@@ -288,31 +284,21 @@ fun ExpandedPlayer(
             Box {
                 IconAction("ellipsis", tr("player.options")) { menu = true }
                 DropdownMenu(menu, { menu = false }) {
-                    DropdownMenuItem(
-                        text = { Text(tr("player.sleepTimer")) },
-                        leadingIcon = { Glyph("clock") },
-                        onClick = {
-                            sleep = true
-                            menu = false
-                        },
-                    )
-                    for ((label, action, icon) in
-                        listOf(
-                            Triple(tr("player.speed"), "speed", "play"),
-                            Triple(tr("player.songVolume"), "volume", "volume-2"),
-                            Triple(tr("player.eq"), "eq", "settings"),
-                            Triple(tr("music.bulk.addToPlaylist"), "add", "list-music"),
-                            Triple(tr("player.metadata.title"), "metadata", "pencil"),
-                            Triple(tr("player.songInfo"), "info", "info"),
-                            Triple(tr("player.sourceLink"), "link", "external-link"),
-                        )) DropdownMenuItem(
-                        text = { Text(label) },
-                        leadingIcon = { Glyph(icon) },
-                        onClick = {
-                            menu = false
-                            track?.let { onAction(it, action) }
-                        },
-                    )
+                    fun runAction(action: String) {
+                        menu = false
+                        track?.let { onAction(it, action) }
+                    }
+                    ActionMenuItem("player.sleepTimer") {
+                        sleep = true
+                        menu = false
+                    }
+                    ActionMenuItem("player.speed") { runAction("speed") }
+                    ActionMenuItem("player.songVolume") { runAction("volume") }
+                    ActionMenuItem("player.eq") { runAction("eq") }
+                    ActionMenuItem("music.bulk.addToPlaylist") { runAction("add") }
+                    ActionMenuItem("player.metadata.title") { runAction("metadata") }
+                    ActionMenuItem("player.songInfo") { runAction("info") }
+                    ActionMenuItem("player.sourceLink") { runAction("link") }
                 }
             }
         }
@@ -478,27 +464,20 @@ fun QueuePanel(g: Graph, state: PlaybackState, onDismiss: () -> Unit) {
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        "${state.context} · " + tr(if (rows.size == 1) "common.songs.one" else "common.songs.other", "count" to rows.size),
+                        "${state.context} · " + tr(when (state.mode) {
+                            1 -> "player.queue.repeatOneDesc"
+                            2 -> "player.queue.shuffleDesc"
+                            else -> "player.queue.repeatQueueDesc"
+                        }) + " · " + tr(if (rows.size == 1) "common.songs.one" else "common.songs.other", "count" to rows.size),
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                ToolPillButton(tr("player.clearUpcoming"), "trash-2", enabled = state.queue.size > 1) {
+                ToolPillButton(tr("player.clearUpcoming"), "list-x", enabled = state.queue.size > 1) {
                     engine?.clearUpcoming()
                 }
-            }
-            ModalSectionCard {
-                Text(
-                    when (state.mode) {
-                        1 -> tr("player.queue.repeatOneDesc")
-                        2 -> tr("player.queue.shuffleDesc")
-                        else -> tr("player.queue.repeatQueueDesc")
-                    },
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
             LazyColumn(Modifier.weight(1f), state = queueListState, contentPadding = PaddingValues(bottom = 16.dp)) {
                 itemsIndexed(rows, key = { _, e -> e.id }) { index, entry ->
@@ -592,10 +571,30 @@ fun SongActionDialog(
 ) {
     when (action) {
         "next",
-        "like" ->
+        "like",
+        "excludeTrack",
+        "excludeArtist" ->
             LaunchedEffect(track.id, action) {
-                if (action == "next") g.engine.value?.addQueue(listOf(track), true)
-                else g.task { g.library.like(track.id) }
+                when (action) {
+                    "next" -> g.engine.value?.addQueue(listOf(track), true)
+                    "like" -> g.task { g.library.like(track.id) }
+                    "excludeTrack" -> {
+                        var added = false
+                        g.prefs.update { p -> added = track.id !in p.excludedShuffleTracks; p.copy(excludedShuffleTracks = if (added) p.excludedShuffleTracks + track.id else p.excludedShuffleTracks - track.id) }
+                        g.message.value = if (added) "Excluded song from Smart Shuffle" else "Included song in Smart Shuffle"
+                    }
+                    "excludeArtist" -> {
+                        val primary = splitArtists(track.artist).firstOrNull()?.trim().orEmpty()
+                        if (primary.isNotEmpty() && !primary.equals("Unknown artist", true)) {
+                            var added = false
+                            g.prefs.update { p ->
+                                added = p.excludedShuffleArtists.none { it.equals(primary, true) }
+                                p.copy(excludedShuffleArtists = if (added) p.excludedShuffleArtists + primary else p.excludedShuffleArtists.filterNot { it.equals(primary, true) })
+                            }
+                            g.message.value = if (added) "Excluded $primary from Smart Shuffle" else "Included $primary in Smart Shuffle"
+                        }
+                    }
+                }
                 onDismiss()
             }
         "speed" -> ModifierDialog(g, track, false, onDismiss)
@@ -632,7 +631,7 @@ fun SongActionDialog(
                 icon = "external-link",
                 actions = {
                     ModalTonalButton(tr("common.close"), onClick = onDismiss)
-                    ModalPrimaryButton(tr("player.sourceLink.share"), icon = "external-link", enabled = track.sourceUrl.startsWith("http")) {
+                    ModalPrimaryButton(tr("player.sourceLink.share"), icon = "share-2", enabled = track.sourceUrl.startsWith("http")) {
                         g.context.startActivity(
                             Intent.createChooser(
                                     Intent(Intent.ACTION_SEND).apply {
@@ -728,7 +727,7 @@ private fun ModifierDialog(g: Graph, track: Track, volume: Boolean, onDismiss: (
         onDismissRequest = ::dismiss,
         title = if (volume) tr("player.songVolume") else tr("player.speed"),
         subtitle = track.title,
-        icon = if (volume) "volume-2" else "play",
+        icon = if (volume) "volume-2" else "gauge",
         actions = {
             ModalTonalButton(if (volume) tr("player.songVolume.reset") else tr("player.speed.reset"), icon = "rotate-ccw") {
                 value = if (volume) 100f else 1f
@@ -790,7 +789,7 @@ private fun ModifierDialog(g: Graph, track: Track, volume: Boolean, onDismiss: (
                     if (volume) tr("player.songVolume.percent") else tr("player.speed.range"),
                 )
                 if (!volume)
-                    Choice(if (value < 1f) tr("player.speed.daycore") else tr("player.speed.nightcore"), pitch) {
+                    Choice(if (value < 1f) tr("player.speed.daycore") else tr("player.speed.nightcore"), pitch, tr("player.speed.pitchHelp")) {
                         pitch = it
                         changed = true
                         commit()
@@ -832,63 +831,43 @@ fun EqualizerDialog(g: Graph, onDismiss: () -> Unit) {
             customPresets.firstOrNull { it.name.equals(prefs.eqPreset, ignoreCase = true) }
         }
     // always normalize to 10 bands so slider writes cant crash if saved prefs ever had fewer entries
-    var gains by remember(prefs.eq) { mutableStateOf(normalizeEqGains(prefs.eq)) }
-    var enabled by remember(prefs.eqEnabled) { mutableStateOf(prefs.eqEnabled) }
+    val savedEq = prefs.toEqSettings()
+    var dsp by remember(savedEq) { mutableStateOf(savedEq.copy(gains = normalizeEqGains(savedEq.gains))) }
+    var autoEqQuery by remember { mutableStateOf("") }
+    var autoEqBusy by remember { mutableStateOf(false) }
+    var autoEqStatus by remember { mutableStateOf("") }
+    var autoEqResults by remember { mutableStateOf(listOf<AutoEqEntry>()) }
+    val engine by g.engine.collectAsStateWithLifecycle()
+    val fallbackRoute = remember { MutableStateFlow("speaker") }
+    val fallbackDevice = remember { MutableStateFlow("") }
+    val activeRoute by (engine?.activeOutputRoute ?: fallbackRoute).collectAsStateWithLifecycle()
+    val activeDeviceName by (engine?.activeOutputDeviceName ?: fallbackDevice).collectAsStateWithLifecycle()
     var savingPreset by remember { mutableStateOf(false) }
     var presetName by remember { mutableStateOf("") }
     var presetError by remember { mutableStateOf("") }
-    fun apply(name: String = "Custom") {
-        val copy = normalizeEqGains(gains)
-        val on = enabled
+    fun preview(next: EqSettings) { dsp = next; g.engine.value?.previewEq(next) }
+    fun apply(name: String = "Custom", next: EqSettings = dsp) {
+        val clean = next.copy(gains = normalizeEqGains(next.gains))
         val now = System.currentTimeMillis()
-        g.task {
-            g.prefs.update {
-                it.copy(
-                    eq = copy,
-                    eqEnabled = on,
-                    eqPreset = name,
-                    eqStateUpdatedAt = maxOf(now, it.eqStateUpdatedAt + 1),
-                )
-            }
-        }
+        preview(clean)
+        g.task { g.prefs.update { it.withEqSettings(clean, name, maxOf(now, it.eqStateUpdatedAt + 1)) } }
     }
-    fun saveCustomPreset() {
+    fun saveCustomPreset(src: EqSettings = dsp) {
         val trimmed = presetName.trim()
-        if (trimmed.isEmpty()) {
-            presetError = "Enter a preset name"
-            return
-        }
-        val reserved = builtins.keys + "Custom"
-        if (reserved.any { it.equals(trimmed, ignoreCase = true) }) {
-            presetError = "Choose a name different from built-in presets"
-            return
-        }
-        val normalized = normalizeEqGains(gains)
+        if (trimmed.isEmpty()) { presetError = "Enter a preset name"; return }
+        if ((builtins.keys + "Custom").any { it.equals(trimmed, ignoreCase = true) }) { presetError = "Choose a name different from built-in presets"; return }
+        val normalized = normalizeEqGains(src.gains)
         val now = System.currentTimeMillis()
-        savingPreset = false
-        presetError = ""
+        savingPreset = false; presetError = ""
         g.task {
             g.prefs.update { p ->
                 val matching = p.eqPresets.filter { it.name.equals(trimmed, ignoreCase = true) }
                 val existingActive = matching.firstOrNull { !it.deleted }
                 // stay strictly newer than any prior revision so slight clock skew with desktop cant drop local saves
-                val prevMax = matching.maxOfOrNull { it.updatedAt } ?: 0L
-                val stamp = maxOf(now, prevMax + 1)
-                val entry =
-                    EqPreset(
-                        id = existingActive?.id ?: uuid(),
-                        name = trimmed,
-                        gains = normalized,
-                        updatedAt = stamp,
-                        deleted = false,
-                    )
-                p.copy(
-                    eq = normalized,
-                    eqEnabled = enabled,
-                    eqPreset = trimmed,
-                    eqPresets = mergeEqPresets(p.eqPresets, listOf(entry)),
-                    eqStateUpdatedAt = maxOf(stamp, p.eqStateUpdatedAt + 1),
-                )
+                val stamp = maxOf(now, (matching.maxOfOrNull { it.updatedAt } ?: 0L) + 1)
+                val entry = EqPreset(existingActive?.id ?: uuid(), trimmed, normalized, stamp, false)
+                p.copy(eq = normalized, eqEnabled = src.enabled, eqPreset = trimmed,
+                    eqPresets = mergeEqPresets(p.eqPresets, listOf(entry)), eqStateUpdatedAt = maxOf(stamp, p.eqStateUpdatedAt + 1))
             }
         }
     }
@@ -916,21 +895,17 @@ fun EqualizerDialog(g: Graph, onDismiss: () -> Unit) {
     AppModalDialog(
         onDismissRequest = onDismiss,
         title = tr("player.eq"),
-        subtitle = if (enabled) tr("player.eq.activePreset", "preset" to prefs.eqPreset) else tr("common.disabled"),
-        icon = "settings",
+        subtitle = if (dsp.enabled) tr("player.eq.activePreset", "preset" to prefs.eqPreset) else tr("common.disabled"),
+        icon = "sliders-vertical",
         actions = {
             ModalTonalButton(tr("common.reset"), icon = "rotate-ccw") {
-                gains = List(10) { 0f }
-                apply("Flat")
+                apply("Flat", dsp.copy(gains = List(10) { 0f }))
             }
             ModalPrimaryButton(tr("common.done"), icon = "check", onClick = onDismiss)
         },
     ) {
         ModalSectionCard {
-            Choice(tr("common.enabled"), enabled) {
-                enabled = it
-                apply(prefs.eqPreset)
-            }
+            Choice(tr("common.enabled"), dsp.enabled) { apply(prefs.eqPreset, dsp.copy(enabled = it)) }
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -941,15 +916,8 @@ fun EqualizerDialog(g: Graph, onDismiss: () -> Unit) {
                     allPresetNames.firstOrNull { it.equals(prefs.eqPreset, ignoreCase = true) } ?: "Custom",
                     allPresetNames,
                 ) { name ->
-                    if (name in builtins) {
-                        gains = builtins.getValue(name)
-                        apply(name)
-                    } else {
-                        customPresets.firstOrNull { it.name == name }?.let { saved ->
-                            gains = normalizeEqGains(saved.gains)
-                            apply(saved.name)
-                        }
-                    }
+                    if (name in builtins) apply(name, dsp.copy(gains = builtins.getValue(name)))
+                    else customPresets.firstOrNull { it.name == name }?.let { apply(it.name, dsp.copy(gains = normalizeEqGains(it.gains))) }
                 }
                 Spacer(Modifier.weight(1f))
                 ToolPillButton(if (activeCustom != null) tr("player.eq.updatePreset") else tr("player.eq.savePreset"), "plus") {
@@ -975,29 +943,112 @@ fun EqualizerDialog(g: Graph, onDismiss: () -> Unit) {
             }
         }
         ModalSectionCard {
-            Column(Modifier.heightIn(max = 310.dp).verticalScroll(rememberScrollState())) {
-                for ((i, f) in
-                    listOf("31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz")
-                        .withIndex()) Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(f, Modifier.width(54.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Slider(
-                        gains.getOrElse(i) { 0f },
-                        { n -> gains = gains.toMutableList().also { it[i] = n.roundToInt().toFloat() } },
-                        Modifier.weight(1f),
-                        valueRange = -12f..12f,
-                        steps = 23,
-                        onValueChangeFinished = { apply() },
-                    )
-                    Text(
-                        "${gains.getOrElse(i){0f}.toInt()} dB",
-                        Modifier.width(42.dp),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
+            Column(Modifier.heightIn(max = 310.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                for ((i, f) in listOf("31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz").withIndex())
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(f, Modifier.width(54.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Slider(
+                            dsp.gains.getOrElse(i) { 0f },
+                            { n -> preview(dsp.copy(gains = dsp.gains.toMutableList().also { it[i] = n.roundToInt().toFloat() })) },
+                            Modifier.weight(1f), valueRange = -12f..12f, steps = 23, onValueChangeFinished = { apply() },
+                        )
+                        Text("${dsp.gains.getOrElse(i) { 0f }.toInt()} dB", Modifier.width(42.dp), fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                @Composable fun DspRow(label: String, value: Float, range: ClosedFloatingPointRange<Float>, fmt: String, onSet: (Float) -> EqSettings) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(label, Modifier.width(62.dp), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Slider(value, { preview(onSet(it)) }, Modifier.weight(1f), valueRange = range, onValueChangeFinished = { apply(prefs.eqPreset) })
+                        Text(fmt, Modifier.width(38.dp), fontSize = 11.sp)
+                    }
+                }
+                DspRow(tr("player.eq.preamp"), dsp.preampDb, -12f..12f, "%.1f".format(dsp.preampDb)) { dsp.copy(preampDb = (it * 2f).roundToInt() / 2f) }
+                DspRow(tr("player.eq.bass"), dsp.bassDb, -12f..12f, "%.1f".format(dsp.bassDb)) { dsp.copy(bassDb = (it * 2f).roundToInt() / 2f) }
+                DspRow(tr("player.eq.treble"), dsp.trebleDb, -12f..12f, "%.1f".format(dsp.trebleDb)) { dsp.copy(trebleDb = (it * 2f).roundToInt() / 2f) }
+                DspRow(tr("player.eq.balance"), dsp.balance, -1f..1f, if (kotlin.math.abs(dsp.balance) < 0.05f) "C" else "%.0f%%".format(dsp.balance * 100f)) { dsp.copy(balance = (it * 20f).roundToInt() / 20f) }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FilterChip(dsp.autoPreamp, { apply(prefs.eqPreset, dsp.copy(autoPreamp = !dsp.autoPreamp)) }, { Text(tr("player.eq.autoPreamp"), fontSize = 11.sp) })
+                        HelpButton(tr("player.eq.autoPreamp.desc"))
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FilterChip(dsp.mono, { apply(prefs.eqPreset, dsp.copy(mono = !dsp.mono)) }, { Text(tr("player.eq.mono"), fontSize = 11.sp) })
+                        HelpButton(tr("player.eq.mono.desc"))
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FilterChip(dsp.crossfeed, { apply(prefs.eqPreset, dsp.copy(crossfeed = !dsp.crossfeed)) }, { Text(tr("player.eq.crossfeed"), fontSize = 11.sp) })
+                        HelpButton(tr("player.eq.crossfeed.desc"))
+                    }
+                    FilterChip(activeRoute in prefs.deviceEqProfiles, {
+                        val prof = dsp.toDeviceProfile(prefs.eqPreset)
+                        g.task { g.prefs.update { it.copy(deviceEqProfiles = it.deviceEqProfiles + (activeRoute to prof)) } }
+                        autoEqStatus = "Saved EQ for $activeRoute"
+                    }, { Text("${tr("player.eq.saveForDevice")} ($activeRoute)", fontSize = 11.sp) })
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(tr("player.eq.autoEqTitle"), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    HelpButton(tr("player.eq.autoEqHelp"))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.weight(1f)) { Input(autoEqQuery, { autoEqQuery = it }, tr("player.eq.autoEqPlaceholder")) }
+                    ModalTonalButton(tr("player.eq.autoEqSearch"), icon = "search", enabled = !autoEqBusy && autoEqQuery.isNotBlank()) {
+                        autoEqBusy = true; autoEqStatus = ""
+                        g.task {
+                            try {
+                                autoEqResults = g.autoEq.search(autoEqQuery)
+                                if (autoEqResults.isEmpty()) autoEqStatus = "No matching headphone profiles found"
+                            } catch (e: Exception) { autoEqStatus = e.message ?: "AutoEQ search failed" }
+                            finally { autoEqBusy = false }
+                        }
+                    }
+                }
+                if (activeDeviceName.isNotBlank()) {
+                    ToolPillButton(tr("player.eq.autoEqUseConnected", "name" to activeDeviceName), "headphones", enabled = !autoEqBusy) {
+                        autoEqQuery = activeDeviceName
+                        autoEqBusy = true; autoEqStatus = ""
+                        g.task {
+                            try {
+                                autoEqResults = g.autoEq.search(activeDeviceName)
+                                if (autoEqResults.isEmpty()) autoEqStatus = "No matching headphone profiles found"
+                            } catch (e: Exception) { autoEqStatus = e.message ?: "AutoEQ search failed" }
+                            finally { autoEqBusy = false }
+                        }
+                    }
+                }
+                if (autoEqStatus.isNotBlank()) Text(autoEqStatus, fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                for (entry in autoEqResults.take(8)) ModalOptionRow(entry.name, entry.source, icon = "headphones") {
+                    autoEqBusy = true
+                    g.task {
+                        try {
+                            val profile = g.autoEq.fetchProfile(entry)
+                            val next = dsp.copy(enabled = true, gains = normalizeEqGains(profile.gains), preampDb = profile.preampDb)
+                            val now = System.currentTimeMillis()
+                            val trimmed = profile.name.trim()
+                            val reserved = (builtins.keys + "Custom").any { it.equals(trimmed, ignoreCase = true) }
+                            preview(next)
+                            autoEqResults = emptyList()
+                            autoEqStatus = "Loaded AutoEQ: ${profile.name}"
+                            g.prefs.update { p ->
+                                var updated = p.withEqSettings(next, trimmed.ifEmpty { "Custom" }, maxOf(now, p.eqStateUpdatedAt + 1))
+                                if (trimmed.isNotEmpty() && !reserved) {
+                                    val matching = updated.eqPresets.filter { it.name.equals(trimmed, ignoreCase = true) }
+                                    val existingActive = matching.firstOrNull { !it.deleted }
+                                    val stamp = maxOf(now, (matching.maxOfOrNull { it.updatedAt } ?: 0L) + 1)
+                                    val saved = EqPreset(existingActive?.id ?: uuid(), trimmed, next.gains, stamp, false)
+                                    updated = updated.copy(
+                                        eqPresets = mergeEqPresets(updated.eqPresets, listOf(saved)),
+                                        eqStateUpdatedAt = maxOf(stamp, updated.eqStateUpdatedAt + 1),
+                                    )
+                                }
+                                updated
+                            }
+                        } catch (e: Exception) { autoEqStatus = e.message ?: "Could not load profile" }
+                        finally { autoEqBusy = false }
+                    }
                 }
             }
         }
-        Hint(tr("player.eq.preampNote"))
     }
 }
 
@@ -1027,7 +1078,7 @@ private fun MetadataDialog(g: Graph, pickers: Pickers, track: Track, onDismiss: 
             Input(title, { title = it }, tr("common.title"))
             val cleanedTitle = remember(title) { cleanSongTitle(title) }
             if (cleanedTitle != title) {
-                ModalOptionRow(tr("player.metadata.cleanTitle"), cleanedTitle, icon = "check", selected = true) { title = cleanedTitle }
+                ModalOptionRow(tr("player.metadata.cleanTitle"), cleanedTitle, icon = "sparkles") { title = cleanedTitle }
             }
             Input(artist, { artist = it }, tr("common.artistCreator"))
             Input(album, { album = it }, tr("common.album"))

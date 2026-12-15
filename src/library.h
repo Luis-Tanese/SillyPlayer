@@ -19,6 +19,7 @@ class Library : public QObject {
   Q_PROPERTY(bool trashing READ trashing NOTIFY statusChanged)
   Q_PROPERTY(bool scanning READ scanning NOTIFY statusChanged)
   Q_PROPERTY(QString status READ status NOTIFY statusChanged)
+  Q_PROPERTY(QString detailStatus READ detailStatus NOTIFY statusChanged)
 public:
   Library(Store *store, const QString &cache, QObject *parent = nullptr);
   ~Library();
@@ -28,9 +29,11 @@ public:
   int likedCount() const;
   QString likedCover() const;
   void requestStop();
+  void releaseCaches();
   void patchTracks(const QVariantMap &patches);
   bool scanning() const { return m_busy; }
   QString status() const { return m_status; }
+  QString detailStatus() const { return m_detailStatus; }
   Q_INVOKABLE void addFolder(const QString &url);
   Q_INVOKABLE void removeFolder(const QString &id);
   Q_INVOKABLE void rescan();
@@ -62,7 +65,7 @@ signals:
 
 private:
   Store *s;
-  QString cache, m_status;
+  QString cache, m_status, m_detailStatus;
   mutable bool tracksValid=false,foldersValid=false;
   mutable int cachedLikedCount=-1,cachedTrackCount=-1;
   mutable quint64 trackCountSerial=quint64(-1);

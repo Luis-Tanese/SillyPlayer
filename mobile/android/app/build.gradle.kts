@@ -14,8 +14,8 @@ android {
         applicationId = "dev.sillyplayer"
         minSdk = 26
         targetSdk = 36
-        versionCode = 27
-        versionName = "1.3.5"
+        versionCode = 28
+        versionName = "1.4.0"
         externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_shared") } }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -30,7 +30,15 @@ android {
     buildTypes {
         release { signingConfig=signingConfigs.getByName("debug"); isMinifyEnabled = true; isShrinkResources = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") }
     }
-    splits { abi { isEnable = true; reset(); include("arm64-v8a", "armeabi-v7a"); isUniversalApk = false } }
+    val devAbi = (findProperty("devAbi") as String?)?.trim().orEmpty()
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            if (devAbi.isNotEmpty()) include(devAbi) else include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
+        }
+    }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17; isCoreLibraryDesugaringEnabled = true }
     kotlin { jvmToolchain(21) }
     buildFeatures { compose = true; buildConfig = true }

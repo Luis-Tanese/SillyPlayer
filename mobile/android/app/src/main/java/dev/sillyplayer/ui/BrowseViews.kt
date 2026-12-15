@@ -37,47 +37,14 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
     val holder = rememberSaveableStateHolder()
     LaunchedEffect(opened?.provider) { opened?.let { provider = it.provider } }
     Column(Modifier.fillMaxSize()) {
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            for ((key, label) in
-                listOf(
-                    "youtube" to "YouTube",
-                    "soundcloud" to "SoundCloud",
-                    "direct" to tr("browse.directLink"),
-                )) {
-                val active = provider == key
-                Column(
-                    Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable {
-                            provider = key
-                        }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(
-                        label,
-                        fontSize = 14.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                        color =
-                            if (active) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Box(
-                        Modifier.width(24.dp)
-                            .height(2.dp)
-                            .clip(RoundedCornerShape(1.dp))
-                            .background(
-                                if (active) MaterialTheme.colorScheme.primary
-                                else androidx.compose.ui.graphics.Color.Transparent
-                            )
-                    )
-                }
-            }
-        }
+        SectionTabs(
+            provider,
+            listOf(
+                "youtube" to "YouTube",
+                "soundcloud" to "SoundCloud",
+                "direct" to tr("browse.directLink"),
+            ),
+        ) { provider = it }
         holder.SaveableStateProvider(provider) {
             val state = states[provider] ?: SearchState()
             var query by rememberSaveable { mutableStateOf(state.query) }
@@ -118,16 +85,9 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                         },
                         onSubmit = submitSearch,
                     )
+                    if (provider == "direct") HelpButton(tr("browse.directHelpMobile"))
                     if (provider == "youtube") {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        ) {
-                            IconButton(onClick = { collectionInput = true }, modifier = Modifier.size(44.dp)) {
-                                Glyph("list-music", tr("browse.playlistMix"), Modifier.size(20.dp))
-                            }
-                        }
+                        IconAction("list-music", tr("browse.playlistMix")) { collectionInput = true }
                     }
                 }
                 if (opened != null && opened?.provider == provider) {
@@ -193,7 +153,7 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     IconAction(
-                                        "skip-back",
+                                        "rewind",
                                         tr("player.seekBack15"),
                                         enabled = matching && playback.owner == "online",
                                     ) {
@@ -208,7 +168,7 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                                         if (matching) engine?.toggleOnline() else g.online.retryPlayback()
                                     }
                                     IconAction(
-                                        "skip-forward",
+                                        "fast-forward",
                                         tr("player.seekForward15"),
                                         enabled = matching && playback.owner == "online",
                                     ) {
@@ -236,13 +196,8 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                 } else if (state.query.isBlank() && !state.loading) {
                     val providerHistory = remember(history, provider) { history.filter { it.provider == provider } }
                     LazyColumn(state = list, contentPadding = PaddingValues(12.dp)) {
-                        item(contentType = "hint") {
-                            Hint(
-                                if (provider == "direct")
-                                    tr("browse.directHelpMobile")
-                                else tr("browse.searchEmptyMobile")
-                            )
-                        }
+                        if (provider != "direct" && providerHistory.isEmpty())
+                            item(contentType = "hint") { Hint(tr("browse.searchEmptyMobile")) }
                         items(providerHistory, key = { it.query }, contentType = { "history" }) {
                             entry ->
                             Row(
@@ -329,7 +284,7 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
             icon = "list-music",
             actions = {
                 ModalTonalButton(tr("common.cancel")) { collectionInput = false }
-                ModalPrimaryButton(tr("common.load"), icon = "download", enabled = collectionUrl.isNotBlank()) {
+                ModalPrimaryButton(tr("common.load"), icon = "arrow-right", enabled = collectionUrl.isNotBlank()) {
                     g.online.loadCollection(collectionUrl)
                     collectionInput = false
                 }
@@ -540,7 +495,7 @@ private fun CollectionDownloadDialog(g: Graph, pickers: Pickers) {
                     Text(tr("browse.format.bestSource"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
                     ToolPillButton(tr("browse.folder"), "folder") { pickers.folder("destination") }
                 }
-                if (kind != "Video") Choice(tr("browse.playlist.createLocal"), create) { create = it }
+                if (kind != "Video") Choice(tr("browse.playlist.createLocal"), create, tr("browse.playlist.createHint")) { create = it }
                 if (create) Input(name, { name = it }, tr("browse.playlist.namePlaceholder"))
                 Choice(tr("browse.playlist.downloadCompletedAgain"), again) { again = it }
                 ModalPrimaryButton(
@@ -653,10 +608,12 @@ fun DownloadsScreen(g: Graph) {
                             }
                             "Paused",
                             "Interrupted",
-                            "Failed" ->
-                                Action(if (job.state == "Paused") tr("downloads.resume") else tr("common.retry"), "play") {
+                            "Failed" -> {
+                                val paused = job.state == "Paused"
+                                Action(if (paused) tr("downloads.resume") else tr("common.retry"), if (paused) "play" else "rotate-ccw") {
                                     g.task { g.online.retry(job.id) }
                                 }
+                            }
                             "Completed" ->
                                 Action(tr("common.open"), "external-link") { openFile(g, job.output) }
                         }

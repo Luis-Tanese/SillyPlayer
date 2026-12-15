@@ -3,16 +3,16 @@ import QtQuick.Controls
 
 ComboBox {
     id: control
-    implicitHeight: 42
+    implicitHeight: Theme.controlHeight
     implicitWidth: Math.max(150, implicitContentWidth + 56)
-    leftPadding: 14
+    leftPadding: 12
     rightPadding: 34
     font.pixelSize: 13
     background: Rectangle {
-        radius: 8
+        radius: Theme.controlRadius
         color: control.down ? Theme.hover : Theme.surface
         border.width: 1
-        border.color: control.activeFocus ? Theme.accent : Theme.separator
+        border.color: control.visualFocus ? Theme.accent : Theme.separator
     }
     contentItem: Text {
         text: control.displayText
@@ -32,7 +32,7 @@ ComboBox {
         id: option
         objectName: "comboOption"
         required property int index
-        width: control.width - 12
+        width: control.popup ? control.popup.availableWidth : Math.max(control.width - 12, 168)
         implicitHeight: 38
         text: control.textAt(index)
         highlighted: control.highlightedIndex === index
@@ -51,20 +51,24 @@ ComboBox {
     }
     popup: Popup {
         y: control.height + 5
-        width: control.width
+        width: Math.max(control.width, 180)
+        margins: 6
         implicitHeight: Math.min(contentItem.implicitHeight + 12, 310)
         padding: 6
+        // exclude parent from outside-press close so clicking the combo a second time closes instead of bouncing back open
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
         contentItem: ListView {
             clip: true
             implicitHeight: contentHeight
-            model: control.popup.visible ? control.delegateModel : null
+            Component.onCompleted: Theme.tuneScroll(this)
+            model: control.popup && control.popup.visible ? control.delegateModel : null
             currentIndex: control.highlightedIndex
             ScrollIndicator.vertical: ScrollIndicator {
             }
         }
         background: Rectangle {
             color: Theme.surface
-            radius: 8
+            radius: Theme.controlRadius
             border.color: Theme.separator
         }
     }

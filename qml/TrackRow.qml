@@ -13,8 +13,8 @@ Rectangle {
     property var sourceTracks: []
     property string sourceId: ""
     property string sourceName: "Songs"
-    height: 72
-    radius: 9
+    implicitHeight: Theme.rowHeight
+    radius: Theme.controlRadius
     color: selected ? Qt.alpha(Theme.accent, 0.12) : hover.hovered ? Qt.alpha(Theme.hover, 0.5) : track.id === app.currentTrackId ? Qt.alpha(Theme.accent, 0.055) : "transparent"
     function activate(modifiers, artwork) {
         if (selectionController && selectionController.rowClick(track, modifiers)) return;
@@ -34,9 +34,9 @@ Rectangle {
     }
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: 10
-        anchors.rightMargin: 10
-        spacing: row.width < 400 ? 8 : 14
+        anchors.leftMargin: 8
+        anchors.rightMargin: 8
+        spacing: row.width < 400 ? 8 : 12
         AppCheck {
             objectName: "songSelectionCheck"
             visible: !!row.selectionController && row.selectionController.selectionMode
@@ -48,7 +48,7 @@ Rectangle {
         Art {
             objectName: "trackArt"
             source: track.art || ""
-            implicitWidth: row.width < 400 ? 40 : 46
+            implicitWidth: Theme.coverSize
             implicitHeight: implicitWidth
             interactive: true
             actionGlyph: row.selectionController && row.selectionController.selectionMode ? "check" : "play"
@@ -56,18 +56,18 @@ Rectangle {
         }
         ColumnLayout {
             Layout.fillWidth: true
-            spacing: 3
+            spacing: 2
             Label {
                 text: track.title || Theme.t("common.unknownTitle")
                 color: track.id === app.currentTrackId ? Theme.accent : Theme.text
-                font.pixelSize: 14
+                font.pixelSize: Theme.bodySize
                 elide: Text.ElideRight
                 Layout.fillWidth: true
             }
             Label {
                 text: (track.artist || Theme.t("common.unknownArtist")) + (track.available ? "" : " · " + Theme.t("common.unavailable"))
                 color: Theme.muted
-                font.pixelSize: 12
+                font.pixelSize: Theme.detailSize
                 elide: Text.ElideRight
                 Layout.fillWidth: true
             }
@@ -91,10 +91,11 @@ Rectangle {
         Label {
             text: app.time(track.duration)
             color: Theme.muted
-            font.pixelSize: 12
+            font.pixelSize: Theme.detailSize
         }
         FlatButton {
             glyph: "ellipsis"
+            icon.color: Theme.muted
             hint: Theme.t("player.songActions")
             onClicked: shell.trackMenu(track, this)
         }

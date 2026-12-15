@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import shutil
@@ -21,11 +22,14 @@ release_dir = root / "dist" / f"v{version}" / "linux"
 sha_dir = root / "dist" / f"v{version}" / "SHAs"
 release_dir.mkdir(parents=True, exist_ok=True)
 sha_dir.mkdir(parents=True, exist_ok=True)
-output = root / "build/release/linux" / f"SillyPlayer-{version}-linux-x86_64"
-if output.exists():
-    shutil.rmtree(output)
+stage_root_dir = root / "build/release/linux"
+if stage_root_dir.exists():
+    # wipe stale staging folders from earlier versions so build/release/linux never balloons
+    shutil.rmtree(stage_root_dir)
+output = stage_root_dir / f"SillyPlayer-{version}-linux-x86_64"
 for directory in ("bin", "lib", "plugins", "qml", "assets", "licenses"):
     (output / directory).mkdir(parents=True, exist_ok=True)
+pack_threads = max(2, min(4, os.cpu_count() or 4))
 sdk = root / ".deps/root/usr"
 prefix = sdk if sdk.exists() else Path("/usr")
 qtlib = prefix / "lib/x86_64-linux-gnu"
@@ -108,14 +112,15 @@ if not (output / "plugins/platforms/libqwayland-generic.so").exists() or not (ou
     raise SystemExit("Native Wayland plugins are required; install Qt Wayland on the builder")
 if not (output / "plugins/imageformats/libqwebp.so").exists():
     raise SystemExit("Qt WebP support is required for YouTube thumbnails; run scripts/bootstrap-dev.sh")
-for f in output.rglob("*"):
-    if f.is_file() and elf(f):
-        subprocess.run(["strip", "--strip-unneeded", str(f)], check=True)
-        # Qt's original plugin RUNPATHs point at the distribution's lib layout.
-        # Relocate every ELF, including plugins and helpers, to our flat lib/.
-        relative_lib = os.path.relpath(output / "lib", f.parent)
-        rpath = "$ORIGIN" if relative_lib == "." else "$ORIGIN/" + relative_lib
-        subprocess.run([patchelf, "--force-rpath", "--set-rpath", rpath, str(f)], check=True)
+elf_files = [f for f in output.rglob("*") if f.is_file() and elf(f)]
+def relocate_elf(f: Path):
+    subprocess.run(["strip", "--strip-unneeded", str(f)], check=True)
+    # relocate every ELF including plugins and helpers to our flat lib dir
+    relative_lib = os.path.relpath(output / "lib", f.parent)
+    rpath = "$ORIGIN" if relative_lib == "." else "$ORIGIN/" + relative_lib
+    subprocess.run([patchelf, "--force-rpath", "--set-rpath", rpath, str(f)], check=True)
+with ThreadPoolExecutor(max_workers=pack_threads) as pool:
+    list(pool.map(relocate_elf, elf_files))
 install_extractor("linux", output / "bin")
 # Run the packaged helper against its relocated libraries, never host FFmpeg.
 packaged_env = dict(os.environ, LD_LIBRARY_PATH=str(output / "lib"))
@@ -166,7 +171,12 @@ for name in ("install.sh", "uninstall.sh"):
     shutil.copy2(root / "scripts" / name, output / name)
     (output / name).chmod(0o755)
 shutil.copy2(root / "assets/sillyplayer.png", output / "assets/sillyplayer.png")
+(output / "assets/fonts").mkdir(parents=True, exist_ok=True)
+for font_file in sorted((root / "assets/fonts").glob("*.ttf")):
+    shutil.copy2(font_file, output / "assets/fonts" / font_file.name)
 shutil.copy2(root / "assets/icons/LICENSE", output / "licenses/Lucide.txt")
+if (root / "packaging/licenses/NotoSans-OFL.txt").exists():
+    shutil.copy2(root / "packaging/licenses/NotoSans-OFL.txt", output / "licenses/NotoSans-OFL.txt")
 qr_header = (root / "src/third_party/qrcodegen.hpp").read_text()
 (output / "licenses/QR-Code-generator.txt").write_text(qr_header[:qr_header.index("*/")+2])
 
@@ -198,15 +208,28 @@ for name,source in origins.items():
     package=package_paths.get(source) or package_paths.get("/usr/lib/x86_64-linux-gnu/"+name)
     if package:used_packages.add(package)
 manifest["system_library_packages"]={p:version_map[p] for p in sorted(used_packages) if p in version_map}
-manifest["local_sdk_packages"]=[p.name for p in sorted((root/".deps/debs").glob('*.deb'))]
+debs_dir = root / ".deps/debs"
+sdk_pkg_list = root / ".deps/root/sdk-packages.txt"
+if debs_dir.is_dir():
+    manifest["local_sdk_packages"] = [p.name for p in sorted(debs_dir.glob("*.deb"))]
+elif sdk_pkg_list.is_file():
+    manifest["local_sdk_packages"] = [line.strip() for line in sdk_pkg_list.read_text().splitlines() if line.strip()]
+else:
+    manifest["local_sdk_packages"] = []
 if (media / "bin/ffmpeg").exists():
-    manifest["ffmpeg"]="6.1.5 (SillyPlayer audio+artwork selected-codec build)"
-    shutil.copy2(root / "scripts/build-media.sh",output / "licenses/FFmpeg-build.sh")
-    shutil.copy2(root / ".deps/ffmpeg-6.1.5/COPYING.LGPLv2.1",output / "licenses/FFmpeg.txt")
+    manifest["ffmpeg"] = "6.1.5 (SillyPlayer audio+artwork selected-codec build)"
+    shutil.copy2(root / "scripts/build-media.sh", output / "licenses/FFmpeg-build.sh")
+    ff_license = root / "packaging/licenses/FFmpeg-LGPLv2.1.txt"
+    if not ff_license.exists():
+        ff_license = root / ".deps/ffmpeg-6.1.5/COPYING.LGPLv2.1"
+    if ff_license.exists():
+        shutil.copy2(ff_license, output / "licenses/FFmpeg.txt")
     (output / "licenses/FFmpeg-source.txt").write_text("Source: https://ffmpeg.org/releases/ffmpeg-6.1.5.tar.xz\nSHA256: 05fbe9db1f5452a3605bb1d9bf91da9d4bb08162891692e4f172b58c49109412\nExact configure/build recipe: FFmpeg-build.sh\n")
 if (media / "lib/libmpv.so.2").exists():
-    manifest["mpv"]="0.36.0 (SillyPlayer audio-only minimal build)"
-    mpv_license = root / ".deps/mpv-0.36.0/LICENSE.GPL"
+    manifest["mpv"] = "0.36.0 (SillyPlayer audio-only minimal build)"
+    mpv_license = root / "packaging/licenses/mpv-GPL.txt"
+    if not mpv_license.exists():
+        mpv_license = root / ".deps/mpv-0.36.0/LICENSE.GPL"
     if mpv_license.exists():
         shutil.copy2(mpv_license, output / "licenses/mpv.txt")
 (output / "DEPENDENCIES.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -223,14 +246,15 @@ for notice in sorted((output / "licenses").glob("*.txt")):
     notice.unlink()
 (output / "licenses/NOTICE.txt").write_text("".join(notices))
 archive = release_dir / (output.name + ".tar.xz")
-# solid tar.xz with x86 BCJ filter + LZMA2 preset 9e (64 MiB dict) gives max standard-tar compression
+# multi-threaded x86 BCJ + LZMA2 preset 6 capped at 400 MiB RAM runs ~6x faster than single-threaded -9e
+xz_preset = os.environ.get("XZ_PRESET", "6")
 with open(archive, "wb") as out_fh:
     tar_proc = subprocess.Popen(
         ["tar", "--sort=name", "-cf", "-", "-C", str(output.parent), output.name],
         stdout=subprocess.PIPE,
     )
     xz_proc = subprocess.Popen(
-        ["xz", "--x86", "--lzma2=preset=9e,dict=64MiB"],
+        ["xz", f"-T{pack_threads}", "--memlimit-compress=400MiB", "--x86", f"--lzma2=preset={xz_preset}"],
         stdin=tar_proc.stdout,
         stdout=out_fh,
     )
@@ -322,7 +346,8 @@ def populate_system_root(stage_root: Path):
     if stage_root.exists():
         shutil.rmtree(stage_root)
     opt_dir = stage_root / "opt/sillyplayer"
-    shutil.copytree(output, opt_dir, symlinks=True)
+    # hardlink staged files instead of duplicating 240 MiB twice across deb and arch stages
+    shutil.copytree(output, opt_dir, symlinks=True, copy_function=os.link)
     for unused in ("install.sh", "uninstall.sh"):
         p = opt_dir / unused
         if p.exists():
@@ -367,9 +392,10 @@ if shutil.which("dpkg-deb"):
     postrm.chmod(0o755)
     deb_path = release_dir / f"SillyPlayer-{version}-linux-amd64.deb"
     subprocess.run(
-        ["dpkg-deb", "--root-owner-group", "-Zxz", "-z9", "--build", str(deb_stage), str(deb_path)],
+        ["dpkg-deb", "--root-owner-group", f"--threads-max={pack_threads}", "-Zxz", f"-z{xz_preset}", "--build", str(deb_stage), str(deb_path)],
         check=True,
     )
+    shutil.rmtree(deb_stage, ignore_errors=True)
     deb_digest = hashlib.sha256(deb_path.read_bytes()).hexdigest()
     (sha_dir / (deb_path.name + ".sha256")).write_text(deb_digest + "  " + deb_path.name + "\n")
     print(f"DEB: {deb_path.stat().st_size / 1048576:.1f} MiB")
@@ -436,7 +462,7 @@ if shutil.which("zstd"):
         stdout=subprocess.PIPE,
     )
     zstd_proc = subprocess.Popen(
-        ["zstd", "-19", "-T0", "-q", "-f", "-o", str(pkg_path)],
+        ["zstd", "-15", f"-T{pack_threads}", "-q", "-f", "-o", str(pkg_path)],
         stdin=tar_proc.stdout,
     )
     tar_proc.stdout.close()
@@ -444,10 +470,13 @@ if shutil.which("zstd"):
     tar_rc = tar_proc.wait()
     if tar_rc != 0 or zstd_rc != 0:
         raise SystemExit(f"Arch package creation failed (tar={tar_rc}, zstd={zstd_rc})")
+    shutil.rmtree(arch_stage, ignore_errors=True)
     pkg_digest = hashlib.sha256(pkg_path.read_bytes()).hexdigest()
     (sha_dir / (pkg_path.name + ".sha256")).write_text(pkg_digest + "  " + pkg_path.name + "\n")
     print(f"PKG.TAR.ZST: {pkg_path.stat().st_size / 1048576:.1f} MiB")
     print(pkg_path)
 
+if os.environ.get("KEEP_STAGE") != "1":
+    shutil.rmtree(stage_root_dir, ignore_errors=True)
 print(f"Installed: {installed_bytes / 1048576:.1f} MiB")
 print(archive)

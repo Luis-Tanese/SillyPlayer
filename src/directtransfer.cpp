@@ -38,7 +38,8 @@ void DirectTransfer::request(bool resume) {
     req.setRawHeader("Range","bytes="+QByteArray::number(offset)+"-");
     req.setRawHeader("If-Range",checkpoint["validator"].toByteArray());
   }
-  reply=network.get(req);
+  if (!network) network = new QNetworkAccessManager(this);
+  reply=network->get(req);
   reply->setReadBufferSize(256*1024);
   auto current=reply;
   connect(current,&QNetworkReply::readyRead,this,&DirectTransfer::drain);

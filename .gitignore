@@ -5,6 +5,8 @@
 /.idea/
 /qa/
 /testing/
+AGENTS.md
+agents.md
 SillyCatProductionsBrandKit.zip
 *.user
 *.log

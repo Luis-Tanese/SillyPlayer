@@ -106,6 +106,21 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    private val importLocale =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                graph.task {
+                    val res = dev.sillyplayer.data.I18nCatalog.importLocale(graph.context, uri)
+                    res.onSuccess { opt ->
+                        graph.prefs.update { it.copy(language = opt.code) }
+                        graph.localeRevision.value += 1
+                        graph.message.value = "Imported ${opt.name}"
+                    }.onFailure { err ->
+                        graph.message.value = err.message ?: "Could not import locale file"
+                    }
+                }
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -171,6 +186,9 @@ class MainActivity : ComponentActivity() {
                                 "*/*",
                             )
                         )
+                    },
+                    importLocale = {
+                        importLocale.launch(arrayOf("application/json", "text/plain", "*/*"))
                     },
                 ),
             )

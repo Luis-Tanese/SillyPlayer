@@ -29,6 +29,7 @@ public:
   void updatePresence(const QVariantMap &track, bool playing, double positionSec,
                       double durationSec);
   void clearPresence();
+  void releaseNetwork();
   void shutdown();
 
   Q_INVOKABLE void clearCoverCache();
@@ -54,9 +55,10 @@ signals:
   void coverResolved(const QString &trackId, const QString &url);
 
 private:
+  QNetworkAccessManager *netManager();
   Store *s = nullptr;
   QLocalSocket socket;
-  QNetworkAccessManager net;
+  QNetworkAccessManager *net = nullptr;
   QPointer<QNetworkReply> activeReply;
   QTimer reconnectTimer;
   QTimer connectTimeout;

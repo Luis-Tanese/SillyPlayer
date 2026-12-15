@@ -2,6 +2,7 @@ package dev.sillyplayer.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -35,6 +36,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.distinctUntilChanged
+
+private const val LibraryCoverSize = 40
+
+private fun Modifier.libraryRowPadding() =
+    heightIn(min = 56.dp).padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
 
 private data class SongRow(val key: String, val track: Track, val member: Member? = null)
 private data class GroupRow(
@@ -145,6 +151,7 @@ fun MusicScreen(
         }
     }
     val showingSongs = tab == "Songs" || collectionId.isNotBlank()
+    val emptyLibrary = tab == "Songs" && collectionId.isBlank() && tracks.isEmpty() && query.isBlank() && !selecting
     // avoid depending on both tracks and trackById so each sync DB flush triggers one sort instead of two
     val orderedState by produceState<Pair<String, List<SongRow>>>(
         "" to emptyList(), showingSongs, tracks, membersByCollection, likes, recent, collectionId, sort, sortAsc, playlistSort, playlistSortAsc,
@@ -263,7 +270,7 @@ fun MusicScreen(
             } else false
         }
     ) {
-        if (prefs.musicDir.isBlank())
+        if (!emptyLibrary && prefs.musicDir.isBlank()) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -271,51 +278,21 @@ fun MusicScreen(
                 Text(tr("music.saveFolderHint"), Modifier.weight(1f), fontSize = 12.sp)
                 Action(tr("browse.downloadFolderChoose"), "folder") { pickers.folder("destination") }
             }
-        if (prefs.musicDir.isBlank()) PermissionNotice(pickers, compact = true)
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            PermissionNotice(pickers, compact = true)
+        }
+        SectionTabs(
+            tab,
+            listOf(
+                "Songs" to tr("music.tab.songs"),
+                "Playlists" to tr("music.tab.playlists"),
+                "Artists" to tr("music.tab.artists"),
+                "Albums" to tr("music.tab.albums"),
+                "Folders" to tr("music.tab.folders"),
+            ),
         ) {
-            for ((item, labelKey) in
-                listOf(
-                    "Songs" to "music.tab.songs",
-                    "Playlists" to "music.tab.playlists",
-                    "Artists" to "music.tab.artists",
-                    "Albums" to "music.tab.albums",
-                    "Folders" to "music.tab.folders",
-                )) {
-                val active = tab == item
-                Column(
-                    Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable {
-                            tab = item
-                            if (item == "Folders") folderPath = ""
-                            open("", "")
-                        }
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(
-                        tr(labelKey),
-                        fontSize = 14.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                        color =
-                            if (active) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Box(
-                        Modifier.width(24.dp)
-                            .height(2.dp)
-                            .clip(RoundedCornerShape(1.dp))
-                            .background(
-                                if (active) MaterialTheme.colorScheme.primary
-                                else androidx.compose.ui.graphics.Color.Transparent
-                            )
-                    )
-                }
-            }
+            tab = it
+            if (it == "Folders") folderPath = ""
+            open("", "")
         }
         if (collectionId.isNotBlank())
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -329,36 +306,29 @@ fun MusicScreen(
                 if (collectionId.startsWith("artist:")) {
                     val isPinned = collectionId in pinnedArtists
                     IconAction(
-                        "pin",
+                        if (isPinned) "pin-off" else "pin",
                         if (isPinned) tr("music.unpinArtist") else tr("music.pinArtist"),
                         tint = if (isPinned) MaterialTheme.colorScheme.primary else LocalContentColor.current,
                     ) {
                         togglePinArtist(collectionId)
                     }
                 }
-                if (orderedRows.isNotEmpty() && (collectionId == "liked" || collectionId == "recent" || collections.any { it.id == collectionId })) {
-                    IconAction("download", tr("music.exportPlaylist")) {
+                if (orderedRows.isNotEmpty() && (collectionId == "liked" || collectionId == "recent")) {
+                    IconAction("file-output", tr("music.exportPlaylist")) {
                         pickers.exportPlaylist(collectionId, collectionName)
                     }
                 }
-                if (collections.any { it.id == collectionId }) {
-                    val isPlaylist = collections.firstOrNull { it.id == collectionId }?.kind == "playlist"
-                    if (isPlaylist) {
-                        val isPinned = collectionId in pinnedPlaylists
-                        IconAction(
-                            "pin",
-                            if (isPinned) tr("music.unpinPlaylist") else tr("music.pinPlaylist"),
-                            tint = if (isPinned) MaterialTheme.colorScheme.primary else LocalContentColor.current,
-                        ) {
-                            togglePinPlaylist(collectionId)
-                        }
-                    }
-                    Action(if (editing) tr("common.done") else tr("music.reorder")) {
+                if (collectionById[collectionId]?.kind in listOf("playlist", "custom")) {
+                    IconAction("list-plus", tr("music.addSongs")) { showSongPicker = true }
+                    IconAction(
+                        if (editing) "check" else "arrow-down-up",
+                        if (editing) tr("common.done") else tr("music.reorder"),
+                    ) {
                         editing = !editing
                         closeSelection()
                     }
                     IconAction("ellipsis", tr("music.playlistOptions")) {
-                        collectionMenu = collections.first { it.id == collectionId }
+                        collectionMenu = collectionById[collectionId]
                     }
                 }
             }
@@ -367,34 +337,51 @@ fun MusicScreen(
                 ToolPillButton(tr("music.albums.generated"), active = albumType == "Generated") { albumType = "Generated" }
                 ToolPillButton(tr("music.albums.custom"), active = albumType == "Custom") { albumType = "Custom" }
             }
-        SearchBarField(
-            value = query,
-            onChange = { query = it },
-            placeholder =
-                when {
-                    collectionId.isNotBlank() ->
-                        if (collectionId == "liked" || collectionId == "recent" || collections.any { it.id == collectionId }) tr("music.search.playlist")
-                        else tr("music.search.collection")
-                    showingSongs -> tr("music.search.songs")
-                    tab == "Folders" -> if (folderPath.isNotEmpty()) tr("music.search.filterFolder") else tr("music.search.filterFolders")
-                    tab == "Playlists" -> tr("music.search.playlists")
-                    tab == "Artists" -> tr("music.search.artists")
-                    else -> tr("music.search.albums")
-                },
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-        )
-        if (showingSongs) {
-            if (!selecting) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (collections.any { it.id == collectionId && it.kind in listOf("playlist", "custom") }) {
-                        ToolPillButton(tr("common.add"), "plus") { showSongPicker = true }
+        if (!emptyLibrary) Row(
+            Modifier.fillMaxWidth().padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SearchBarField(
+                value = query,
+                onChange = { query = it },
+                placeholder =
+                    when {
+                        collectionId.isNotBlank() ->
+                            if (collectionId == "liked" || collectionId == "recent" || collections.any { it.id == collectionId }) tr("music.search.playlist")
+                            else tr("music.search.collection")
+                        showingSongs -> tr("music.search.songs")
+                        tab == "Folders" -> if (folderPath.isNotEmpty()) tr("music.search.filterFolder") else tr("music.search.filterFolders")
+                        tab == "Playlists" -> tr("music.search.playlists")
+                        tab == "Artists" -> tr("music.search.artists")
+                        else -> tr("music.search.albums")
+                    },
+                modifier = Modifier.weight(1f),
+            )
+            if (!showingSongs && (tab == "Playlists" || tab == "Albums" && albumType == "Custom")) {
+                var adding by remember { mutableStateOf(false) }
+                fun newCollection() {
+                    name = ""
+                    create = true
+                }
+                Box {
+                    IconAction("plus", tr(if (tab == "Playlists") "common.add" else "music.newAlbum")) {
+                        if (tab == "Playlists") adding = true else newCollection()
                     }
-                    ToolPillButton(tr("music.select"), "list-checks", enabled = rows.isNotEmpty()) { selecting = true }
-                    Spacer(Modifier.weight(1f))
+                    DropdownMenu(adding, { adding = false }) {
+                        ActionMenuItem("music.newPlaylist") {
+                            adding = false
+                            newCollection()
+                        }
+                        ActionMenuItem("music.importPlaylist") {
+                            adding = false
+                            pickers.importPlaylist()
+                        }
+                    }
+                }
+            }
+            when {
+                showingSongs && !selecting -> {
+                    IconAction("list-checks", tr("music.selectSongs"), enabled = rows.isNotEmpty()) { selecting = true }
                     if (collectionId.isBlank()) {
                         SortControl(
                             value = if (sort == "Recently added") "Recently Added" else sort,
@@ -432,12 +419,47 @@ fun MusicScreen(
                         )
                     }
                 }
-            } else {
+                !showingSongs && tab == "Playlists" -> {
+                    SortControl(
+                        value =
+                            when (playlistsTabSort) {
+                                "Default order" -> "Default Order"
+                                "Recently updated" -> "Recently Updated"
+                                else -> playlistsTabSort
+                            },
+                        ascending = playlistsTabSortAsc,
+                        options = listOf("Default Order", "Name", "Songs", "Duration", "Recently Updated"),
+                        onPick = { picked ->
+                            if (picked != playlistsTabSort) {
+                                playlistsTabSort = picked
+                                playlistsTabSortAsc = picked == "Default Order" || picked == "Name"
+                            }
+                        },
+                        onToggleDirection = { playlistsTabSortAsc = !playlistsTabSortAsc },
+                    )
+                }
+                !showingSongs && tab == "Artists" -> {
+                    SortControl(
+                        value = artistSort,
+                        ascending = artistSortAsc,
+                        options = listOf("Name", "Songs"),
+                        onPick = { picked ->
+                            if (picked != artistSort) {
+                                artistSort = picked
+                                artistSortAsc = picked == "Name"
+                            }
+                        },
+                        onToggleDirection = { artistSortAsc = !artistSortAsc },
+                    )
+                }
+            }
+        }
+        if (showingSongs) {
+            if (selecting) {
                 Surface(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                    shape = RoundedCornerShape(14.dp),
+                    shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
                     Row(
                         Modifier.fillMaxWidth().padding(start = 2.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
@@ -459,117 +481,85 @@ fun MusicScreen(
                             selected = if (all) emptyList() else rows.map { it.key }
                         }
                         Box {
-                            Action(
-                                tr("common.actions"),
+                            IconAction(
                                 "ellipsis",
+                                tr("common.actions"),
                                 enabled = chosen.isNotEmpty(),
                             ) {
                                 moreSelectionMenu = true
                             }
                             DropdownMenu(moreSelectionMenu, { moreSelectionMenu = false }) {
-                                DropdownMenuItem(
-                                    text = { Text(tr("music.bulk.playNext")) },
-                                    leadingIcon = { Glyph("skip-forward") },
-                                    onClick = {
-                                        moreSelectionMenu = false
-                                        g.engine.value?.addQueue(chosen.map { it.track }, true)
-                                        g.message.value = "${chosen.size} queued"
-                                        closeSelection()
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(tr("music.bulk.addToQueue")) },
-                                    leadingIcon = { Glyph("list-music") },
-                                    onClick = {
-                                        moreSelectionMenu = false
-                                        g.engine.value?.addQueue(chosen.map { it.track }, false)
-                                        g.message.value = "${chosen.size} queued"
-                                        closeSelection()
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(tr("music.bulk.addToPlaylist")) },
-                                    leadingIcon = { Glyph("plus") },
-                                    onClick = {
-                                        moreSelectionMenu = false
-                                        addTo = true
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(tr("music.bulk.editTags")) },
-                                    leadingIcon = { Glyph("pencil") },
-                                    onClick = {
-                                        moreSelectionMenu = false
-                                        batchArtist = ""
-                                        batchAlbum = ""
-                                        batchAlbumArtist = ""
-                                        batchCover = ""
-                                        batchEdit = true
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(tr("music.bulk.cleanTitles")) },
-                                    leadingIcon = { Glyph("check") },
-                                    onClick = {
-                                        moreSelectionMenu = false
-                                        val preview =
-                                            chosen
-                                                .distinctBy { it.track.id }
-                                                .mapNotNull { row ->
-                                                    val cleaned = cleanSongTitle(row.track.title)
-                                                    if (cleaned != row.track.title)
-                                                        Triple(row.track.id, row.track.title, cleaned)
-                                                    else null
-                                                }
-                                        if (preview.isEmpty()) {
-                                            g.message.value = "All selected titles are already clean"
-                                        } else {
-                                            cleanPreview = preview
-                                        }
-                                    },
-                                )
+                                ActionMenuItem("music.bulk.playNext") {
+                                    moreSelectionMenu = false
+                                    g.engine.value?.addQueue(chosen.map { it.track }, true)
+                                    g.message.value = "${chosen.size} queued"
+                                    closeSelection()
+                                }
+                                ActionMenuItem("music.bulk.addToQueue") {
+                                    moreSelectionMenu = false
+                                    g.engine.value?.addQueue(chosen.map { it.track }, false)
+                                    g.message.value = "${chosen.size} queued"
+                                    closeSelection()
+                                }
+                                ActionMenuItem("music.bulk.addToPlaylist") {
+                                    moreSelectionMenu = false
+                                    addTo = true
+                                }
+                                ActionMenuItem("music.bulk.editTags") {
+                                    moreSelectionMenu = false
+                                    batchArtist = ""
+                                    batchAlbum = ""
+                                    batchAlbumArtist = ""
+                                    batchCover = ""
+                                    batchEdit = true
+                                }
+                                ActionMenuItem("music.bulk.cleanTitles") {
+                                    moreSelectionMenu = false
+                                    val preview =
+                                        chosen
+                                            .distinctBy { it.track.id }
+                                            .mapNotNull { row ->
+                                                val cleaned = cleanSongTitle(row.track.title)
+                                                if (cleaned != row.track.title)
+                                                    Triple(row.track.id, row.track.title, cleaned)
+                                                else null
+                                            }
+                                    if (preview.isEmpty()) {
+                                        g.message.value = "All selected titles are already clean"
+                                    } else {
+                                        cleanPreview = preview
+                                    }
+                                }
                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                 if (collectionId == "liked" && chosen.isNotEmpty()) {
-                                    DropdownMenuItem(
-                                        text = { Text(tr("player.likeRemove")) },
-                                        leadingIcon = { Glyph("x") },
-                                        onClick = {
-                                            moreSelectionMenu = false
-                                            val idsToUnlike = chosen.map { it.track.id }.distinct()
-                                            g.task {
-                                                val removed = g.library.unlikeAll(idsToUnlike)
-                                                g.message.value = "Removed $removed from Liked Songs"
-                                            }
-                                            closeSelection()
-                                        },
-                                    )
+                                    ActionMenuItem("player.likeRemove") {
+                                        moreSelectionMenu = false
+                                        val idsToUnlike = chosen.map { it.track.id }.distinct()
+                                        g.task {
+                                            val removed = g.library.unlikeAll(idsToUnlike)
+                                            g.message.value = "Removed $removed from Liked Songs"
+                                        }
+                                        closeSelection()
+                                    }
                                 }
                                 if (collectionId.isNotBlank() && chosen.any { it.member != null }) {
                                     val removeBulkLabel =
-                                        if (collectionById[collectionId]?.kind == "custom") tr("music.removeFromAlbum")
-                                        else tr("music.removeFromPlaylist")
-                                    DropdownMenuItem(
-                                        text = { Text(removeBulkLabel) },
-                                        leadingIcon = { Glyph("x") },
-                                        onClick = {
-                                            moreSelectionMenu = false
-                                            g.task {
-                                                chosen
-                                                    .mapNotNull { it.member }
-                                                    .forEach { g.library.removeMember(it.id) }
-                                            }
-                                            closeSelection()
-                                        },
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = { Text(tr("music.bulk.moveToTrash"), color = MaterialTheme.colorScheme.error) },
-                                    leadingIcon = { Glyph("trash-2", tint = MaterialTheme.colorScheme.error) },
-                                    onClick = {
+                                        if (collectionById[collectionId]?.kind == "custom") "music.removeFromAlbum"
+                                        else "music.removeFromPlaylist"
+                                    ActionMenuItem(removeBulkLabel) {
                                         moreSelectionMenu = false
-                                        trash = true
-                                    },
-                                )
+                                        g.task {
+                                            chosen
+                                                .mapNotNull { it.member }
+                                                .forEach { g.library.removeMember(it.id) }
+                                        }
+                                        closeSelection()
+                                    }
+                                }
+                                ActionMenuItem("music.bulk.moveToTrash") {
+                                    moreSelectionMenu = false
+                                    trash = true
+                                }
                             }
                         }
                     }
@@ -722,12 +712,9 @@ fun MusicScreen(
             ) {
                 itemsIndexed(displayedRows, key = { _, row -> row.key }) { index, row ->
                     val dragging = canDragReorder && reorderState.draggedKey == row.key
-                    val removeLabel =
-                        when {
-                            collectionId == "liked" -> "Remove from Liked Songs"
-                            collectionById[collectionId]?.kind == "custom" -> "Remove from Album"
-                            else -> "Remove from Playlist"
-                        }
+                    val removeKey =
+                        if (collectionById[collectionId]?.kind == "custom") "music.removeFromAlbum"
+                        else "music.removeFromPlaylist"
                     val removeAction: (() -> Unit)? =
                         when {
                             row.member != null -> {
@@ -741,19 +728,11 @@ fun MusicScreen(
                                     }
                                 }
                             }
-                            collectionId == "liked" -> {
-                                val trackId = row.track.id
-                                {
-                                    g.task {
-                                        g.library.unlikeAll(listOf(trackId))
-                                        g.message.value = "Removed from Liked Songs"
-                                    }
-                                }
-                            }
                             else -> null
                         }
                     TrackListRow(
                         row.track,
+                        g,
                         row.key in selectedKeys,
                         selecting,
                         canDragReorder && row.member != null,
@@ -790,18 +769,25 @@ fun MusicScreen(
                             onExpand()
                         },
                         onAction = { onAction(row.track, it) },
-                        removeFromCollectionLabel = removeLabel,
+                        removeFromCollectionKey = removeKey,
                         onRemoveFromCollection = removeAction,
-                        likedFlow = remember(row.track.id) { g.dao.observeLiked(row.track.id).distinctUntilChanged() },
                     )
                 }
                 if (rows.isEmpty())
                     item {
-                        Hint(
-                            if (tracks.isEmpty())
-                                "Add local music or restore a desktop backup in Settings."
-                            else "No matching songs"
-                        )
+                        Column(
+                            Modifier.fillMaxWidth().padding(16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            when {
+                                query.isNotBlank() -> Hint(tr("music.empty.noMatchSongs"))
+                                collectionId.isNotBlank() -> Hint(tr("music.empty.noneHere"))
+                                else -> {
+                                    Hint(tr("music.empty.library"))
+                                    Action(tr("music.addFolder"), "folder") { pickers.folder("root") }
+                                }
+                            }
+                        }
                     }
             }
         } else if (tab == "Folders") {
@@ -883,14 +869,13 @@ fun MusicScreen(
                                 folderPath = sub.path
                                 query = ""
                             }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .libraryRowPadding(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
-                            Modifier.size(44.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp)),
+                            Modifier.size(LibraryCoverSize.dp)
+                                .clip(MaterialTheme.shapes.small)
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                             contentAlignment = Alignment.Center,
                         ) {
                             Glyph("folder", tint = MaterialTheme.colorScheme.primary)
@@ -923,6 +908,7 @@ fun MusicScreen(
                 itemsIndexed(visibleFolderTracks, key = { _, t -> "ftrack:${t.id}" }, contentType = { _, _ -> "track" }) { index, track ->
                     TrackListRow(
                         track = track,
+                        g = g,
                         onPlay = {
                             g.engine.value?.playTrack(
                                 track,
@@ -941,7 +927,6 @@ fun MusicScreen(
                             onExpand()
                         },
                         onAction = { onAction(track, it) },
-                        likedFlow = remember(track.id) { g.dao.observeLiked(track.id).distinctUntilChanged() },
                     )
                 }
                 if (visibleSubfolders.isEmpty() && visibleFolderTracks.isEmpty()) {
@@ -1079,61 +1064,6 @@ fun MusicScreen(
             val hasPlaylistMatches =
                 tab == "Playlists" && (pinnedItems.isNotEmpty() || systemGroups.isNotEmpty() || visibleGroups.isNotEmpty())
             val collectionListState = rememberSaveable(tab, albumType, groupsState.first, saver = LazyListState.Saver) { LazyListState() }
-            if (tab == "Playlists") {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        if (groups.size == 1) "1 playlist" else "${groups.size} playlists",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.weight(1f))
-                    SortControl(
-                        value =
-                            when (playlistsTabSort) {
-                                "Default order" -> "Default Order"
-                                "Recently updated" -> "Recently Updated"
-                                else -> playlistsTabSort
-                            },
-                        ascending = playlistsTabSortAsc,
-                        options = listOf("Default Order", "Name", "Songs", "Duration", "Recently Updated"),
-                        onPick = { picked ->
-                            if (picked != playlistsTabSort) {
-                                playlistsTabSort = picked
-                                playlistsTabSortAsc = picked == "Default Order" || picked == "Name"
-                            }
-                        },
-                        onToggleDirection = { playlistsTabSortAsc = !playlistsTabSortAsc },
-                    )
-                }
-            }
-            if (tab == "Artists") {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        if (groups.size == 1) "1 artist" else "${groups.size} artists",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.weight(1f))
-                    SortControl(
-                        value = artistSort,
-                        ascending = artistSortAsc,
-                        options = listOf("Name", "Songs"),
-                        onPick = { picked ->
-                            if (picked != artistSort) {
-                                artistSort = picked
-                                artistSortAsc = picked == "Name"
-                            }
-                        },
-                        onToggleDirection = { artistSortAsc = !artistSortAsc },
-                    )
-                }
-            }
             LazyColumn(Modifier.weight(1f), state = collectionListState) {
                 if (tab == "Playlists") {
                     items(pinnedItems, key = { "pinned:${it.id}" }, contentType = { "group" }) { group ->
@@ -1141,10 +1071,10 @@ fun MusicScreen(
                         Row(
                             Modifier.fillMaxWidth()
                                 .clickable { open(group.id, group.title) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .libraryRowPadding(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Artwork(group.cover)
+                            Artwork(group.cover, LibraryCoverSize, fallbackGlyph = "list-music")
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1155,89 +1085,33 @@ fun MusicScreen(
                                         overflow = TextOverflow.Ellipsis,
                                         fontSize = 14.sp,
                                     )
-                                    Glyph("pin", "Pinned", Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
+                                    Glyph("pin", tr("common.pinned"), Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
                                 }
                                 Text(
-                                    if (group.count == 1) "1 song" else "${group.count} songs",
+                                    tr(if (group.count == 1) "common.songs.one" else "common.songs.other", "count" to group.count),
                                     fontSize = 12.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                             if (collection != null) {
-                                IconAction("ellipsis", "Collection Actions") {
+                                IconAction("ellipsis", tr("music.collectionActions")) {
                                     collectionMenu = collection
                                 }
                             }
                         }
                     }
                 }
-                if ((tab == "Playlists" || tab == "Albums" && albumType == "Custom") && query.isBlank())
-                    item(contentType = "action") {
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .clickable {
-                                    name = ""
-                                    create = true
-                                }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(
-                                Modifier.size(44.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Glyph("plus", tint = MaterialTheme.colorScheme.primary)
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Text(
-                                if (tab == "Playlists") "New Playlist" else "New Album",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-                    }
-                if (tab == "Playlists" && query.isBlank())
-                    item(contentType = "action") {
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .clickable { pickers.importPlaylist() }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Box(
-                                Modifier.size(44.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Glyph("download", tint = MaterialTheme.colorScheme.primary)
-                            }
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(tr("music.importPlaylist"), fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                Text(
-                                    tr("music.importPlaylist.desc"),
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
                 if (tab == "Playlists") {
                     items(systemGroups, key = { "sys:${it.id}" }, contentType = { "system" }) { group ->
                         Row(
                             Modifier.fillMaxWidth()
                                 .clickable { open(group.id, group.title) }
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                .libraryRowPadding(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Artwork(
-                                group.cover,
-                                fallbackGlyph = if (group.id == "liked") "heart" else "rotate-ccw",
+                                group.cover, LibraryCoverSize,
+                                fallbackGlyph = if (group.id == "liked") "heart" else "history",
                             )
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
@@ -1268,10 +1142,17 @@ fun MusicScreen(
                     Row(
                         Modifier.fillMaxWidth()
                             .clickable { open(group.id, group.title) }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .libraryRowPadding(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Artwork(group.cover)
+                        Artwork(
+                            group.cover, LibraryCoverSize,
+                            fallbackGlyph = when {
+                                group.id.startsWith("artist:") -> "user-round"
+                                collection?.kind == "playlist" -> "list-music"
+                                else -> "music-2"
+                            },
+                        )
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1363,61 +1244,55 @@ fun MusicScreen(
             onDismissRequest = { collectionMenu = null },
             title = c.name,
             subtitle = tr(if (cMembers.size == 1) "common.songs.one" else "common.songs.other", "count" to cMembers.size),
-            icon = "list-music",
+            icon = if (isCustom) "music-2" else "list-music",
             actions = {
                 ModalTonalButton(tr("common.close")) { collectionMenu = null }
             },
         ) {
             if (!isCustom) {
-                ModalOptionRow(
-                    title = if (pinned) tr("music.unpinPlaylist") else tr("music.pinPlaylist"),
+                CollectionAction(
+                    key = if (pinned) "music.unpinPlaylist" else "music.pinPlaylist",
                     subtitle = if (pinned) tr("music.unpinPlaylist.desc") else tr("music.pinPlaylist.desc"),
-                    icon = "pin",
                     selected = pinned,
                 ) {
                     togglePinPlaylist(c.id)
                     collectionMenu = null
                 }
             }
-            ModalOptionRow(
-                title = if (isCustom) tr("music.editAlbum") else tr("music.editPlaylist"),
-                icon = "pencil",
+            CollectionAction(
+                key = if (isCustom) "music.editAlbum" else "music.editPlaylist",
             ) {
                 name = c.name
                 rename = c
                 collectionMenu = null
             }
-            ModalOptionRow(
-                title = tr("music.changeCover"),
-                icon = "image",
+            CollectionAction(
+                key = "music.changeCover",
             ) {
                 collectionMenu = null
                 pickers.image { uri ->
                     g.task { g.library.collection(c.name, c.kind, c.id, uri) }
                 }
             }
-            ModalOptionRow(
-                title = if (isCustom) tr("music.exportAlbum") else tr("music.exportPlaylist"),
-                icon = "download",
+            CollectionAction(
+                key = if (isCustom) "music.exportAlbum" else "music.exportPlaylist",
             ) {
                 collectionMenu = null
                 pickers.exportPlaylist(c.id, c.name)
             }
-            ModalOptionRow(
-                title = tr("music.removeDuplicates"),
+            CollectionAction(
+                key = "music.removeDuplicates",
                 subtitle =
                     if (dupCount > 0) tr(if (dupCount == 1) "music.removeDuplicates.found.one" else "music.removeDuplicates.found.other", "count" to dupCount)
                     else if (isCustom) tr("music.removeDuplicates.noneAlbum") else tr("music.removeDuplicates.nonePlaylist"),
-                icon = "list-checks",
             ) {
                 collectionMenu = null
                 if (dupCount > 0) removeDuplicatesTarget = c to dupCount
                 else g.message.value = "No duplicate songs in ${c.name}"
             }
-            ModalOptionRow(
-                title = if (isCustom) tr("music.deleteAlbum") else tr("music.deletePlaylist"),
+            CollectionAction(
+                key = if (isCustom) "music.deleteAlbum" else "music.deletePlaylist",
                 subtitle = tr("music.deleteCollection.desc"),
-                icon = "trash-2",
                 danger = true,
             ) {
                 delete = c
@@ -1432,7 +1307,7 @@ fun MusicScreen(
             tr("music.removeDuplicates"),
             { removeDuplicatesTarget = null },
             danger = true,
-            icon = "list-checks",
+            icon = "files",
         ) {
             g.task {
                 val removed = g.library.removeDuplicates(c.id)
@@ -1446,13 +1321,12 @@ fun MusicScreen(
             onDismissRequest = { artistMenu = null },
             title = artistName,
             subtitle = tr("music.artistActions"),
-            icon = "music-2",
+            icon = "user-round",
             actions = { ModalTonalButton(tr("common.close")) { artistMenu = null } },
         ) {
-            ModalOptionRow(
-                title = if (pinned) tr("music.unpinArtist") else tr("music.pinArtist"),
+            CollectionAction(
+                key = if (pinned) "music.unpinArtist" else "music.pinArtist",
                 subtitle = if (pinned) tr("music.unpinArtist.desc") else tr("music.pinArtist.desc"),
-                icon = "pin",
                 selected = pinned,
             ) {
                 togglePinArtist(artistId)
@@ -1562,10 +1436,10 @@ fun MusicScreen(
             onDismissRequest = { cleanPreview = null },
             title = tr(if (changes.size == 1) "music.bulk.cleanTitlesTitleCount.one" else "music.bulk.cleanTitlesTitleCount.other", "count" to changes.size),
             subtitle = tr("music.bulk.cleanTitlesHint"),
-            icon = "check",
+            icon = "sparkles",
             actions = {
                 ModalTonalButton(tr("common.cancel")) { cleanPreview = null }
-                ModalPrimaryButton(tr(if (changes.size == 1) "music.bulk.cleanButton.one" else "music.bulk.cleanButton.other", "count" to changes.size), icon = "check") {
+                ModalPrimaryButton(tr(if (changes.size == 1) "music.bulk.cleanButton.one" else "music.bulk.cleanButton.other", "count" to changes.size), icon = "sparkles") {
                     val ids = changes.map { it.first }
                     cleanPreview = null
                     closeSelection()
@@ -1585,10 +1459,22 @@ fun MusicScreen(
     }
 }
 
+@Composable
+private fun CollectionAction(
+    key: String,
+    subtitle: String = "",
+    selected: Boolean = false,
+    danger: Boolean = false,
+    onClick: () -> Unit,
+) {
+    ModalOptionRow(tr(key), subtitle, menuIcon(key), selected, danger, onClick = onClick)
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun TrackListRow(
+private fun TrackListRow(
     track: Track,
+    g: Graph,
     selected: Boolean = false,
     selecting: Boolean = false,
     reordering: Boolean = false,
@@ -1601,9 +1487,8 @@ fun TrackListRow(
     onExpand: () -> Unit,
     onAction: (String) -> Unit,
     onStep: (Int) -> Unit = {},
-    removeFromCollectionLabel: String = "Remove from Playlist",
+    removeFromCollectionKey: String = "music.removeFromPlaylist",
     onRemoveFromCollection: (() -> Unit)? = null,
-    likedFlow: kotlinx.coroutines.flow.Flow<Boolean>? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
     Row(
@@ -1617,14 +1502,14 @@ fun TrackListRow(
                 onClick = { if (selecting) onSelect() else onPlay() },
                 onLongClick = if (enableLongClick) onLong else null,
             )
-            .padding(start = 12.dp, end = 5.dp, top = 8.dp, bottom = 8.dp),
+            .libraryRowPadding(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (selecting) Checkbox(selected, if (enableLongClick) ({ onSelect() }) else null, Modifier.size(32.dp))
         if (reordering) {
             if (dragHandle != null) dragHandle() else DragGrip(onStep)
         }
-        Artwork(track.art, 44, Modifier.clickable { if (selecting) onSelect() else onExpand() })
+        Artwork(track.art, LibraryCoverSize, Modifier.clickable { if (selecting) onSelect() else onExpand() })
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -1661,48 +1546,40 @@ fun TrackListRow(
         Box {
             IconAction("ellipsis", tr("player.songActions")) { menu = true }
             if (menu) {
-                val liked by (likedFlow ?: remember { flowOf(false) }).collectAsStateWithLifecycle(false)
+                val liked by remember(track.id) { g.dao.observeLiked(track.id) }.collectAsStateWithLifecycle(false)
+                val prefs by g.prefs.state.collectAsStateWithLifecycle()
+                val artist = remember(track.artist) { splitArtists(track.artist).firstOrNull()?.trim().orEmpty() }
+                fun runAction(action: String) {
+                    menu = false
+                    onAction(action)
+                }
                 DropdownMenu(true, { menu = false }) {
-                    val likeLabel =
-                        if (likedFlow == null) tr("player.likeToggle")
-                        else if (liked) tr("player.likeRemove") else tr("player.likeAdd")
-                    for ((label, action, icon) in
-                        listOf(
-                            Triple(tr("music.bulk.playNext"), "next", "skip-forward"),
-                            Triple(tr("music.bulk.addToPlaylist"), "add", "list-music"),
-                            Triple(tr("player.speed"), "speed", "play"),
-                            Triple(tr("player.songVolume"), "volume", "volume-2"),
-                            Triple(tr("player.eq"), "eq", "settings"),
-                            Triple(likeLabel, "like", if (liked) "heart-filled" else "heart"),
-                            Triple(tr("player.metadata.title"), "metadata", "pencil"),
-                            Triple(tr("player.songInfo"), "info", "info"),
-                            Triple(tr("player.sourceLink"), "link", "external-link"),
-                        )) DropdownMenuItem(
-                        text = { Text(label) },
-                        leadingIcon = { Glyph(icon) },
-                        onClick = {
-                            menu = false
-                            onAction(action)
-                        },
-                    )
-                    if (onRemoveFromCollection != null) {
-                        DropdownMenuItem(
-                            text = { Text(removeFromCollectionLabel) },
-                            leadingIcon = { Glyph("x") },
-                            onClick = {
-                                menu = false
-                                onRemoveFromCollection()
-                            },
-                        )
+                    ActionMenuItem("music.bulk.playNext") { runAction("next") }
+                    ActionMenuItem("music.bulk.addToPlaylist") { runAction("add") }
+                    ActionMenuItem("player.speed") { runAction("speed") }
+                    ActionMenuItem("player.songVolume") { runAction("volume") }
+                    ActionMenuItem("player.eq") { runAction("eq") }
+                    ActionMenuItem(if (liked) "player.likeRemove" else "player.likeAdd") { runAction("like") }
+                    val excluded = track.id in prefs.excludedShuffleTracks
+                    ActionMenuItem(if (excluded) "player.shuffle.includeSong" else "player.shuffle.excludeSong") {
+                        runAction("excludeTrack")
                     }
-                    DropdownMenuItem(
-                        text = { Text(tr("music.bulk.moveToTrash"), color = MaterialTheme.colorScheme.error) },
-                        leadingIcon = { Glyph("trash-2", tint = MaterialTheme.colorScheme.error) },
-                        onClick = {
+                    if (artist.isNotEmpty() && !artist.equals("Unknown artist", true)) {
+                        val artistExcluded = prefs.excludedShuffleArtists.any { it.equals(artist, true) }
+                        ActionMenuItem(if (artistExcluded) "player.shuffle.includeArtist" else "player.shuffle.excludeArtist") {
+                            runAction("excludeArtist")
+                        }
+                    }
+                    if (onRemoveFromCollection != null) {
+                        ActionMenuItem(removeFromCollectionKey) {
                             menu = false
-                            onAction("trash")
-                        },
-                    )
+                            onRemoveFromCollection()
+                        }
+                    }
+                    ActionMenuItem("player.metadata.title") { runAction("metadata") }
+                    ActionMenuItem("player.songInfo") { runAction("info") }
+                    ActionMenuItem("player.sourceLink") { runAction("link") }
+                    ActionMenuItem("music.bulk.moveToTrash") { runAction("trash") }
                 }
             }
         }
@@ -1747,7 +1624,7 @@ fun PlaylistChooser(
         onDismissRequest = onDismiss,
         title = tr("music.bulk.addToPlaylist"),
         subtitle = tr(if (ids.size == 1) "common.songsSelected.one" else "common.songsSelected.other", "count" to ids.size),
-        icon = "list-music",
+        icon = menuIcon("music.bulk.addToPlaylist"),
         actions = { ModalTonalButton(tr("common.close"), onClick = onDismiss) },
     ) {
         SearchBarField(
@@ -1839,7 +1716,7 @@ fun PlaylistChooser(
                         Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Artwork(cover, 40)
+                        Artwork(cover, 40, fallbackGlyph = "list-music")
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1897,50 +1774,46 @@ private fun PlaylistSongPicker(tracks: List<Track>, onDismiss: () -> Unit, onAdd
     AppModalDialog(
         onDismissRequest = onDismiss,
         title = tr("music.addSongs"),
-        subtitle = tr(if (selected.size == 1) "common.songsSelected.one" else "common.songsSelected.other", "count" to selected.size),
-        icon = "plus",
+        compact = true,
+        icon = "list-plus",
         actions = {
             ModalTonalButton(tr("common.cancel"), onClick = onDismiss)
-            ModalPrimaryButton(tr("music.addCount", "count" to selected.size), icon = "check", enabled = selected.isNotEmpty()) {
+            ModalPrimaryButton(tr("music.addCount", "count" to selected.size), icon = "list-plus", enabled = selected.isNotEmpty()) {
                 onAdd(tracks.asSequence().filter { it.id in selectedIds }.map { it.id }.toList())
             }
         },
     ) {
         SearchBarField(query, { query = it }, tr("music.search.library"))
         if (filtered.isEmpty()) Hint(if (tracks.isEmpty()) tr("music.empty.library") else tr("music.empty.noMatchSongs"))
-        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 280.dp)) {
             items(filtered, key = { it.id }) { track ->
-                val isChecked = track.id in selectedIds
-                Surface(
-                    onClick = {
-                        selected = if (isChecked) selected - track.id else selected + track.id
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (isChecked) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(1.dp, if (isChecked) MaterialTheme.colorScheme.primary.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Checkbox(isChecked, onCheckedChange = null)
-                        Spacer(Modifier.width(4.dp))
-                        Artwork(track.art, 42)
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
-                            Text(
-                                track.artist + if (!track.available) " · " + tr("common.unavailable") else "",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+                val checked = track.id in selectedIds
+                val detail = track.artist + if (!track.available) " · " + tr("common.unavailable") else ""
+                MusicPickerRow(track.title, detail, track.art, checked) {
+                    selected = if (checked) selected - track.id else selected + track.id
                 }
             }
+        }
+    }
+}
+
+@Composable
+internal fun MusicPickerRow(title: String, subtitle: String, art: String, checked: Boolean, toggle: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+            .background(if (checked) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else androidx.compose.ui.graphics.Color.Transparent)
+            .toggleable(checked, role = androidx.compose.ui.semantics.Role.Checkbox) { toggle() }
+            .libraryRowPadding(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Checkbox(checked, onCheckedChange = null)
+        Artwork(art, 40)
+        Column(Modifier.weight(1f)) {
+            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+            if (subtitle.isNotBlank())
+                Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

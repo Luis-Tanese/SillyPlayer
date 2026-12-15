@@ -7,6 +7,7 @@
 #include <QFileInfo>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -340,20 +341,19 @@ bool Player::ensureMpv() {
         qMakePair("idle", "yes"), qMakePair("keep-open", "no"),
         qMakePair("audio-display", "no"), qMakePair("replaygain", "no"),
         qMakePair("ad-lavc-threads", "1"), qMakePair("vd-lavc-threads", "1"),
-        qMakePair("demuxer-lavf-probesize", "2097152"),
+        qMakePair("demuxer-lavf-probesize", "524288"),
         qMakePair("demuxer-lavf-analyzeduration", "5"),
         qMakePair("volume-max", "300")})
     mpv_set_option_string(m, pair.first, pair.second);
   mpv_set_option_string(m, "vo", videoEnabled ? "libmpv" : "null");
   mpv_set_option_string(m, "vid", videoEnabled ? "auto" : "no");
   if (!videoEnabled) {
-    // enable bounded demuxer cache even for local files so mpv/demux reads in one burst and stays asleep
-    // a 1s audio buffer pairs with low-water batch wakeups in libmpv without delaying pause, seek, or fades
+    // keep demuxer cache bounded so mpv reads in bursts without holding 5+ mib of heap during local playback
     mpv_set_option_string(m, "cache", "yes");
-    mpv_set_option_string(m, "demuxer-max-bytes", "4MiB");
-    mpv_set_option_string(m, "demuxer-max-back-bytes", "1MiB");
-    mpv_set_option_string(m, "cache-secs", "300");
-    mpv_set_option_string(m, "audio-buffer", "1.0");
+    mpv_set_option_string(m, "demuxer-max-bytes", "1536KiB");
+    mpv_set_option_string(m, "demuxer-max-back-bytes", "512KiB");
+    mpv_set_option_string(m, "cache-secs", "180");
+    mpv_set_option_string(m, "audio-buffer", "0.5");
     mpv_set_option_string(m, "audio-client-name", "SillyPlayer");
 #ifdef Q_OS_LINUX
     mpv_set_option_string(m, "pipewire-buffer", "200");
@@ -392,6 +392,7 @@ bool Player::ensureMpv() {
   sentPitch = false;
   pitchFilterActive = false;
   writeVolume();
+  applyAudioOutputProps();
   if (!eqFilter.isEmpty()) updateFilters();
   if (std::abs(playbackSpeed - 1.0) > 0.0001 || pitchFollows) flushSpeed();
   return true;
@@ -793,26 +794,90 @@ QVariantMap Player::bufferStats() const {
   double seconds=0;if(mpv_get_property(m,"options/cache-secs",MPV_FORMAT_DOUBLE,&seconds)>=0) result["cache-secs"]=seconds;
   return result;
 }
-void Player::setEq(bool enabled, const QVariantList &gains) {
-  QString nextFilter;
-  if (enabled) {
-    QStringList filters;
-    double peak = 0;
-    int freqs[] = {31,62,125,250,500,1000,2000,4000,8000,16000};
+void Player::applyAudioOutputProps() {
+  if (!m) return;
+  const QByteArray dev = selectedAudioDevice.trimmed().isEmpty() ? QByteArray("auto") : selectedAudioDevice.toUtf8();
+  mpv_set_property_string(m, "audio-device", dev.constData());
+}
+
+void Player::rebuildEqFilter() {
+  QStringList filters;
+  double peak = 0.0;
+  if (eqEnabledState) {
+    static constexpr int freqs[10] = {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
     for (int i = 0; i < 10; ++i) {
-      double g = std::clamp(gains.value(i).toDouble(), -12.0, 12.0);
-      if (std::abs(g) < 0.01) continue;
+      const double g = std::clamp(eqGainsState.value(i).toDouble(), -12.0, 12.0);
+      if (!std::isfinite(g) || std::abs(g) < 0.05) continue;
       peak = std::max(peak, g);
-      filters << QString("equalizer=f=%1:t=o:w=1:g=%2").arg(freqs[i]).arg(g);
+      filters << QString("equalizer=f=%1:t=o:w=1:g=%2").arg(freqs[i]).arg(g, 0, 'f', 2);
     }
-    if (!filters.isEmpty()) {
-      if (peak > 0.01) filters.prepend(QString("volume=%1dB").arg(-peak));
-      nextFilter = "lavfi=[" + filters.join(',') + "]:o=\"threads=1\"";
-    }
+  }
+  const double bass = std::clamp(dspBassDb, -12.0, 12.0), treble = std::clamp(dspTrebleDb, -12.0, 12.0);
+  if (std::abs(bass) >= 0.05) { peak += std::max(0.0, bass); filters << QString("equalizer=f=80:t=o:w=1.8:g=%1").arg(bass, 0, 'f', 2); }
+  if (std::abs(treble) >= 0.05) { peak += std::max(0.0, treble); filters << QString("equalizer=f=10000:t=o:w=1.8:g=%1").arg(treble, 0, 'f', 2); }
+  const double manualPreamp = std::clamp(dspPreampDb, -12.0, 12.0);
+  const double netPreamp = std::clamp(manualPreamp - ((dspAutoPreamp && peak > 0.05) ? peak : 0.0), -24.0, 12.0);
+  // keep the stereo output open so changing mono doesn't drop buffered audio
+  if (dspMono) filters << "aformat=channel_layouts=mono" << "aformat=channel_layouts=stereo";
+  QString nextFilter;
+  if (!filters.isEmpty() || std::abs(manualPreamp) >= 0.05) {
+    if (std::abs(netPreamp) >= 0.05) filters.prepend(QString("volume=%1dB").arg(QString::number(netPreamp, 'g', 4)));
+    // add gentle lookahead limiter whenever total positive gain can clip PCM samples
+    if (peak + netPreamp > 0.05) filters << "alimiter=limit=0.97:attack=5:release=50";
+    if (!filters.isEmpty()) nextFilter = "lavfi=[" + filters.join(',') + "]:o=\"threads=1\"";
   }
   if (nextFilter == eqFilter) return;
   eqFilter = nextFilter;
   if (m) updateFilters();
+}
+
+void Player::setEq(bool enabled, const QVariantList &gains) {
+  eqEnabledState = enabled;
+  eqGainsState = gains;
+  rebuildEqFilter();
+}
+
+void Player::setDsp(bool autoPreamp, double preampDb, double bassDb, double trebleDb, bool mono) {
+  auto clampDb = [](double v) { return std::isfinite(v) ? std::clamp(v, -12.0, 12.0) : 0.0; };
+  dspAutoPreamp = autoPreamp;
+  dspPreampDb = clampDb(preampDb);
+  dspBassDb = clampDb(bassDb);
+  dspTrebleDb = clampDb(trebleDb);
+  dspMono = mono;
+  rebuildEqFilter();
+}
+
+QVariantList Player::audioDevices() const {
+  QVariantList out{QVariantMap{{"name", "auto"}, {"description", "System default"}}};
+  mpv_node node{};
+  if (!m || mpv_get_property(m, "audio-device-list", MPV_FORMAT_NODE, &node) < 0) return out;
+  if (node.format == MPV_FORMAT_NODE_ARRAY && node.u.list) {
+    QSet<QString> seen{"auto"};
+    for (int i = 0; i < node.u.list->num; ++i) {
+      const auto &item = node.u.list->values[i];
+      if (item.format != MPV_FORMAT_NODE_MAP || !item.u.list) continue;
+      QString name, desc;
+      for (int k = 0; k < item.u.list->num; ++k) {
+        const auto &val = item.u.list->values[k];
+        if (!item.u.list->keys[k] || val.format != MPV_FORMAT_STRING || !val.u.string) continue;
+        if (std::strcmp(item.u.list->keys[k], "name") == 0) name = QString::fromUtf8(val.u.string);
+        else if (std::strcmp(item.u.list->keys[k], "description") == 0) desc = QString::fromUtf8(val.u.string);
+      }
+      if (name.isEmpty() || seen.contains(name) || name.startsWith("alsa/dmix:") ||
+          name.startsWith("alsa/plughw:") || name.startsWith("alsa/surround")) continue;
+      seen.insert(name);
+      out << QVariantMap{{"name", name}, {"description", desc.isEmpty() ? name : desc}};
+    }
+  }
+  mpv_free_node_contents(&node);
+  return out;
+}
+
+void Player::setAudioDevice(const QString &device) {
+  const QString clean = device.trimmed().isEmpty() ? QString("auto") : device.trimmed();
+  if (selectedAudioDevice == clean) return;
+  selectedAudioDevice = clean;
+  if (m) applyAudioOutputProps();
 }
 void Player::stop() {
   pausePlayback();

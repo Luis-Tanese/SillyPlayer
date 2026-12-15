@@ -5,7 +5,24 @@ import QtQuick.Layouts
 FocusScope {
     id: bar
     required property var shell
-    implicitHeight: 88
+    readonly property bool compactVolume: bar.width <= 780
+    property real lastVolume: 70
+    onCompactVolumeChanged: if (!compactVolume && volumePopup.opened) volumePopup.close()
+    Connections {
+        target: music
+        function onVolumeChanged() {
+            if (music.volume > 0) bar.lastVolume = music.volume;
+        }
+    }
+    function toggleMute() {
+        music.volume = music.volume > 0 ? 0 : Math.max(1, bar.lastVolume);
+    }
+    function stepVolume(deltaY) {
+        if (!deltaY) return;
+        const step = deltaY > 0 ? 5 : -5;
+        music.volume = Math.max(0, Math.min(100, Math.round(music.volume + step)));
+    }
+    implicitHeight: 72
     Rectangle {
         anchors.fill: parent
         color: Theme.base
@@ -25,20 +42,20 @@ FocusScope {
     }
     RowLayout {
         anchors.fill: parent
-        anchors.topMargin: 15
-        anchors.bottomMargin: 13
-        anchors.leftMargin: 28
-        anchors.rightMargin: 28
+        anchors.topMargin: 8
+        anchors.bottomMargin: 6
+        anchors.leftMargin: Theme.pageMargin(bar.width)
+        anchors.rightMargin: Theme.pageMargin(bar.width)
         spacing: bar.width > 800 ? 24 : 10
         RowLayout {
             Layout.fillWidth: true
             Layout.preferredWidth: bar.width * 0.30
             Layout.minimumWidth: 155
-            spacing: 13
+            spacing: 12
             Art {
                 source: app.current.art || ""
-                implicitWidth: 48
-                implicitHeight: 48
+                implicitWidth: Theme.coverSize
+                implicitHeight: Theme.coverSize
                 interactive: !!app.current.id
                 onClicked: shell.expand()
             }
@@ -71,10 +88,11 @@ FocusScope {
                 }
                 Label {
                     Layout.fillWidth: true
+                    visible: !!app.current.id || !!music.error || (youtubePlayer.loaded && !youtubePlayer.paused)
                     text: music.error ? Theme.t("player.error", {error: music.error}) : youtubePlayer.loaded && !youtubePlayer.paused ? Theme.t("player.pausedForBrowse", {provider: online.providerName}) : (app.current.artist || Theme.t("player.localLibrary"))
                     color: music.error ? Theme.danger : Theme.muted
                     elide: Text.ElideRight
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.detailSize
                 }
                 Label {
                     objectName: "playlistContext"
@@ -118,7 +136,7 @@ FocusScope {
             }
             FlatButton {
                 enabled: !!app.current.id
-                glyph: "heart"
+                glyph: app.currentLiked ? "heart-filled" : "heart"
                 hint: app.currentLiked ? Theme.t("player.likeRemove") : Theme.t("player.likeAdd")
                 checked: app.currentLiked
                 onClicked: app.like(app.current.id)
@@ -138,7 +156,7 @@ FocusScope {
                 Layout.fillWidth: true
             }
             Label {
-                visible: bar.width > 1020
+                visible: bar.width > 1020 && !!app.current.id
                 text: visible ? (app.time(music.positionSeconds) + " / " + (music.duration > 0 ? app.time(music.duration) : "–:––")) : ""
                 color: Theme.muted
                 font.pixelSize: 10
@@ -152,18 +170,85 @@ FocusScope {
                 onClicked: shell.showSleepTimer()
             }
             FlatButton {
+                id: volumeButton
+                objectName: "musicVolumeButton"
                 glyph: music.volume > 0 ? "volume-2" : "volume-x"
-                hint: Theme.t("player.mute")
-                onClicked: music.volume = music.volume > 0 ? 0 : 70
+                hint: bar.compactVolume ? Theme.t("player.volume") + " (" + Math.round(music.volume) + "%)" : Theme.t("player.mute")
+                checked: volumePopup.visible
+                onClicked: {
+                    if (bar.compactVolume) {
+                        // same jack-in-the-box guard as AppMenu so a second click closes the volume popover cleanly
+                        if (volumePopup.opened || (Date.now() - volumePopup.closedAtMs) < 250) volumePopup.close();
+                        else volumePopup.open();
+                    } else {
+                        bar.toggleMute();
+                    }
+                }
+                WheelHandler {
+                    onWheel: event => {
+                        bar.stepVolume(event.angleDelta.y);
+                        event.accepted = true;
+                    }
+                }
+                Popup {
+                    id: volumePopup
+                    objectName: "compactVolumePopup"
+                    property double closedAtMs: 0
+                    onClosed: closedAtMs = Date.now()
+                    parent: volumeButton
+                    x: volumeButton.width - width
+                    y: -height - 8
+                    padding: 10
+                    margins: 8
+                    closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+                    background: Rectangle {
+                        radius: Theme.controlRadius
+                        color: Theme.base
+                        border.color: Theme.rail
+                    }
+                    contentItem: RowLayout {
+                        spacing: 8
+                        FlatButton {
+                            objectName: "compactVolumeMute"
+                            glyph: music.volume > 0 ? "volume-2" : "volume-x"
+                            hint: Theme.t("player.mute")
+                            onClicked: bar.toggleMute()
+                        }
+                        VolumeSlider {
+                            id: compactVolumeSlider
+                            objectName: "compactMusicVolume"
+                            Layout.preferredWidth: 132
+                            backend: music
+                            Accessible.name: Theme.t("player.volume")
+                        }
+                        Label {
+                            text: Math.round(music.volume) + "%"
+                            color: Theme.muted
+                            font.pixelSize: 11
+                            horizontalAlignment: Text.AlignRight
+                            Layout.preferredWidth: 34
+                        }
+                    }
+                }
             }
-            VolumeSlider {
-                objectName: "musicVolume"
-                visible: bar.width > 780
-                Layout.preferredWidth: 98
-                from: 0
-                to: 100
-                backend: music
-                Accessible.name: Theme.t("player.volume")
+            Item {
+                Layout.preferredWidth: bar.compactVolume ? 0 : 98
+                implicitHeight: volume.implicitHeight
+                VolumeSlider {
+                    id: volume
+                    objectName: "musicVolume"
+                    visible: parent.width > 0
+                    anchors.fill: parent
+                    backend: music
+                    Accessible.name: Theme.t("player.volume")
+                }
+                WheelHandler {
+                    enabled: volume.visible
+                    onWheel: event => {
+                        bar.stepVolume(event.angleDelta.y);
+                        event.accepted = true;
+                    }
+                }
             }
         }
     }

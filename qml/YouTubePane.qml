@@ -18,7 +18,7 @@ FocusScope {
             const state = pane.sourceViews[pane.shownProvider] || {query: "", scroll: 0};
             query.text = state.query;
             shell.closeVideo();
-            Qt.callLater(function() { results.contentY = Math.max(0, Math.min(state.scroll, results.contentHeight - results.height)); });
+            Qt.callLater(function() { results.cancelFlick(); results.contentY = Math.max(0, Math.min(state.scroll, Math.max(0, results.contentHeight - results.height))); });
         }
     }
     function focusSearch() {
@@ -33,18 +33,20 @@ FocusScope {
     }
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: pane.width > 700 ? 32 : 20
-        spacing: 18
+        anchors.margins: Theme.pageMargin(pane.width)
+        spacing: Theme.pageGap
         RowLayout {
             Layout.fillWidth: true
-            spacing: 6
+            spacing: 2
             Repeater {
                 model: [{id: "youtube", name: "YouTube"}, {id: "soundcloud", name: "SoundCloud"}, {id: "direct", name: Theme.t("browse.directLink")}]
                 FlatButton {
                     required property var modelData
                     objectName: "provider_" + modelData.id
                     text: modelData.name
-                    navigation: true
+                    leftPadding: pane.width < 420 ? 6 : 12
+                    rightPadding: leftPadding
+                    Layout.minimumWidth: implicitWidth
                     checked: online.activeProvider === modelData.id
                     onClicked: online.setActiveProvider(modelData.id)
                 }
@@ -67,6 +69,10 @@ FocusScope {
                 search: true
                 placeholderText: online.activeProvider === "direct" ? Theme.t("browse.directPlaceholder") : Theme.t("browse.searchPlaceholder", {provider: online.providerName})
                 onAccepted: pane.submitSearch()
+            }
+            HelpButton {
+                visible: online.activeProvider === "direct"
+                explanation: Theme.t("browse.directHelp")
             }
             FlatButton {
                 objectName: "downloadYouTubePlaylist"
@@ -124,18 +130,10 @@ FocusScope {
             }
             FlatButton {
                 text: Theme.t("browse.clearHistory")
+                glyph: "trash-2"
                 visible: online.history.length > 0
                 onClicked: online.clearHistory()
             }
-        }
-        Label {
-            visible: online.activeProvider === "direct"
-            text: Theme.t("browse.directHelp")
-            Layout.fillWidth: true
-            wrapMode: Text.WordWrap
-            color: Theme.muted
-            font.pixelSize: 13
-            lineHeight: 1.4
         }
         Item { visible: online.activeProvider === "direct"; Layout.fillHeight: true }
         ListView {
@@ -144,11 +142,12 @@ FocusScope {
             visible: !shell.videoOpen && online.activeProvider !== "direct"
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Component.onCompleted: Theme.tuneScroll(this)
             model: StableListModel {
                 rows: online.results
             }
             clip: true
-            spacing: 6
+            spacing: 2
             ScrollBar.vertical: ScrollBar {
             }
             delegate: Rectangle {
@@ -157,7 +156,7 @@ FocusScope {
                 required property var record
                 property bool lookingUp: online.downloadResolving && online.downloadLookupUrl === record.webpage_url
                 width: results.width
-                height: pane.width > 650 ? 116 : 96
+                height: pane.width > 650 ? 88 : 76
                 color: hover.hovered ? Qt.alpha(Theme.hover, 0.42) : "transparent"
                 radius: 10
                 HoverHandler {
@@ -171,9 +170,9 @@ FocusScope {
                 RowLayout {
                     anchors.fill: parent
                     anchors.margins: 8
-                    spacing: 18
+                    spacing: 12
                     Rectangle {
-                        Layout.preferredWidth: pane.width > 650 ? 176 : 120
+                        Layout.preferredWidth: pane.width > 650 ? 128 : 96
                         Layout.preferredHeight: width * 9 / 16
                         color: Theme.surface
                         radius: 8
@@ -212,11 +211,11 @@ FocusScope {
                     }
                     ColumnLayout {
                         Layout.fillWidth: true
-                        spacing: 7
+                        spacing: 2
                         Label {
                             text: result.record.title || Theme.t("common.unknownTitle")
                             color: Theme.text
-                            font.pixelSize: pane.width > 650 ? 15 : 13
+                            font.pixelSize: pane.width > 650 ? Theme.bodySize : 13
                             font.weight: Font.Medium
                             maximumLineCount: 2
                             wrapMode: Text.WordWrap

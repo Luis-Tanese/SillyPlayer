@@ -1,7 +1,13 @@
 package dev.sillyplayer.media
 
 import android.content.Context
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import androidx.media3.common.*
 import androidx.media3.datasource.DefaultDataSource
@@ -93,6 +99,49 @@ class PlaybackEngine(private val g: Graph) {
             .build()
     val state = MutableStateFlow(PlaybackState())
     val progress = MutableStateFlow(PlaybackProgress())
+    val activeOutputRoute = MutableStateFlow("speaker")
+    val activeOutputDeviceName = MutableStateFlow("")
+    private val audioManager = g.context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private var deviceCallback: AudioDeviceCallback? = null
+
+    fun previewEq(settings: EqSettings) { eq.settings.set(settings) }
+
+    private fun detectOutputInfo(): Pair<String, String> {
+        val am = audioManager ?: return "speaker" to ""
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return "speaker" to ""
+        val devices = runCatching { am.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return "speaker" to ""
+        fun cleanName(raw: CharSequence?): String {
+            val s = raw?.toString()?.trim().orEmpty()
+            if (s.length < 3) return ""
+            val lower = s.lowercase()
+            if (lower in setOf("android", "phone", "speaker", "speakers", "headset", "headphones", "usb audio", "bluetooth", Build.MODEL.lowercase()))
+                return ""
+            return s
+        }
+        val bt = devices.firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                (Build.VERSION.SDK_INT >= 31 && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+        }
+        if (bt != null) return "bluetooth" to cleanName(bt.productName)
+        val usb = devices.firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_USB_HEADSET || it.type == AudioDeviceInfo.TYPE_USB_DEVICE
+        }
+        if (usb != null) return "usb" to cleanName(usb.productName)
+        val wired = devices.firstOrNull {
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+        }
+        if (wired != null) return "wired" to cleanName(wired.productName)
+        return "speaker" to ""
+    }
+
+    private fun applyDeviceRouteProfile(info: Pair<String, String>) {
+        val (route, devName) = info
+        activeOutputDeviceName.value = devName
+        if (activeOutputRoute.value == route) return
+        activeOutputRoute.value = route
+        val profile = g.prefs.state.value.deviceEqProfiles[route] ?: return
+        scope.launch { g.prefs.update { it.withEqSettings(profile.toEqSettings(), profile.preset) } }
+    }
     private var local = QueueState()
     private var online: Track? = null
     private var onlinePosition = 0L
@@ -123,6 +172,8 @@ class PlaybackEngine(private val g: Graph) {
     private var previewGain: Pair<String, Float>? = null
     private var sleepFired = 0L
     private var playSession: Play? = null
+    private var nowPlayingSentFor = ""
+    private var scrobbledSessionId = ""
     private var repairedAttemptTrackId = ""
     private var onlineRecoveryTrackId = ""
     private var onlineRecoveryAttempts = 0
@@ -135,10 +186,11 @@ class PlaybackEngine(private val g: Graph) {
         val sleepEnd: Long,
         val mode: Int,
         val smartShuffle: Boolean,
+        val excludedShuffleTracks: List<String>,
+        val excludedShuffleArtists: List<String>,
         val crossfadeMs: Int,
         val duckAudio: Boolean,
-        val eqEnabled: Boolean,
-        val eq: List<Float>,
+        val eqSettings: EqSettings,
     )
 
     private var lastPlaybackPrefs: PlaybackPrefsSnapshot? = null
@@ -166,6 +218,27 @@ class PlaybackEngine(private val g: Graph) {
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                     if (owner == "music") {
                         local = local.copy(index = player.currentMediaItemIndex.coerceAtLeast(0))
+                        // skip excluded songs when auto-advancing in Smart Shuffle if eligible tracks exist
+                        if (mode == 2 && smartShuffle && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                            val curEntry = local.entries.getOrNull(local.index)
+                            if (curEntry != null && isSmartShuffleExcluded(curEntry.track)) {
+                                val firstEligible = local.entries.indexOfFirst { !isSmartShuffleExcluded(it.track) }
+                                if (firstEligible >= 0) {
+                                    changingQueue = true
+                                    try {
+                                        val nextOrder = buildShuffleOrder(local.shuffleOrder)
+                                        val jumpId = nextOrder.drop(1).firstOrNull { id ->
+                                            local.entries.firstOrNull { it.id == id }?.let { !isSmartShuffleExcluded(it.track) } == true
+                                        }
+                                        val jumpIdx = local.entries.indexOfFirst { it.id == jumpId }.takeIf { it >= 0 } ?: firstEligible
+                                        player.seekTo(jumpIdx, 0L)
+                                        local = local.copy(index = jumpIdx)
+                                    } finally {
+                                        changingQueue = false
+                                    }
+                                }
+                            }
+                        }
                         if (
                             playSession == null ||
                                 sessionOccurrence != mediaItem?.mediaId ||
@@ -220,6 +293,7 @@ class PlaybackEngine(private val g: Graph) {
                     listeningRunning = isPlaying && owner == "music"
                     advancing.value = isPlaying
                     if (isPlaying) {
+                        maybeNotifyNowPlaying()
                         if (owner == "online") {
                             onlineRecoveryAttempts = 0
                         }
@@ -325,20 +399,24 @@ class PlaybackEngine(private val g: Graph) {
                 }
             }
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && audioManager != null) {
+            val initial = detectOutputInfo()
+            activeOutputRoute.value = initial.first
+            activeOutputDeviceName.value = initial.second
+            val cb = object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) = applyDeviceRouteProfile(detectOutputInfo())
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) = applyDeviceRouteProfile(detectOutputInfo())
+            }
+            deviceCallback = cb
+            runCatching { audioManager?.registerAudioDeviceCallback(cb, Handler(Looper.getMainLooper())) }
+        }
         scope.launch {
             g.prefs.state.collect { p ->
-                val playbackPrefs =
-                    PlaybackPrefsSnapshot(
-                        master = p.master,
-                        onlineVolume = p.onlineVolume,
-                        sleepEnd = p.sleepEnd,
-                        mode = p.mode,
-                        smartShuffle = p.smartShuffle,
-                        crossfadeMs = p.crossfadeMs,
-                        duckAudio = p.duckAudio,
-                        eqEnabled = p.eqEnabled,
-                        eq = p.eq,
-                    )
+                val eqCfg = p.toEqSettings()
+                val playbackPrefs = PlaybackPrefsSnapshot(
+                    p.master, p.onlineVolume, p.sleepEnd, p.mode, p.smartShuffle,
+                    p.excludedShuffleTracks, p.excludedShuffleArtists, p.crossfadeMs, p.duckAudio, eqCfg,
+                )
                 // skip prefs updates that only touched queue or visual settings so playback state doesn't churn
                 if (playbackPrefs == lastPlaybackPrefs) return@collect
                 lastPlaybackPrefs = playbackPrefs
@@ -363,8 +441,13 @@ class PlaybackEngine(private val g: Graph) {
                     } else null
                 }
                 if (requestedMode == p.mode) requestedMode = null
-                val smartChanged = smartShuffle != p.smartShuffle
+                val nextExclTracks = p.excludedShuffleTracks.toSet()
+                val nextExclArtists = p.excludedShuffleArtists.toSet()
+                val smartChanged = smartShuffle != p.smartShuffle || excludedShuffleTracks != nextExclTracks || excludedShuffleArtists != nextExclArtists
                 smartShuffle = p.smartShuffle
+                excludedShuffleTracks = nextExclTracks
+                excludedShuffleArtists = nextExclArtists
+                excludedArtistsLower = nextExclArtists.flatMap { splitArtists(it) }.map { it.trim().lowercase(java.util.Locale.ROOT) }.filter { it.isNotEmpty() }.toSet()
                 if (smartShuffle && !lastPlayedLoaded) {
                     lastPlayedLoaded = true
                     lastPlayedByTrack =
@@ -402,7 +485,7 @@ class PlaybackEngine(private val g: Graph) {
                         true,
                     )
                 }
-                eq.settings.set(EqSettings(p.eqEnabled, p.eq))
+                eq.settings.set(eqCfg)
                 writeVolume()
                 publish()
             }
@@ -446,8 +529,23 @@ class PlaybackEngine(private val g: Graph) {
         }
     }
 
+    private var excludedShuffleTracks: Set<String> = emptySet()
+    private var excludedShuffleArtists: Set<String> = emptySet()
+    private var excludedArtistsLower: Set<String> = emptySet()
+
+    private fun isSmartShuffleExcluded(track: Track) =
+        (excludedShuffleTracks.isNotEmpty() || excludedArtistsLower.isNotEmpty()) &&
+            isExcludedFromSmartShuffle(track, excludedShuffleTracks, excludedArtistsLower)
+
     private fun buildShuffleOrder(previous: List<String>): List<String> =
-        if (smartShuffle) smartShuffledQueueOrder(local.entries, local.index, previous, lastPlayedByTrack)
+        if (smartShuffle) smartShuffledQueueOrder(
+            local.entries,
+            local.index,
+            previous,
+            lastPlayedByTrack,
+            excludedTrackIds = excludedShuffleTracks,
+            excludedArtists = excludedShuffleArtists,
+        )
         else shuffledQueueOrder(local.entries, local.index, previous)
 
     private fun applyPlaybackMode(value: Int) {
@@ -1337,9 +1435,23 @@ class PlaybackEngine(private val g: Graph) {
         save()
     }
 
+    private fun trackDurationSec(t: Track) =
+        if (t.duration > 0.0) t.duration.toInt() else (player.duration / 1000L).toInt().coerceAtLeast(0)
+
+    private fun maybeNotifyNowPlaying() {
+        if (!player.isPlaying || g.prefs.state.value.privateMode) return
+        val t = currentTrack() ?: return
+        val key = if (owner == "music") (sessionOccurrence ?: t.id) else "online:${t.id}"
+        if (key.isEmpty() || key == nowPlayingSentFor) return
+        nowPlayingSentFor = key
+        val durSec = trackDurationSec(t)
+        g.task { g.scrobbler.notifyNowPlaying(t.title, t.artist, t.album, durSec) }
+    }
+
     private fun startListening() {
         flushListening()
         sessionOccurrence = player.currentMediaItem?.mediaId
+        nowPlayingSentFor = ""
         val t = currentTrack() ?: return
         if (owner == "music") {
             playSession = Play(track = t.id)
@@ -1348,16 +1460,26 @@ class PlaybackEngine(private val g: Graph) {
             lastTick = SystemClock.elapsedRealtime()
             listeningRunning = player.isPlaying
         }
+        if (player.isPlaying) maybeNotifyNowPlaying()
     }
 
     private fun accountListening() {
         val now = SystemClock.elapsedRealtime()
         val delta = (now - lastTick).coerceAtLeast(0)
         lastTick = now
+        if (g.prefs.state.value.privateMode) return
         if (listeningRunning) {
             val session = playSession ?: return
             val duration = player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
-            playSession = advanceListening(session, delta, duration)
+            val updated = advanceListening(session, delta, duration)
+            playSession = updated
+            if (updated.qualified && scrobbledSessionId != updated.session) {
+                scrobbledSessionId = updated.session
+                currentTrack()?.takeIf { it.id == updated.track }?.let { t ->
+                    val durSec = trackDurationSec(t)
+                    g.task { g.scrobbler.enqueueScrobble(t.title, t.artist, t.album, durSec, updated.playedAt / 1000L) }
+                }
+            }
         }
     }
 
@@ -1383,7 +1505,7 @@ class PlaybackEngine(private val g: Graph) {
     private fun flushListening(clear: Boolean = true) {
         accountListening()
         val session = playSession
-        if (session != null && session.heardMs > counted) {
+        if (!g.prefs.state.value.privateMode && session != null && session.heardMs > counted) {
             lastListeningFlush = SystemClock.elapsedRealtime()
             val added = session.heardMs - counted
             val first = session.qualified && !countedQualified
@@ -1455,6 +1577,10 @@ class PlaybackEngine(private val g: Graph) {
     fun resumptionItems(): List<MediaItem> = local.entries.map(::item)
 
     fun close() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && deviceCallback != null) {
+            runCatching { audioManager?.unregisterAudioDeviceCallback(deviceCallback) }
+            deviceCallback = null
+        }
         flushListening()
         save()
         scope.cancel()

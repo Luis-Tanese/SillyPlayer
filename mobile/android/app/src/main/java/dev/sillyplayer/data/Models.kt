@@ -252,8 +252,23 @@ data class EqPreset(
 )
 
 @Serializable
+data class DeviceEqProfile(
+    val enabled: Boolean = false,
+    val preset: String = "Flat",
+    val gains: List<Float> = List(10) { 0f },
+    val autoPreamp: Boolean = true,
+    val preampDb: Float = 0f,
+    val bassDb: Float = 0f,
+    val trebleDb: Float = 0f,
+    val balance: Float = 0f,
+    val mono: Boolean = false,
+    val crossfeed: Boolean = false,
+)
+
+@Serializable
 data class Preferences(
     val developerMode: Boolean = false,
+    val developerModeUnlocked: Boolean = false,
     val palette: String = "Catppuccin",
     val light: Boolean = false,
     val language: String = "system",
@@ -266,10 +281,29 @@ data class Preferences(
     val eqPreset: String = "Flat",
     val eqPresets: List<EqPreset> = emptyList(),
     val eqStateUpdatedAt: Long = 0L,
+    val eqAutoPreamp: Boolean = true,
+    val eqPreamp: Float = 0f,
+    val eqBass: Float = 0f,
+    val eqTreble: Float = 0f,
+    val stereoBalance: Float = 0f,
+    val monoAudio: Boolean = false,
+    val crossfeed: Boolean = false,
+    val deviceEqProfiles: Map<String, DeviceEqProfile> = emptyMap(),
     val pauseFade: Boolean = false,
     val fadeMs: Int = 300,
     val crossfadeMs: Int = 0,
     val smartShuffle: Boolean = false,
+    val excludedShuffleTracks: List<String> = emptyList(),
+    val excludedShuffleArtists: List<String> = emptyList(),
+    val privateMode: Boolean = false,
+    val listenBrainzEnabled: Boolean = false,
+    val listenBrainzToken: String = "",
+    val listenBrainzUrl: String = "https://api.listenbrainz.org",
+    val lastFmEnabled: Boolean = false,
+    val lastFmApiKey: String = "",
+    val lastFmApiSecret: String = "",
+    val lastFmSessionKey: String = "",
+    val lastFmUsername: String = "",
     val duckAudio: Boolean = true,
     val allowPlaylistDuplicates: Boolean = false,
     val useUploaderAsArtist: Boolean = true,

@@ -11,6 +11,9 @@
 #include "sync.h"
 #include "discordrpc.h"
 #include "i18n.h"
+#include "fontmanager.h"
+#include "autoeq.h"
+#include "scrobbler.h"
 #include "globalhotkeys.h"
 #include <QNetworkAccessManager>
 #include <QVariantList>
@@ -36,6 +39,9 @@ class App : public QObject {
   Q_PROPERTY(QObject *sync READ syncObject CONSTANT)
   Q_PROPERTY(QObject *discord READ discordObject CONSTANT)
   Q_PROPERTY(QObject *i18n READ i18nObject CONSTANT)
+  Q_PROPERTY(QObject *fonts READ fontsObject CONSTANT)
+  Q_PROPERTY(QObject *autoEq READ autoEqObject CONSTANT)
+  Q_PROPERTY(QObject *scrobbler READ scrobblerObject CONSTANT)
   Q_PROPERTY(QObject *hotkeys READ hotkeysObject CONSTANT)
   Q_PROPERTY(int mode READ mode NOTIFY settingsChanged)
   Q_PROPERTY(QVariantMap sourceContext READ sourceContext NOTIFY queueChanged)
@@ -56,9 +62,15 @@ public:
   SyncManager sync;
   DiscordRpc discord;
   I18n i18n;
+  FontManager fonts;
+  AutoEq autoEq;
+  Scrobbler scrobbler;
   GlobalHotkeys hotkeys;
   QObject *discordObject() { return &discord; }
   QObject *i18nObject() { return &i18n; }
+  QObject *fontsObject() { return &fonts; }
+  QObject *autoEqObject() { return &autoEq; }
+  QObject *scrobblerObject() { return &scrobbler; }
   QObject *hotkeysObject() { return &hotkeys; }
   QObject *syncObject(){return &sync;}
   QObject *toolsObject() { return &libraryTools; }
@@ -88,6 +100,13 @@ public:
   Q_INVOKABLE QVariantMap folderView(const QString &path = {}) const;
   Q_INVOKABLE bool isPinned(const QString &kind, const QString &id) const;
   Q_INVOKABLE void togglePin(const QString &kind, const QString &id);
+  Q_INVOKABLE bool isTrackExcludedFromShuffle(const QString &trackId) const;
+  Q_INVOKABLE bool isArtistExcludedFromShuffle(const QString &artist) const;
+  Q_INVOKABLE void toggleExcludeTrackFromShuffle(const QString &trackId);
+  Q_INVOKABLE void toggleExcludeArtistFromShuffle(const QString &artist);
+  Q_INVOKABLE QVariantList excludedShuffleTrackDetails() const;
+  Q_INVOKABLE void clearShuffleExclusions();
+  Q_INVOKABLE void setShuffleBlacklist(bool artists, const QStringList &entries);
   Q_INVOKABLE void addFiles();
   Q_INVOKABLE void playTrack(const QString &id, const QVariantList &ids,
                              const QString &context, const QString &collection = {}, const QString &member = {});
@@ -148,10 +167,20 @@ public:
   Q_INVOKABLE void applySpeed(double value, bool nightcore);
   Q_INVOKABLE void previewEq(bool enabled, const QVariantList &gains);
   Q_INVOKABLE void applyEq(bool enabled, const QVariantList &gains, const QString &preset = {});
+  Q_INVOKABLE void applyDsp(bool autoPreamp, double preampDb, double bassDb, double trebleDb, bool mono);
+  Q_INVOKABLE QVariantList audioDevices();
+  Q_INVOKABLE QString detectedHeadphoneName();
+  Q_INVOKABLE void setAudioDevice(const QString &device);
+  Q_INVOKABLE void saveDeviceEqPreset(const QString &device = {});
+  Q_INVOKABLE void clearDeviceEqPreset(const QString &device = {});
   Q_INVOKABLE QVariantMap saveEqPreset(const QString &name, const QVariantList &gains);
   Q_INVOKABLE QVariantMap deleteEqPreset(const QString &id);
   Q_INVOKABLE QString time(double value) const;
   Q_INVOKABLE void trimMemory(bool deep = false);
+  Q_INVOKABLE QVariantMap diagnostics() const;
+  Q_INVOKABLE bool copyDiagnostics() const;
+  Q_INVOKABLE void openDataFolder() const;
+  Q_INVOKABLE void openCacheFolder() const;
   void setUiVisible(bool visible);
   void setTrimHook(std::function<void(bool)> hook) { trimHook = std::move(hook); }
   void save();
@@ -173,7 +202,6 @@ private:
   Store *s;
   QString cache;
   std::function<void(bool)> trimHook;
-  QNetworkAccessManager updateNet;
   QVariantMap m_updateInfo{{"checking", false}, {"available", false}, {"version", ""}, {"url", ""}, {"status", ""}};
   QVariantList entries;
   QStringList normalQueueOrder;
@@ -200,6 +228,7 @@ private:
   QString lastDiscordTrackKey;
   bool lastDiscordPlaying = false;
   quint64 lastDiscordSeekGen = 0;
+  QString lastScrobbleNowPlayingId;
   void syncDiscordPresence(bool force = false);
   void removeTrashedFromQueue(const QStringList &tracks);
   QTimer saver, updateTimer;

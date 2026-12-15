@@ -40,8 +40,9 @@ fun PermissionNotice(pickers: Pickers, compact: Boolean = false) {
         owner.lifecycle.addObserver(observer)
         onDispose { owner.lifecycle.removeObserver(observer) }
     }
+    if (compact && notifications) return
     Column(Modifier.fillMaxWidth().padding(horizontal = if (compact) 12.dp else 0.dp)) {
-        Hint(tr("permissions.notice"))
+        if (!compact) Hint(tr("permissions.notice"))
         FlowRow {
             if (!compact) Action(tr("permissions.chooseAudioFolder"), "folder") { pickers.folder("destination") }
             Action(

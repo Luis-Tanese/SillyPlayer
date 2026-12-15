@@ -14,6 +14,9 @@
 #include "youtubeplaylist.h"
 #include "roundedart.h"
 #include "updatenotifier.h"
+#include "fontmanager.h"
+#include "autoeq.h"
+#include "scrobbler.h"
 #include <QBuffer>
 #include <QDateTime>
 #include <QJsonDocument>
@@ -22,11 +25,19 @@
 #include <QEventLoop>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QSslSocket>
+#include <QSslCipher>
+#include <QMessageAuthenticationCode>
+#include <QtEndian>
+#include <QUrlQuery>
 #include <QFileInfo>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QQuickItem>
+#include <QMouseEvent>
+#include <QWheelEvent>
 #include <QApplication>
 #include <QTemporaryDir>
 #include <QQmlEngine>
@@ -136,12 +147,13 @@ int main(int argc, char **argv) {
     CHECK(fromSc["sourceProvider"].toString() == "soundcloud");
   }
   {
-    const QByteArray payload = SyncManager::discoveryReplyPayload("desk-1", "MyPC", 43817, QString(64, 'a'));
-    const auto obj = QJsonDocument::fromJson(payload).object();
-    CHECK(obj["service"].toString() == "sillyplayer-sync");
-    CHECK(obj["v"].toInt() == 1);
-    CHECK(obj["port"].toInt() == 43817);
-    CHECK(obj["fp"].toString() == QString(64, 'a'));
+    const auto key = QCryptographicHash::hash("paired", QCryptographicHash::Sha256);
+    auto probe = QByteArray::fromHex("5350323f000000006553f100000102030405060708090a0b0c0d0e0f4198f5cfe0992f8ac2f1912d1ff5a781d5c4d1b3a9dc177d3ad60ddcf350f57e");
+    const auto reply = SyncManager::discoveryReplyPayload(probe, key, 43817, 1700000000);
+    CHECK(reply.toHex() == "53503221ab2984549414d8969fd36ed77df29107c56fae0ba0d81df607b845f84e68896c4e1a");
+    CHECK(SyncManager::discoveryReplyPayload(probe, key, 43817, 1700000121).isEmpty());
+    probe[12] ^= 1;
+    CHECK(SyncManager::discoveryReplyPayload(probe, key, 43817, 1700000000).isEmpty());
   }
   if(argc==4 && QString::fromLocal8Bit(argv[1])=="--art-cache-probe") {
     ArtworkNetworkFactory factory(QString::fromLocal8Bit(argv[2]));
@@ -156,6 +168,105 @@ int main(int argc, char **argv) {
   QTemporaryDir dir;
   CHECK(dir.isValid());
   const auto database = dir.path()+"/library.sqlite3";
+  {
+    Store store(dir.path()+"/local-sync.sqlite3");
+    SyncManager sync(&store, nullptr, 0);
+    sync.setEnabled(true);
+    auto udp = sync.findChild<QUdpSocket *>();
+    auto listener = sync.findChild<QTcpServer *>();
+    CHECK(sync.enabled() && !sync.discoveryEnabled() && udp && udp->state() == QAbstractSocket::UnconnectedState);
+    CHECK(listener && listener->serverAddress().isLoopback());
+    for (auto server : sync.findChildren<QTcpServer *>()) CHECK(server->serverAddress() != QHostAddress::AnyIPv4);
+    sync.setDiscoveryEnabled(true);
+    CHECK(udp->state() == QAbstractSocket::BoundState);
+    auto waitFor = [&](auto condition, int limit = 3000) {
+      QElapsedTimer timer;
+      timer.start();
+      while (!condition() && timer.elapsed() < limit) { gui.processEvents(); QThread::msleep(1); }
+      return condition();
+    };
+    sync.pair(sync.addresses().first());
+    const QUrlQuery link(QUrl(sync.pairingLink()));
+    const auto token = link.queryItemValue("token");
+    CHECK(!token.isEmpty());
+    const auto device = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto request = QJsonDocument(QJsonObject{{"deviceId", device}, {"name", "Phone"}, {"token", token}}).toJson(QJsonDocument::Compact);
+    auto pair = [&] {
+      QSslSocket client;
+      client.setPeerVerifyMode(QSslSocket::VerifyNone);
+      client.setProtocol(QSsl::TlsV1_2);
+      client.connectToHostEncrypted("127.0.0.1", listener->serverPort());
+      CHECK(waitFor([&] { return client.isEncrypted(); }));
+      CHECK(client.peerCertificate().digest(QCryptographicHash::Sha256).toHex() == link.queryItemValue("fp").toLatin1());
+      client.write("POST /sync/v1/pair HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " +
+                   QByteArray::number(request.size()) + "\r\n\r\n" + request);
+      CHECK(waitFor([&] { return client.state() == QAbstractSocket::UnconnectedState; }));
+      return client.readAll();
+    };
+    const auto paired = pair();
+    CHECK(paired.startsWith("HTTP/1.1 200") && sync.pairingLink().isEmpty());
+    const auto credential = QJsonDocument::fromJson(paired.mid(paired.indexOf("\r\n\r\n") + 4)).object()["credential"].toString().toUtf8();
+    CHECK(!credential.isEmpty() && pair().startsWith("HTTP/1.1 401"));
+    const auto key = QCryptographicHash::hash(credential, QCryptographicHash::Sha256);
+    QUdpSocket phone;
+    QByteArray probe("SP2?");
+    probe.append(QByteArray(24, 0));
+    qToBigEndian(QDateTime::currentSecsSinceEpoch(), probe.data() + 4);
+    probe += QMessageAuthenticationCode::hash(probe, key, QCryptographicHash::Sha256);
+    auto sendProbe = [&](QByteArray packet) {
+      CHECK(phone.writeDatagram(packet, QHostAddress::LocalHost, udp->localPort()) == packet.size());
+      return waitFor([&] { return phone.hasPendingDatagrams(); }, 150);
+    };
+    CHECK(!sendProbe("unpaired"));
+    CHECK(sendProbe(probe));
+    QByteArray answer(38, 0);
+    CHECK(phone.readDatagram(answer.data(), answer.size()) == 38);
+    CHECK(answer == SyncManager::discoveryReplyPayload(probe, key, listener->serverPort(), QDateTime::currentSecsSinceEpoch()));
+    CHECK(!sendProbe(probe));
+    sync.setDiscoveryEnabled(false);
+    CHECK(udp->state() == QAbstractSocket::UnconnectedState && !store.setting("syncDiscovery", true).toBool());
+    auto ping = [&](QByteArray credential) {
+      QSslSocket client;
+      client.setPeerVerifyMode(QSslSocket::VerifyNone);
+      client.connectToHostEncrypted("127.0.0.1", listener->serverPort());
+      CHECK(waitFor([&] { return client.isEncrypted(); }));
+      CHECK(client.sessionCipher().name().contains("GCM") || client.sessionCipher().name().contains("CHACHA20"));
+      client.write("GET /sync/v1/ping HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + credential + "\r\nConnection: close\r\n\r\n");
+      CHECK(waitFor([&] { return client.canReadLine(); }));
+      return client.readLine();
+    };
+    CHECK(ping("invalid").contains("401"));
+    CHECK(ping(credential).contains("200"));
+    const QByteArray audio(4 * 1024 * 1024, 's');
+    const auto hash = QCryptographicHash::hash(audio, QCryptographicHash::Sha256).toHex();
+    QFile blob(dir.path()+"/sync-stream.bin");
+    CHECK(blob.open(QIODevice::WriteOnly) && blob.write(audio) == audio.size());
+    blob.close();
+    CHECK(store.exec("INSERT INTO sync_blobs(hash,path,size,mtime,kind) VALUES(?,?,?,?,?)",
+                     {QString::fromLatin1(hash), blob.fileName(), audio.size(), QFileInfo(blob).lastModified().toMSecsSinceEpoch(), "audio"}));
+    for (const bool discoverable : {false, true}) {
+      sync.setDiscoveryEnabled(discoverable);
+      QSslSocket client;
+      client.setPeerVerifyMode(QSslSocket::VerifyNone);
+      client.connectToHostEncrypted("127.0.0.1", listener->serverPort());
+      CHECK(waitFor([&] { return client.isEncrypted(); }));
+      QElapsedTimer elapsed;
+      elapsed.start();
+      client.write("GET /sync/v1/blobs/" + hash + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + credential + "\r\nX-Stream-Blob: 1\r\nConnection: close\r\n\r\n");
+      CHECK(waitFor([&] { return client.state() == QAbstractSocket::UnconnectedState; }));
+      const auto response = client.readAll();
+      CHECK(response.mid(response.indexOf("\r\n\r\n") + 4) == audio);
+      qInfo("Loopback TLS 4 MiB with discovery %s in %lld ms", discoverable ? "on" : "off", static_cast<long long>(elapsed.elapsed()));
+    }
+    sync.revoke(device);
+    probe.resize(28);
+    probe[12] ^= 1;
+    probe += QMessageAuthenticationCode::hash(probe, key, QCryptographicHash::Sha256);
+    CHECK(!sendProbe(probe));
+    CHECK(ping(credential).contains("401"));
+    sync.setEnabled(false);
+    CHECK(!listener->isListening() && udp->state() == QAbstractSocket::UnconnectedState);
+  }
   {
     const auto folder=dir.path()+"/music"; CHECK(QDir().mkpath(folder));
     const auto path=folder+"/existing.mp3";
@@ -192,10 +303,10 @@ int main(int argc, char **argv) {
     CHECK(store.exec("INSERT INTO roots(id,path,device) VALUES('outer',?,?),('inner',?,?)",{folder,storageIdentity(folder),nested,storageIdentity(nested)}));
     Library library(&store,dir.path()+"/scan-cache");
     auto scanDone=[&] { QElapsedTimer timer;timer.start(); do {gui.processEvents();QThread::msleep(5);} while((library.scanning() || library.status().isEmpty()) && timer.elapsed()<15000); CHECK(!library.scanning()); };
-    scanDone(); CHECK(library.tracks().size()==1); CHECK(library.status().contains("1 refreshed, 0 unchanged"));
+    scanDone(); CHECK(library.tracks().size()==1); CHECK(library.detailStatus().contains("1 refreshed, 0 unchanged")); CHECK(library.status().contains("Added 1 song"));
     const auto id=library.tracks().first().toMap()["id"].toString();
     CHECK(store.exec("UPDATE tracks SET managed=1 WHERE id=?",{id}));
-    library.rescan();scanDone(); CHECK(library.tracks().size()==1);CHECK(library.status().contains("1 refreshed, 0 unchanged"));
+    library.rescan();scanDone(); CHECK(library.tracks().size()==1); CHECK(library.detailStatus().contains("1 refreshed, 0 unchanged")); CHECK(library.status().contains("Updated 1 song"));
     CHECK(store.exec("CREATE TRIGGER fail_scan BEFORE UPDATE ON tracks BEGIN SELECT RAISE(ABORT,'scan failure'); END"));
     // unchanged rescan must not execute any UPDATE tracks or bump writeSerial
     const quint64 serialBeforeNoop = store.writeSerial();
@@ -216,10 +327,10 @@ int main(int argc, char **argv) {
     CHECK(library.track(id)["path"].toString()==nested+"/renamed.wav");
     CHECK(QFile::rename(nested+"/renamed.wav",dir.path()+"/temporarily-away.wav"));
     library.rescan();scanDone(); CHECK(!library.track(id)["deleted"].toBool());
-    CHECK(library.status().contains("1 missing"));
+    CHECK(library.detailStatus().contains("1 missing") && library.status().contains("1 missing"));
     CHECK(!store.rows("SELECT * FROM track_roots WHERE track=?",{id}).isEmpty());
     CHECK(store.exec("UPDATE roots SET device='different-volume'"));
-    library.rescan();scanDone(); CHECK(!library.track(id)["deleted"].toBool());CHECK(library.status().contains("1 storage unavailable"));
+    library.rescan();scanDone(); CHECK(!library.track(id)["deleted"].toBool()); CHECK(library.detailStatus().contains("1 storage unavailable") && library.status().contains("1 folder unavailable"));
     CHECK(library.removeRecords({id})); library.rescan();scanDone(); CHECK(library.tracks().isEmpty()); CHECK(QFileInfo(dir.path()+"/temporarily-away.wav").isFile());
   }
   QString playlist;
@@ -377,7 +488,7 @@ int main(int argc, char **argv) {
     scene.load(QUrl("qrc:/qml/Main.qml"));
     CHECK(!scene.rootObjects().isEmpty());
     auto window=qobject_cast<QQuickWindow*>(scene.rootObjects().first());CHECK(window);
-    auto settle=[&] { QElapsedTimer timer;timer.start();while(timer.elapsed()<300){gui.processEvents();QThread::msleep(5);} };
+    auto settle=[&] { QElapsedTimer timer;timer.start();while(timer.elapsed()<300){gui.processEvents();QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);QThread::msleep(5);} };
     const auto liveUrl = qEnvironmentVariable("SILLYPLAYER_LIVE_PLAYBACK_URL");
     if (!liveUrl.isEmpty()) {
       window->setProperty("page", "Browse");
@@ -402,21 +513,209 @@ int main(int argc, char **argv) {
     }
     window->setProperty("page","Settings");settle();
     for(auto object:window->findChildren<QObject*>()) if(object->metaObject()->indexOfProperty("category")>=0 && object->metaObject()->indexOfProperty("categories")>=0) {
+      if (qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR"))
+        window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/appearance.png");
+      auto help = window->findChild<QQuickItem*>("cropArtworkToggleHelp");
+      CHECK(help);
+      const auto crop = app.settings()["cropArtwork"];
+      const auto point = help->mapToScene(help->boundingRect().center());
+      auto mouse = [&](QEvent::Type type, QPointF pos) {
+        const auto btn = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+        QMouseEvent event(type, pos, window->mapToGlobal(pos.toPoint()), btn,
+                          type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(window, &event);
+        gui.processEvents();
+      };
+      mouse(QEvent::MouseMove, point);
+      CHECK(help->property("showing").toBool() && !help->property("pinned").toBool());
+      mouse(QEvent::MouseMove, {800, 600});
+      CHECK(!help->property("showing").toBool());
+      mouse(QEvent::MouseMove, point);
+      mouse(QEvent::MouseButtonPress, point);
+      mouse(QEvent::MouseButtonRelease, point);
+      mouse(QEvent::MouseMove, {800, 600});
+      settle();
+      CHECK(help->property("pinned").toBool() && app.settings()["cropArtwork"] == crop);
+      if (qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR"))
+        window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/help.png");
+      mouse(QEvent::MouseButtonPress, {800, 600});
+      mouse(QEvent::MouseButtonRelease, {800, 600});
+      CHECK(!help->property("showing").toBool() && !help->property("pinned").toBool());
+      // pinning help then destroying its settings category must clear pinnedHelp so hover keeps working
+      mouse(QEvent::MouseMove, point);
+      mouse(QEvent::MouseButtonPress, point);
+      mouse(QEvent::MouseButtonRelease, point);
+      CHECK(help->property("pinned").toBool());
+      object->setProperty("category","Playback"); settle();
+      auto playbackHelp = window->findChild<QQuickItem*>("smartShuffleEnabledHelp");
+      CHECK(playbackHelp);
+      const auto playbackHelpPoint = playbackHelp->mapToScene(playbackHelp->boundingRect().center());
+      mouse(QEvent::MouseMove, playbackHelpPoint);
+      CHECK(playbackHelp->property("showing").toBool() && !playbackHelp->property("pinned").toBool());
+      mouse(QEvent::MouseMove, {800, 600});
+      CHECK(!playbackHelp->property("showing").toBool());
+      const auto smart = app.settings()["smartShuffle"];
+      app.setSetting("smartShuffle", true);
+      app.setShuffleBlacklist(true, {"Fixture artist"});
+      app.setShuffleBlacklist(false, {"a"});
+      for (const auto name : {"songBlacklist", "artistBlacklist"}) {
+        auto button = window->findChild<QObject*>(name);
+        CHECK(button && QMetaObject::invokeMethod(button, "clicked")); settle();
+        auto dialog = window->findChild<QObject*>("shuffleBlacklist");
+        CHECK(dialog && dialog->property("visible").toBool());
+        if (qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR"))
+          window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/"+name+".png");
+        const bool artist = dialog->property("artists").toBool();
+        CHECK(QMetaObject::invokeMethod(dialog, "toggle", Q_ARG(QVariant, QVariant(artist ? "Another artist" : "b"))));
+        CHECK(QMetaObject::invokeMethod(dialog, "accept"));
+        CHECK(app.isTrackExcludedFromShuffle("a") && app.isArtistExcludedFromShuffle("Fixture artist"));
+        CHECK(app.isTrackExcludedFromShuffle("b") && app.isArtistExcludedFromShuffle("Another artist") == artist);
+      }
+      app.clearShuffleExclusions();
+      app.setSetting("smartShuffle", smart);
+      auto duration = window->findChild<QObject*>("pauseFadeDuration");
+      CHECK(duration && !duration->property("visible").toBool());
+      const auto fadeMs = app.settings()["pauseFadeMs"];
+      app.setSetting("pauseFadeEnabled", true);
+      CHECK(duration->property("visible").toBool());
+      app.setSetting("pauseFadeEnabled", false);
+      CHECK(!duration->property("visible").toBool() && app.settings()["pauseFadeMs"] == fadeMs);
+      settle();
+      // aggressive mouse wheel and touchpad scrolls must never overshoot past top or bottom bounds
+      {
+        auto scrollView = window->findChild<QQuickItem*>("settingsScroll");
+        CHECK(scrollView);
+        auto flick = scrollView->property("contentItem").value<QQuickItem*>();
+        CHECK(flick && flick->property("contentHeight").toDouble() > flick->height());
+        const double maxY = flick->property("contentHeight").toDouble() - flick->height();
+        const auto center = scrollView->mapToScene(scrollView->boundingRect().center());
+        auto sendWheel = [&](QPoint pixel, QPoint angle) {
+          QWheelEvent we(center, window->mapToGlobal(center.toPoint()), pixel, angle,
+                         Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+          QCoreApplication::sendEvent(window, &we);
+          gui.processEvents();
+        };
+        sendWheel({0, 0}, {0, -120});
+        double singleStepY = 0;
+        QElapsedTimer wt; wt.start();
+        while (wt.elapsed() < 260) {
+          gui.processEvents();
+          const double y = flick->property("contentY").toDouble();
+          CHECK(y >= -0.5 && y <= maxY + 0.5);
+          singleStepY = std::max(singleStepY, y);
+          QThread::msleep(5);
+        }
+        CHECK(singleStepY > 20.0);
+        for (int i = 0; i < 16; ++i) { sendWheel({0, 0}, {0, -120}); QThread::msleep(8); }
+        for (int i = 0; i < 6; ++i) { sendWheel({0, -120}, {0, -120}); QThread::msleep(8); }
+        wt.restart();
+        while (wt.elapsed() < 400) {
+          gui.processEvents();
+          const double y = flick->property("contentY").toDouble();
+          CHECK(y >= -0.5 && y <= maxY + 0.5);
+          QThread::msleep(5);
+        }
+        CHECK(flick->property("contentY").toDouble() >= maxY - 2.0);
+        for (int i = 0; i < 16; ++i) { sendWheel({0, 0}, {0, 120}); QThread::msleep(8); }
+        for (int i = 0; i < 6; ++i) { sendWheel({0, 120}, {0, 120}); QThread::msleep(8); }
+        wt.restart();
+        while (wt.elapsed() < 400) {
+          gui.processEvents();
+          const double y = flick->property("contentY").toDouble();
+          CHECK(y >= -0.5 && y <= maxY + 0.5);
+          QThread::msleep(5);
+        }
+        CHECK(flick->property("contentY").toDouble() <= 2.0);
+      }
       if(qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR")) {
-        object->setProperty("category","Playback"); settle();
         window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/settings-playback-rpc.png");
         object->setProperty("category","Library and storage"); settle();
         window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/settings-library-reinstate.png");
       }
+      object->setProperty("category","Keyboard shortcuts"); settle();
+      object->setProperty("category","Backup and restore"); settle();
+      object->setProperty("category","Phone sync"); settle();
+      if (qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR"))
+        window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/sync.png");
       object->setProperty("category","About");
+      break;
     }
     settle();
+    // about logo unlocks developer mode after 3 clicks, then toggles with 1 click
+    {
+      auto logo = window->findChild<QQuickItem*>("aboutLogoTrigger");
+      auto devCard = window->findChild<QQuickItem*>("developerToolsCard");
+      CHECK(logo && devCard && !devCard->isVisible() && !app.settings()["developerMode"].toBool());
+      auto tapLogo = [&] {
+        const auto pt = logo->mapToScene(logo->boundingRect().center());
+        for (const auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+          QMouseEvent ev(type, pt, window->mapToGlobal(pt.toPoint()), Qt::LeftButton,
+                         type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+          QCoreApplication::sendEvent(window, &ev);
+        }
+        settle();
+      };
+      tapLogo(); CHECK(!app.settings()["developerMode"].toBool());
+      tapLogo(); CHECK(!app.settings()["developerMode"].toBool());
+      tapLogo(); CHECK(app.settings()["developerMode"].toBool() && app.settings()["developerModeUnlocked"].toBool() && devCard->isVisible());
+      const auto diag = app.diagnostics();
+      CHECK(!diag["version"].toString().isEmpty() && !diag["library"].toString().isEmpty());
+      tapLogo(); CHECK(!app.settings()["developerMode"].toBool() && !devCard->isVisible());
+      tapLogo(); CHECK(app.settings()["developerMode"].toBool() && devCard->isVisible());
+      tapLogo(); CHECK(!app.settings()["developerMode"].toBool());
+    }
+    // security checks: locale import validation, font magic header guard, scrobbler URL hardening, AutoEQ traversal guard
+    {
+      const QString fakeFont = dir.path() + "/fake.ttf";
+      QFile ff(fakeFont); CHECK(ff.open(QIODevice::WriteOnly)); ff.write("NOT A FONT FILE"); ff.close();
+      CHECK(!app.fonts.importFontFile(fakeFont)["ok"].toBool());
+      const QString goodLocale = dir.path() + "/pt-BR.json";
+      QFile lf(goodLocale); CHECK(lf.open(QIODevice::WriteOnly)); lf.write(R"({"_meta":{"name":"Portuguese"},"nav.music":"Musica"})"); lf.close();
+      const auto imported = app.i18n.importLocaleFile(goodLocale);
+      CHECK(imported["ok"].toBool() && imported["code"].toString() == "pt-BR");
+      const QString badLocale = dir.path() + "/bad.json";
+      QFile bf(badLocale); CHECK(bf.open(QIODevice::WriteOnly)); bf.write("not json"); bf.close();
+      CHECK(!app.i18n.importLocaleFile(badLocale)["ok"].toBool());
+      CHECK(Scrobbler::normalizeBaseUrl("http://public.example.com") == "https://public.example.com");
+      CHECK(Scrobbler::normalizeBaseUrl("http://192.168.1.25:42010/") == "http://192.168.1.25:42010");
+      CHECK(Scrobbler::normalizeBaseUrl("http://user:pass@evil.example") == "https://api.listenbrainz.org");
+      CHECK(AutoEq::parseIndex("- [Evil](../secret/path)\n- [Good](./oratory1990/over-ear/HD%20600)").size() == 1);
+    }
     if(qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR")) window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/about-reliability.png");
     if(qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR")) window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/settings.png");
     window->setWidth(680);settle();
     if(qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR")) window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/settings-narrow.png");
-    window->setWidth(1160);window->setProperty("page","Music");
+    window->setWidth(1160);settle();
+    window->setProperty("page","Music");
     const auto uiPlaylist=app.createCollection("Picker test","playlist");
+    {
+      const auto output = qEnvironmentVariable("SILLYPLAYER_QA_DIR");
+      auto pane = window->findChild<QObject*>("musicPane");
+      auto sort = window->findChild<QObject*>("songSort");
+      auto searchField = window->findChild<QObject*>("musicTrackSearch");
+      CHECK(pane && sort && searchField);
+      settle();
+      CHECK(sort->property("width").toInt() >= sort->property("implicitWidth").toInt());
+      if (!output.isEmpty()) window->grabWindow().save(output + "/songs.png");
+      pane->setProperty("tab", "Playlists"); settle();
+      if (!output.isEmpty()) window->grabWindow().save(output + "/playlists.png");
+      auto add = window->findChild<QObject*>("addCollection");
+      auto newPlaylist = window->findChild<QObject*>("newPlaylistAction");
+      auto nameDialog = window->findChild<QObject*>("collectionNameDialog");
+      CHECK(add && newPlaylist && nameDialog && window->findChild<QObject*>("importPlaylistRow"));
+      CHECK(QMetaObject::invokeMethod(add, "clicked")); settle();
+      CHECK(pane->property("menuOpen").toBool());
+      CHECK(QMetaObject::invokeMethod(newPlaylist, "triggered")); settle();
+      CHECK(nameDialog->property("visible").toBool());
+      CHECK(QMetaObject::invokeMethod(nameDialog, "reject"));
+      pane->setProperty("tab", "Songs");
+      window->setWidth(960);
+      window->setProperty("page", "Split"); settle();
+      CHECK(searchField->property("width").toInt() >= 140);
+      if (!output.isEmpty()) window->grabWindow().save(output + "/split.png");
+      window->setProperty("page", "Music");
+      window->setWidth(1160);
+    }
     CHECK(QMetaObject::invokeMethod(window,"addSongs",Q_ARG(QVariant,QVariant(uiPlaylist))));settle();
     auto picker=window->findChild<QObject*>("addSongsDialog");CHECK(picker && picker->property("visible").toBool());
     CHECK(QMetaObject::invokeMethod(picker,"toggle",Q_ARG(QVariant,QVariant(0)),Q_ARG(QVariant,QVariant(0))));
@@ -434,6 +733,121 @@ int main(int argc, char **argv) {
     CHECK(picker->property("selectedIds").value<QJSValue>().toVariant().toMap().isEmpty());
     CHECK(QMetaObject::invokeMethod(picker,"reject"));
     CHECK(!picker->property("visible").toBool());
+    {
+      auto menu = window->findChild<QObject*>("songMenu");
+      window->setProperty("selectedTrack", QVariantMap{{"id", "a"}, {"artist", "Artist"}, {"liked", true}});
+      CHECK(menu && QMetaObject::invokeMethod(menu, "open")); settle();
+      CHECK(menu->property("visible").toBool());
+      if (qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR"))
+        window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/song-menu.png");
+      CHECK(QMetaObject::invokeMethod(menu, "close")); settle();
+    }
+    // bulk actions toolbar and deferred dialog unload checks
+    {
+      CHECK(store.exec("UPDATE tracks SET path=?, available=1 WHERE id='a'", {dir.path() + "/temporarily-away.wav"}));
+      emit app.library.changed(); settle();
+      auto musicPaneObj = window->findChild<QObject*>("musicPane");
+      auto selectBtn = window->findChild<QObject*>("selectSongs");
+      auto selectAllBtn = window->findChild<QObject*>("selectAllSongs");
+      CHECK(musicPaneObj && selectBtn && selectAllBtn);
+      CHECK(QMetaObject::invokeMethod(selectBtn, "clicked")); settle();
+      CHECK(QMetaObject::invokeMethod(selectAllBtn, "clicked")); settle();
+      CHECK(musicPaneObj->property("selectedCount").toInt() >= 2);
+      if (qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR"))
+        window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/selection.png");
+      auto actions = window->findChild<QObject*>("selectionActions");
+      CHECK(actions && actions->property("enabled").toBool());
+      CHECK(QMetaObject::invokeMethod(actions, "clicked")); settle();
+      CHECK(musicPaneObj->property("menuOpen").toBool());
+      if (qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR"))
+        window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/selection-menu.png");
+      for (const auto &p : QList<QPair<const char*, const char*>>{
+          {"bulkAddQueue", "list-end"}, {"bulkPlayNext", "list-start"}, {"bulkAddPlaylist", "list-plus"},
+          {"bulkEditTags", "pencil"}, {"bulkCleanTitles", "sparkles"}, {"bulkTrash", "trash-2"},
+          {"songAddPlaylist", "list-plus"}, {"songSpeedAction", "gauge"}, {"songEqualizerAction", "sliders-vertical"}}) {
+        auto item = window->findChild<QObject*>(p.first);
+        CHECK(item && item->property("glyph").toString() == p.second);
+      }
+      for (auto item : window->findChildren<QObject*>()) {
+        if (item->metaObject()->indexOfProperty("labelKey") < 0) continue;
+        CHECK(!item->property("text").toString().isEmpty());
+        CHECK(QFile::exists(":/assets/icons/" + item->property("glyph").toString() + ".svg"));
+      }
+      for (const auto &p : QList<QPair<const char*, const char*>>{{"bulkAddPlaylist", "bulkPlaylistDialog"}, {"bulkEditTags", "bulkEditTagsDialog"}}) {
+        CHECK(QMetaObject::invokeMethod(window->findChild<QObject*>(p.first), "triggered")); settle();
+        auto dlg = window->findChild<QObject*>(p.second);
+        CHECK(dlg && dlg->property("visible").toBool());
+        CHECK(QMetaObject::invokeMethod(dlg, "close")); settle();
+        CHECK(!dlg->property("visible").toBool());
+      }
+      CHECK(QMetaObject::invokeMethod(window->findChild<QObject*>("bulkAddQueue"), "triggered")); settle();
+      const int queuedAfterAdd = app.queue().size();
+      CHECK(queuedAfterAdd > 0);
+      CHECK(QMetaObject::invokeMethod(window, "toggleQueue")); settle();
+      if (qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR"))
+        window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/queue.png");
+      CHECK(QMetaObject::invokeMethod(window, "toggleQueue")); settle();
+      CHECK(QMetaObject::invokeMethod(window->findChild<QObject*>("bulkPlayNext"), "triggered")); settle();
+      CHECK(app.queue().size() > queuedAfterAdd && !musicPaneObj->property("resultMessage").toString().isEmpty());
+      CHECK(QMetaObject::invokeMethod(musicPaneObj, "clearSelection")); settle();
+      for (int cycle = 0; cycle < 3; ++cycle) {
+        CHECK(QMetaObject::invokeMethod(window, "addSongs", Q_ARG(QVariant, QVariant(uiPlaylist)))); settle();
+        auto dlg = window->findChild<QObject*>("addSongsDialog");
+        CHECK(dlg && dlg->property("visible").toBool() && QMetaObject::invokeMethod(dlg, "reject")); settle();
+      }
+    }
+    // narrow window volume popover: slider stays accessible when inline volume hides at <= 780px
+    {
+      const double initialVol = app.music.volume();
+      app.music.setVolume(62); settle();
+      window->setWidth(660); settle();
+      auto volBtn = window->findChild<QObject*>("musicVolumeButton");
+      auto volPopup = window->findChild<QObject*>("compactVolumePopup");
+      CHECK(volBtn && volPopup && !volPopup->property("opened").toBool());
+      CHECK(QMetaObject::invokeMethod(volBtn, "clicked")); settle();
+      CHECK(volPopup->property("opened").toBool());
+      auto compactSlider = window->findChild<QObject*>("compactMusicVolume");
+      auto compactMute = window->findChild<QObject*>("compactVolumeMute");
+      CHECK(compactSlider && compactMute);
+      compactSlider->setProperty("value", 42);
+      CHECK(QMetaObject::invokeMethod(compactSlider, "moved")); settle();
+      CHECK(qRound(app.music.volume()) == 42);
+      CHECK(QMetaObject::invokeMethod(compactMute, "clicked")); settle();
+      CHECK(qRound(app.music.volume()) == 0);
+      CHECK(QMetaObject::invokeMethod(compactMute, "clicked")); settle();
+      CHECK(qRound(app.music.volume()) == 42);
+      window->setWidth(1160); settle();
+      CHECK(!volPopup->property("opened").toBool());
+      app.music.setVolume(initialVol); settle();
+    }
+    // lazy url-loaded dialogs and panes open, close, and unload cleanly on demand
+    {
+      const QVariant firstTrack = app.library.tracks().first();
+      window->setProperty("selectedTrack", firstTrack); settle();
+      auto verifyDialog = [&](const char *method, const char *objName, const QVariant &arg = QVariant()) {
+        if (arg.isValid()) CHECK(QMetaObject::invokeMethod(window, method, Q_ARG(QVariant, arg)));
+        else CHECK(QMetaObject::invokeMethod(window, method));
+        settle();
+        auto dlg = window->findChild<QObject*>(objName);
+        CHECK(dlg && dlg->property("visible").toBool());
+        CHECK(QMetaObject::invokeMethod(dlg, "close")); settle();
+        CHECK(!window->findChild<QObject*>(objName));
+      };
+      verifyDialog("openAddToPlaylist", "addToPlaylistDialog");
+      verifyDialog("editSpeed", "speedDialog", firstTrack);
+      verifyDialog("editVolume", "songVolumeDialog", firstTrack);
+      verifyDialog("openEqualizer", "eqDialog");
+      verifyDialog("editMetadata", "metadataDialog");
+      verifyDialog("showInfo", "songInfoDialog");
+      verifyDialog("download", "downloadDialog", QVariantMap{{"title", "Test Song"}, {"provider", "youtube"}, {"url", "https://example.com"}});
+      for (const QString &targetPage : QStringList{"Downloads", "Me!", "Browse", "Settings", "Music"}) {
+        CHECK(QMetaObject::invokeMethod(window, "navigate", Q_ARG(QVariant, QVariant(targetPage)))); settle();
+      }
+      window->setProperty("expanded", true); settle();
+      CHECK(window->findChild<QObject*>("expandedVolume"));
+      window->setProperty("expanded", false); settle();
+      CHECK(!window->findChild<QObject*>("expandedVolume"));
+    }
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     const QString firstTrackId = app.library.tracks().first().toMap()["id"].toString();
     CHECK(store.exec("INSERT OR IGNORE INTO listening_plays(session,track,playedAt) VALUES('ins-1',?,?)", {firstTrackId, nowMs}));
@@ -547,9 +961,12 @@ int main(int argc, char **argv) {
     auto sortDirBtn = window->findChild<QObject*>("songSortDirection");
     CHECK(musicPane && songList && sortDirBtn);
     const bool initialAsc = musicPane->property("songSortAsc").toBool();
+    auto directionItem = qobject_cast<QQuickItem *>(sortDirBtn);
+    CHECK(directionItem && directionItem->height() < directionItem->parentItem()->height());
+    const auto arrowSize = directionItem->size();
     CHECK(QMetaObject::invokeMethod(sortDirBtn, "clicked"));
     settle();
-    CHECK(musicPane->property("songSortAsc").toBool() == !initialAsc);
+    CHECK(musicPane->property("songSortAsc").toBool() == !initialAsc && directionItem->size() == arrowSize);
     CHECK(songList->property("contentY").toDouble() <= 1.0);
 
     // allowPlaylistDuplicates defaults off, preserves existing duplicates, skips on auto add, and removes duplicates cleanly
@@ -821,6 +1238,10 @@ int main(int argc, char **argv) {
       // flat and sparse eq graphs skip 0 db bands so libavfilter is bypassed when idle
       {
         Player eqProbe;
+        eqProbe.setDsp(true, 0, 0, 0, true);
+        CHECK(eqProbe.activeEqFilter().contains("channel_layouts=mono,aformat=channel_layouts=stereo"));
+        eqProbe.setDsp(true, 0, 0, 0, false);
+        CHECK(eqProbe.activeEqFilter().isEmpty());
         eqProbe.setEq(true, QVariantList{0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
         CHECK(eqProbe.activeEqFilter().isEmpty());
         eqProbe.setEq(true, QVariantList{4.0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
@@ -999,7 +1420,7 @@ int main(int argc, char **argv) {
         const QString baseMp3 = dir.path() + "/recovery-valid.mp3";
         {
           QProcess gen;
-          gen.start("/usr/bin/ffmpeg", {"-y", "-f", "lavfi", "-i", "sine=f=440:d=3", "-c:a", "libmp3lame", baseMp3});
+          gen.start("/usr/bin/ffmpeg", {"-y", "-f", "lavfi", "-i", "sine=f=440:d=3", "-ac", "2", "-c:a", "libmp3lame", baseMp3});
           if (gen.waitForFinished(10000) && gen.exitCode() == 0 && QFileInfo(baseMp3).size() > 1000) {
             QFile validFile(baseMp3);
             CHECK(validFile.open(QIODevice::ReadOnly));
@@ -1067,6 +1488,40 @@ int main(int argc, char **argv) {
             visibleSecTicks = 0;
             probePlayer.setUiVisible(true);
             CHECK(visibleSecTicks >= 1);
+            for (bool mono : {true, false}) {
+              const auto start = probePlayer.position();
+              wt.restart();
+              probePlayer.setDsp(true, 0, 0, 0, mono);
+              while (wt.elapsed() < 180) { gui.processEvents(); QThread::msleep(10); }
+              CHECK(probePlayer.error().isEmpty());
+              CHECK(probePlayer.position() - start < wt.elapsed() / 1000.0 + 0.2);
+            }
+            probePlayer.pausePlayback();
+            wt.restart();
+            while (wt.elapsed() < 120) { gui.processEvents(); QThread::msleep(10); }
+            const auto pausedAt = probePlayer.position();
+            for (bool mono : {true, false}) {
+              probePlayer.setDsp(true, 0, 0, 0, mono);
+              wt.restart();
+              while (wt.elapsed() < 120) { gui.processEvents(); QThread::msleep(10); }
+              CHECK(probePlayer.paused() && std::abs(probePlayer.position() - pausedAt) < 0.05);
+            }
+            // live DSP chain test: 10-band EQ + bass/treble shelves + manual boost + alimiter + mono
+            probePlayer.setEq(true, QVariantList{3.0, 2.0, 0, 0, -1.5, 0, 0, 0, 2.5, 4.0});
+            probePlayer.setDsp(false, 2.0, 3.0, 2.0, true);
+            CHECK(probePlayer.activeEqFilter().contains("equalizer=f=80:t=o:w=1.8:g=3.00"));
+            CHECK(probePlayer.activeEqFilter().contains("equalizer=f=10000:t=o:w=1.8:g=2.00"));
+            CHECK(probePlayer.activeEqFilter().contains("alimiter=limit=0.97"));
+            probePlayer.load(baseMp3, {}, {}, 0, false);
+            wt.restart();
+            while ((!probePlayer.loaded() || probePlayer.position() <= 0.05) && probePlayer.error().isEmpty() && wt.elapsed() < 5000) {
+              gui.processEvents(); QThread::msleep(10);
+            }
+            CHECK(probePlayer.loaded());
+            CHECK(probePlayer.error().isEmpty());
+            probePlayer.setDsp(true, 0.0, 0.0, 0.0, false);
+            probePlayer.setEq(false, QVariantList{0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+            CHECK(probePlayer.activeEqFilter().isEmpty());
             probePlayer.stop();
           }
         }
@@ -1108,6 +1563,114 @@ int main(int argc, char **argv) {
       CHECK(!scopedRes.contains("error"));
       CHECK(scopedRes["results"].toList().size() == 1);
       CHECK(scopedRes["results"].toList().first().toMap()["status"].toString() == "applied");
+    }
+
+    // font manager: bundled Noto Sans default, system toggle, persistent custom font import & reload
+    {
+      CHECK(app.fonts.defaultFamily() == "Noto Sans" && app.fonts.selectedId() == "default" && app.fonts.activeFamily() == "Noto Sans" && app.fonts.options().size() >= 2);
+      app.fonts.selectFont("system"); CHECK(app.fonts.selectedId() == "system");
+      app.fonts.selectFont("default"); CHECK(app.fonts.activeFamily() == "Noto Sans");
+      const QString bundledPath = FontManager::bundledFontDir() + "/NotoSans-Regular.ttf";
+      QFile bundledRes(bundledPath); CHECK(!FontManager::bundledFontDir().isEmpty() && bundledRes.open(QIODevice::ReadOnly));
+      const QString tmpFontPath = dir.path() + "/ImportedTestFont.ttf";
+      { QFile out(tmpFontPath); CHECK(out.open(QIODevice::WriteOnly)); out.write(bundledRes.readAll()); }
+      CHECK(!app.fonts.importFontFile(dir.path() + "/not-a-font.txt")["ok"].toBool());
+      const auto imp = app.fonts.importFontFile(tmpFontPath);
+      const QString savedFile = imp["fileName"].toString();
+      CHECK(imp["ok"].toBool() && !savedFile.isEmpty() && QFileInfo::exists(app.fonts.fontsDir() + "/" + savedFile) && app.fonts.selectedId() == "custom:" + savedFile);
+      { FontManager reloaded(&store, dir.path()); CHECK(reloaded.customFonts().size() == 1 && reloaded.selectedId() == "custom:" + savedFile && !reloaded.activeFamily().isEmpty()); }
+      CHECK(app.fonts.removeCustomFont(savedFile)["ok"].toBool() && app.fonts.selectedId() == "default" && app.fonts.activeFamily() == "Noto Sans");
+    }
+    // sync speed helpers: gzip round-trip, zip-bomb guard, and USB sync probe
+    {
+      QByteArray sampleJson;
+      for (int i = 0; i < 400; ++i) sampleJson += R"({"id":"track-)" + QByteArray::number(i) + R"(","title":"Repeated Song Title","artist":"Same Artist"},)";
+      const QByteArray gz = SyncManager::gzipCompress(sampleJson);
+      QByteArray inflated, tiny;
+      CHECK(!gz.isEmpty() && gz.size() < sampleJson.size() / 4 && SyncManager::gzipDecompress(gz, &inflated) && inflated == sampleJson);
+      CHECK(!SyncManager::gzipDecompress(gz, &tiny, 128) && !SyncManager::gzipDecompress(QByteArray("not-gzip-data"), &tiny));
+      const auto usbRes = app.sync.enableUsbSync();
+      CHECK(usbRes.contains("ok") && usbRes.contains("message"));
+      // test on an ephemeral port so desktop_tests passes even while SillyPlayer is open on port 43817
+      {
+        SyncManager ephemeralSync(&store, nullptr, 0);
+        ephemeralSync.setEnabled(true);
+        CHECK(ephemeralSync.enabled() && ephemeralSync.addresses().contains("127.0.0.1"));
+        ephemeralSync.pair("127.0.0.1");
+        CHECK(ephemeralSync.pairingLink().contains("127.0.0.1%3A") || ephemeralSync.pairingLink().contains("127.0.0.1:"));
+        ephemeralSync.shutdown();
+      }
+      const auto parsedAdb = SyncManager::parseAdbDevices(
+          "* daemon not running; starting now at tcp:5037\r\n"
+          "* daemon started successfully\r\n"
+          "List of devices attached\r\n"
+          "R58M912345X\tdevice\r\n"
+          "FA7891A00123\tunauthorized\r\n"
+          "emulator-5554\toffline\r\n"
+          "????????????\tno permissions\r\n"
+          "192.168.1.9:5555\tdevice\r\n");
+      CHECK(parsedAdb["ready"].toStringList() == (QStringList{"R58M912345X", "192.168.1.9:5555"}));
+      CHECK(parsedAdb["unauthorized"].toInt() == 1 && parsedAdb["offline"].toInt() == 1 && parsedAdb["noPermissions"].toInt() == 1);
+    }
+    // per-device EQ presets and AutoEQ parsers
+    {
+      app.applyEq(true, QVariantList{5.0, 3.0, 0, 0, -2.0, 0, 0, 0, 1.0, 2.0}, "Custom");
+      app.applyDsp(false, -1.5, 4.0, 2.5, true);
+      app.saveDeviceEqPreset("test-headphones");
+      app.applyEq(false, QVariantList{0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, "Flat");
+      app.applyDsp(true, 0.0, 0.0, 0.0, false);
+      app.setAudioDevice("test-headphones");
+      CHECK(app.settings()["eqEnabled"].toBool() && qFuzzyCompare(app.settings()["eqBass"].toDouble(), 4.0) &&
+            qFuzzyCompare(app.settings()["eqTreble"].toDouble(), 2.5) && app.settings()["monoAudio"].toBool());
+      app.clearDeviceEqPreset("test-headphones"); app.setAudioDevice("auto");
+      app.applyEq(false, QVariantList{0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, "Flat"); app.applyDsp(true, 0.0, 0.0, 0.0, false);
+      const auto parsedIdx = AutoEq::parseIndex("- [Sennheiser HD 600](./oratory1990/over-ear/Sennheiser%20HD%20600)\n- [Sony WH-1000XM4](./crinacle/over-ear/Sony%20WH-1000XM4)\n");
+      CHECK(parsedIdx.size() == 2 && parsedIdx[0].name == "Sennheiser HD 600" && parsedIdx[0].source == "oratory1990");
+      const auto pf = AutoEq::parseProfileText("Preamp: -4.2 dB\nFilter 1: ON PK Fc 31 Hz Gain 3.5 dB Q 1.41\nFilter 2: ON PK Fc 1000 Hz Gain -2.0 dB Q 1.41\nFilter 3: ON PK Fc 16000 Hz Gain 4.0 dB Q 1.41\n");
+      const auto fg = pf["gains"].toList();
+      CHECK(pf["ok"].toBool() && qFuzzyCompare(pf["preamp"].toDouble(), -4.2) && fg.size() == 10 &&
+            qFuzzyCompare(fg[0].toDouble(), 3.5) && qFuzzyCompare(fg[5].toDouble(), -2.0) && qFuzzyCompare(fg[9].toDouble(), 4.0));
+      const auto pg = AutoEq::parseProfileText("GraphicEQ: 25 4.0; 31 3.0; 1000 -1.5; 16000 2.0");
+      CHECK(pg["ok"].toBool() && pg["gains"].toList().size() == 10 && qFuzzyCompare(pg["gains"].toList()[0].toDouble(), 3.0));
+    }
+    // smart shuffle song and artist exclusions
+    {
+      const QVector<SmartShuffleItem> items{{0, "Artist A", 0, "t0"}, {1, "Artist B", 0, "t1"}, {2, "Artist C, Excluded Feat", 0, "t2"}, {3, "Artist D", 0, "t3"}};
+      const auto filtered = filterSmartShuffleExclusions(items, {"t1"}, {"excluded feat"});
+      CHECK(filtered.size() == 2 && filtered[0].trackId == "t0" && filtered[1].trackId == "t3");
+      CHECK(filterSmartShuffleExclusions(items, {"t0", "t1", "t2", "t3"}, {}).size() == 4);
+      app.toggleExcludeTrackFromShuffle("fa1"); app.toggleExcludeArtistFromShuffle("ANGUISH");
+      CHECK(app.isTrackExcludedFromShuffle("fa1") && app.isArtistExcludedFromShuffle("anguish") && !app.excludedShuffleTrackDetails().isEmpty());
+      app.clearShuffleExclusions();
+      CHECK(!app.isTrackExcludedFromShuffle("fa1") && !app.isArtistExcludedFromShuffle("ANGUISH"));
+    }
+    // scrobbler (listenbrainz + BYO-key lastfm) and private mode
+    {
+      CHECK(Scrobbler::normalizeBaseUrl("") == "https://api.listenbrainz.org" && Scrobbler::normalizeBaseUrl("lb.example.org/") == "https://lb.example.org");
+      const ScrobbleTrack st{"Nightcall", "Kavinsky", "OutRun", 258, 1700000100};
+      const auto np = QJsonDocument::fromJson(Scrobbler::buildListenBrainzPayload({st}, true)).object();
+      const auto single = QJsonDocument::fromJson(Scrobbler::buildListenBrainzPayload({st}, false)).object();
+      const auto batch = QJsonDocument::fromJson(Scrobbler::buildListenBrainzPayload({st, st}, false)).object();
+      CHECK(np["listen_type"].toString() == "playing_now" && !np["payload"].toArray().first().toObject().contains("listened_at"));
+      CHECK(single["listen_type"].toString() == "single" && single["payload"].toArray().first().toObject()["listened_at"].toVariant().toLongLong() == 1700000100);
+      CHECK(batch["listen_type"].toString() == "import" && batch["payload"].toArray().size() == 2);
+      const QString sig1 = Scrobbler::signLastFmParams({{"method", "track.scrobble"}, {"api_key", "key123"}, {"format", "json"}}, "sec456");
+      const QString sig2 = Scrobbler::signLastFmParams({{"api_key", "key123"}, {"method", "track.scrobble"}}, "sec456");
+      CHECK(sig1 == sig2 && sig1.size() == 32);
+      app.setSettings({{"listenBrainzEnabled", true}, {"listenBrainzToken", "test-token"}, {"listenBrainzUrl", "http://127.0.0.1:1"}, {"privateMode", true}});
+      const int qBefore = app.scrobbler.queuedCount();
+      app.scrobbler.enqueueScrobble(st); CHECK(app.scrobbler.queuedCount() == qBefore);
+      int qualifiedCount = 0;
+      auto qConn = QObject::connect(&app.listening, &Listening::playQualified, [&] { ++qualifiedCount; });
+      app.listening.begin("fa1"); app.listening.observe({1, 0, 0.0, 120.0, true, 1.0}, 1000, 1700001000000LL);
+      app.listening.observe({1, 0, 45.0, 120.0, true, 1.0}, 46000, 1700001045000LL); app.listening.flush();
+      CHECK(qualifiedCount == 0);
+      app.setSetting("privateMode", false);
+      app.listening.begin("fa1"); app.listening.observe({2, 0, 0.0, 120.0, true, 1.0}, 50000, 1700001050000LL);
+      app.listening.observe({2, 0, 45.0, 120.0, true, 1.0}, 95000, 1700001095000LL); app.listening.flush();
+      CHECK(qualifiedCount == 1 && app.scrobbler.queuedCount() == qBefore + 1); QObject::disconnect(qConn);
+      app.scrobbler.enqueueScrobble(st); CHECK(app.scrobbler.queuedCount() == qBefore + 2);
+      app.setSettings({{"listenBrainzEnabled", false}, {"listenBrainzToken", ""}, {"listenBrainzUrl", "https://api.listenbrainz.org"}});
     }
 
     const auto resetRes = app.resetDesktopLibrary(false);

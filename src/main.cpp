@@ -73,7 +73,26 @@ int main(int argc, char **argv) {
   application.setDesktopFileName("sillyplayer");
   application.setOrganizationName("SillyPlayer");
   application.setApplicationVersion(SILLYPLAYER_VERSION);
-  QPixmapCache::setCacheLimit(2048);
+  // keep QML disk cache mmap'd read-only for low heap RAM while wiping stale bytecode on upgrades or rebuilds
+  {
+    const QFileInfo exeInfo(QCoreApplication::applicationFilePath());
+    const QByteArray stamp = QStringLiteral("%1|%2|%3|%4")
+                                 .arg(QStringLiteral(SILLYPLAYER_VERSION), QString::fromLatin1(qVersion()))
+                                 .arg(exeInfo.size())
+                                 .arg(exeInfo.lastModified().toMSecsSinceEpoch())
+                                 .toUtf8();
+    const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/qmlcache";
+    const QString stampPath = cacheDir + "/.sillyplayer-stamp";
+    QFile sf(stampPath);
+    const QByteArray existing = sf.open(QIODevice::ReadOnly) ? sf.readAll() : QByteArray();
+    sf.close();
+    if (existing != stamp) {
+      QDir(cacheDir).removeRecursively();
+      QDir().mkpath(cacheDir);
+      if (sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) sf.write(stamp);
+    }
+  }
+  QPixmapCache::setCacheLimit(1024);
   QThreadPool::globalInstance()->setMaxThreadCount(
       std::min(2, std::max(1, QThread::idealThreadCount())));
   QThreadPool::globalInstance()->setExpiryTimeout(5000);
@@ -191,13 +210,9 @@ int main(int argc, char **argv) {
     auto window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
     if (!window)
       return 1;
-    app.setTrimHook([&engine](bool deep) {
-      if (deep) {
-        engine.collectGarbage();
-        engine.trimComponentCache();
-      } else {
-        engine.collectGarbage();
-      }
+    app.setTrimHook([&engine](bool) {
+      // never call trimComponentCache while QML objects are alive or Qt 6 can unlink live runtimeStrings and explode
+      engine.collectGarbage();
     });
     new WindowRenderLifecycle(
         window, [&app] { app.trimMemory(true); },

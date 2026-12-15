@@ -36,6 +36,8 @@ AppDialog {
                 anchors.fill: parent
                 contentWidth: availableWidth
                 clip: true
+                onContentItemChanged: Theme.tuneScroll(this)
+                Component.onCompleted: Theme.tuneScroll(this)
                 ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                 ScrollBar.vertical: ScrollBar {
                     id: formBar
@@ -67,13 +69,8 @@ AppDialog {
                             placeholderText: Theme.t("browse.playlist.urlPlaceholder")
                             onAccepted: online.playlist.load(text)
                         }
-                        FlatButton { text: Theme.t("common.load"); enabled: !online.playlist.loading && !!link.text.trim(); onClicked: online.playlist.load(link.text) }
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        text: online.playlist.mix ? Theme.t("browse.playlist.mixHint") : Theme.t("browse.playlist.batchHint")
-                        color: Theme.muted
-                        wrapMode: Text.WordWrap
+                        FlatButton { text: Theme.t("common.load"); glyph: "arrow-right"; enabled: !online.playlist.loading && !!link.text.trim(); onClicked: online.playlist.load(link.text) }
+                        HelpButton { explanation: Theme.t(online.playlist.mix ? "browse.playlist.mixHint" : "browse.playlist.batchHint") }
                     }
                     RowLayout {
                         Layout.fillWidth: true
@@ -101,6 +98,7 @@ AppDialog {
                             anchors.rightMargin: listBar.visible ? 12 : 4
                             clip: true
                             spacing: 3
+                            Component.onCompleted: Theme.tuneScroll(this)
                             model: StableListModel { rows: online.playlist.entries }
                             ScrollBar.vertical: ScrollBar {
                                 id: listBar
@@ -178,12 +176,15 @@ AppDialog {
                         AppField { id: destination; Layout.fillWidth: true; placeholderText: Theme.t("browse.downloadFolder"); Accessible.name: Theme.t("browse.downloadFolder") }
                         FlatButton { text: Theme.t("common.change"); glyph: "folder"; onClicked: { const path = app.chooseFolder(destination.text); if (path) destination.text = path; } }
                     }
-                    FlatButton {
-                        objectName: "createDownloadedPlaylist"
-                        text: Theme.t("browse.playlist.createLocal")
-                        glyph: "list-music"
-                        checked: dialog.createLocal
-                        onClicked: { dialog.createLocal = !dialog.createLocal; if (dialog.createLocal) localName.text = online.playlist.title || Theme.t("browse.playlist.defaultName"); }
+                    RowLayout {
+                        FlatButton {
+                            objectName: "createDownloadedPlaylist"
+                            text: Theme.t("browse.playlist.createLocal")
+                            glyph: "list-music"
+                            checked: dialog.createLocal
+                            onClicked: { dialog.createLocal = !dialog.createLocal; if (dialog.createLocal) localName.text = online.playlist.title || Theme.t("browse.playlist.defaultName"); }
+                        }
+                        HelpButton { explanation: Theme.t("browse.playlist.createHint") }
                     }
                     AppField {
                         id: localName
@@ -192,11 +193,6 @@ AppDialog {
                         Layout.fillWidth: true
                         placeholderText: Theme.t("browse.playlist.namePlaceholder")
                         Accessible.name: Theme.t("browse.playlist.namePlaceholder")
-                    }
-                    Label {
-                        visible: dialog.createLocal
-                        text: Theme.t("browse.playlist.createHint")
-                        color: Theme.muted; wrapMode: Text.WordWrap; Layout.fillWidth: true
                     }
                     AppCheck { id: again; text: Theme.t("browse.playlist.downloadCompletedAgain") }
                 }

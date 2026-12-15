@@ -52,32 +52,38 @@ data class SyncResolutionSummary(
     val message: String = "",
 )
 
-data class DiscoveredDesktop(
-    val deviceId: String,
-    val name: String,
-    val host: String,
-    val fingerprint: String,
-)
-
 internal const val SYNC_DISCOVERY_PORT = 43818
 
-internal fun parseDiscoveryReply(raw: String, senderIp: String): DiscoveredDesktop? {
-    val obj = runCatching { JsonCodec.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
-    if (obj["service"]?.jsonPrimitive?.contentOrNull != "sillyplayer-sync") return null
-    if (obj["v"]?.jsonPrimitive?.intOrNull != 1) return null
-    val deviceId = obj["deviceId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-    val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty().ifEmpty { "Desktop" }
-    val port = obj["port"]?.jsonPrimitive?.intOrNull ?: return null
-    val fp = obj["fp"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-    if (deviceId.isEmpty() || port !in 1..65535 || !fp.matches(Regex("[a-f0-9]{64}"))) return null
-    val cleanIp = senderIp.removePrefix("/").trim()
-    if (!cleanIp.matches(Regex("[0-9.]+"))) return null
-    return DiscoveredDesktop(deviceId, name, "$cleanIp:$port", fp)
+internal class DiscoveryProbe(credential: String, timestamp: Long = System.currentTimeMillis() / 1000,
+                              nonce: ByteArray = ByteArray(16).also(java.security.SecureRandom()::nextBytes)) {
+    private val key = javax.crypto.spec.SecretKeySpec(
+        MessageDigest.getInstance("SHA-256").digest(credential.toByteArray()), "HmacSHA256"
+    )
+
+    private fun sign(bytes: ByteArray) = javax.crypto.Mac.getInstance("HmacSHA256").run {
+        init(key)
+        doFinal(bytes)
+    }
+
+    val packet: ByteArray = java.nio.ByteBuffer.allocate(28)
+        .put("SP2?".toByteArray()).putLong(timestamp).put(nonce).array().let { it + sign(it) }
+
+    fun replyPort(reply: ByteArray): Int? {
+        if (reply.size != 38 || !reply.copyOfRange(0, 4).contentEquals("SP2!".toByteArray())) return null
+        val expected = sign(reply.copyOfRange(0, 6) + packet)
+        if (!MessageDigest.isEqual(expected, reply.copyOfRange(6, 38))) return null
+        return (java.nio.ByteBuffer.wrap(reply).getShort(4).toInt() and 0xffff).takeIf { it != 0 }
+    }
 }
 
 internal fun snapshotSongChoices(snapshot: List<SyncConflict>): List<SyncConflict> {
     val peer = snapshot.firstOrNull { it.entity == "tracks" }?.peer ?: return emptyList()
     return snapshot.filter { it.entity == "tracks" && it.peer == peer }.distinctBy { it.id }
+}
+
+internal fun usbLoopbackHost(host: String): String {
+    val port = host.substringAfterLast(':', "43817").toIntOrNull()?.takeIf { it in 1..65535 } ?: 43817
+    return "127.0.0.1:$port"
 }
 
 private class SyncReviewRequired : RuntimeException()
@@ -180,7 +186,23 @@ class SyncClient(private val g: Graph) {
                 }
             }
         val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
+        val dispatcher =
+            Dispatcher().apply {
+                maxRequests = 24
+                maxRequestsPerHost = 12
+            }
         return OkHttpClient.Builder()
+            .connectionSpecs(listOf(ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
+                .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
+                .cipherSuites(
+                    CipherSuite.TLS_AES_128_GCM_SHA256, CipherSuite.TLS_AES_256_GCM_SHA384,
+                    CipherSuite.TLS_CHACHA20_POLY1305_SHA256,
+                    CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                    CipherSuite.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                    CipherSuite.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                ).build()))
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
             .sslSocketFactory(ssl.socketFactory, trust)
             .hostnameVerifier { _, session ->
                 val certificate = session.peerCertificates.firstOrNull() as? X509Certificate
@@ -190,9 +212,10 @@ class SyncClient(private val g: Graph) {
                         expected,
                     )
             }
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
-            .writeTimeout(45, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .followRedirects(false)
             .followSslRedirects(false)
             .callTimeout(0, TimeUnit.SECONDS)
@@ -205,9 +228,19 @@ class SyncClient(private val g: Graph) {
             "Paste a SillyPlayer pairing link"
         }
         val host = u.getQueryParameter("host") ?: error("Missing desktop address")
-        require(host.matches(Regex("[0-9.]+:[0-9]{1,5}"))) { "Invalid desktop address" }
+        val hostParts = host.split(':')
+        val ipParts = hostParts.getOrNull(0)?.split('.').orEmpty()
+        val hostPort = hostParts.getOrNull(1)?.toIntOrNull() ?: -1
+        require(
+            hostParts.size == 2 &&
+                hostPort in 1..65535 &&
+                ipParts.size == 4 &&
+                ipParts.all { it.isNotBlank() && it.all(Char::isDigit) && it.toInt() in 0..255 }
+        ) { "Invalid desktop address" }
         val fingerprint = u.getQueryParameter("fp") ?: error("Missing certificate fingerprint")
+        require(fingerprint.matches(Regex("[a-f0-9]{64}"))) { "Invalid certificate fingerprint" }
         val token = u.getQueryParameter("token") ?: error("Missing pairing token")
+        require(token.matches(Regex("[A-Za-z0-9_-]{16,512}"))) { "Invalid pairing token" }
         val job = currentCoroutineContext().job
         activeSyncJob = job
         state.value = SyncState(true, "Pairing desktop")
@@ -253,13 +286,14 @@ class SyncClient(private val g: Graph) {
     }
 
     suspend fun fetchCatalog(peer: Peer): RemoteCatalog = withContext(Dispatchers.IO) {
-        var current = g.dao.peers().firstOrNull { it.id == peer.id } ?: peer
-        val http = client(current.fingerprint)
+        val stored = g.dao.peers().firstOrNull { it.id == peer.id } ?: peer
+        val http = client(stored.fingerprint)
+        var (current, _) = resolveActivePeer(stored, http, allowRediscover = true)
         val obj =
             try {
                 syncResponse(http, request(current, "GET", "/catalog")) { syncJson(it) }
             } catch (e: java.io.IOException) {
-                val rediscovered = refreshPeerHost(current)
+                val rediscovered = refreshPeerHost(stored)
                 if (rediscovered != null && rediscovered.host != current.host) {
                     current = rediscovered
                     syncResponse(http, request(current, "GET", "/catalog")) { syncJson(it) }
@@ -504,6 +538,7 @@ class SyncClient(private val g: Graph) {
     suspend fun unpair(peer: Peer) {
         if (connectedPeer.value == peer.id) connectedPeer.value = null
         credentialCache.remove(peer.credential)
+        peerCaps.remove(peer.id)
         g.db.withTransaction {
             g.dao.deletePeer(peer.id)
             g.dao.clearPeerOutbox(peer.id)
@@ -512,14 +547,13 @@ class SyncClient(private val g: Graph) {
         }
         val remainingPeers = g.dao.peers()
         if (remainingPeers.none { it.fingerprint == peer.fingerprint }) {
-            clients.remove(peer.fingerprint)
+            clients.remove(peer.fingerprint)?.connectionPool?.evictAll()
         }
     }
 
-    suspend fun discoverDesktops(timeoutMs: Long = 1600): List<DiscoveredDesktop> =
+    private suspend fun discoverDesktop(peer: Peer, timeoutMs: Long = 1600): String? =
         withContext(Dispatchers.IO) {
-            val found = LinkedHashMap<String, DiscoveredDesktop>()
-            val probe = """{"discover":"sillyplayer-sync","v":1}""".toByteArray(Charsets.UTF_8)
+            val probe = DiscoveryProbe(reveal(peer.credential))
             runCatching {
                 java.net.DatagramSocket().use { socket ->
                     socket.broadcast = true
@@ -539,7 +573,7 @@ class SyncClient(private val g: Graph) {
                     for (addr in targets) {
                         runCatching {
                             socket.send(
-                                java.net.DatagramPacket(probe, probe.size, addr, SYNC_DISCOVERY_PORT)
+                                java.net.DatagramPacket(probe.packet, probe.packet.size, addr, SYNC_DISCOVERY_PORT)
                             )
                         }
                     }
@@ -550,55 +584,105 @@ class SyncClient(private val g: Graph) {
                         val packet = java.net.DatagramPacket(buf, buf.size)
                         try {
                             socket.receive(packet)
-                            val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
-                            val ip = packet.address?.hostAddress.orEmpty()
-                            val desktop = parseDiscoveryReply(text, ip)
-                            if (desktop != null) found[desktop.deviceId] = desktop
+                            if (packet.address !is java.net.Inet4Address) continue
+                            val port = probe.replyPort(packet.data.copyOfRange(0, packet.length)) ?: continue
+                            return@withContext "${packet.address.hostAddress}:$port"
                         } catch (_: java.net.SocketTimeoutException) {
-                            if (found.isNotEmpty()) break
+                            currentCoroutineContext().ensureActive()
                         }
                     }
                 }
             }
-            found.values.toList()
+            currentCoroutineContext().ensureActive()
+            null
         }
 
     suspend fun refreshPeerHost(peer: Peer): Peer? {
-        val match =
-            discoverDesktops().firstOrNull {
-                it.deviceId == peer.id && it.fingerprint == peer.fingerprint
-            } ?: return null
-        if (match.host == peer.host) return peer
-        val updated = peer.copy(host = match.host, name = match.name.ifBlank { peer.name })
+        val host = discoverDesktop(peer) ?: return null
+        val updated = peer.copy(host = host)
+        peerCaps[peer.id] = probeCaps(updated, client(peer.fingerprint), 3000L) ?: return null
+        if (host == peer.host) return peer
         g.dao.putPeer(updated)
         return updated
     }
 
     suspend fun rediscover(peer: Peer): String {
         val updated = refreshPeerHost(peer)
-            ?: return "Could not find ${peer.name} on this Wi-Fi network. Make sure Phone sync is enabled on desktop."
-        return if (updated.host != peer.host)
-            "Updated ${updated.name} address to ${updated.host}"
-        else "${updated.name} is reachable at ${updated.host}"
+        if (updated != null) {
+            return if (updated.host != peer.host)
+                "Updated ${updated.name} address to ${updated.host}"
+            else "${updated.name} is reachable at ${updated.host}"
+        }
+        val usbHost = usbLoopbackHost(peer.host)
+        if (probeCaps(peer.copy(host = usbHost), client(peer.fingerprint), 600L) != null) {
+            return "${peer.name} is reachable over USB cable"
+        }
+        return "Can’t find ${peer.name}. Check that both devices use the same Wi-Fi and turn on Wi-Fi discovery on your computer, or plug in a USB cable."
     }
 
-    private fun request(
+    // always try adb-reverse loopback first across every sync operation so USB beats flaky wifi without overwriting saved wifi host
+    private suspend fun resolveActivePeer(
         peer: Peer,
-        method: String,
-        path: String,
-        data: JsonElement? = null,
-    ): Request {
-        val body =
-            if (method in listOf("POST", "PUT"))
-                (data ?: buildJsonObject {})
-                    .toString()
-                    .toRequestBody("application/json".toMediaType())
-            else null
-        return Request.Builder()
-            .url("https://${peer.host}/sync/v1$path")
+        http: OkHttpClient,
+        allowRediscover: Boolean = false,
+    ): Pair<Peer, String> {
+        val usbHost = usbLoopbackHost(peer.host)
+        val alreadyUsb = peer.host == usbHost
+        val usbCaps = probeCaps(peer.copy(host = usbHost), http, if (alreadyUsb) 900L else 350L)
+        if (usbCaps != null) {
+            peerCaps[peer.id] = usbCaps
+            return peer.copy(host = usbHost) to "USB"
+        }
+        if (!alreadyUsb) {
+            val lanCaps = probeCaps(peer, http, 2000L)
+            if (lanCaps != null) {
+                peerCaps[peer.id] = lanCaps
+                return peer to ""
+            }
+        }
+        if (allowRediscover) {
+            val rediscovered = refreshPeerHost(peer)
+            if (rediscovered != null) return rediscovered to ""
+        }
+        return peer to (if (alreadyUsb) "USB" else "")
+    }
+
+    private val peerCaps = ConcurrentHashMap<String, Set<String>>()
+    private fun parseCaps(raw: String?) = raw.orEmpty().split(',').map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+
+    private suspend fun probeCaps(peer: Peer, http: OkHttpClient, connectTimeoutMs: Long): Set<String>? = withContext(Dispatchers.IO) {
+        val ioTimeoutMs = connectTimeoutMs.coerceAtLeast(1500L)
+        val probe = http.newBuilder().connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(ioTimeoutMs, TimeUnit.MILLISECONDS).writeTimeout(ioTimeoutMs, TimeUnit.MILLISECONDS).build()
+        runCatching {
+            syncResponse(probe, request(peer, "GET", "/ping")) { resp ->
+                when {
+                    resp.isSuccessful -> {
+                        val caps = parseCaps(resp.header("X-Sync-Caps")).toMutableSet()
+                        runCatching {
+                            JsonCodec.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject["caps"]?.jsonArray?.forEach {
+                                it.jsonPrimitive.contentOrNull?.lowercase()?.let { c -> caps += c }
+                            }
+                        }
+                        caps
+                    }
+                    resp.code == 404 -> emptySet() // older v1.3 desktop without /ping is still reachable
+                    else -> null
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun request(peer: Peer, method: String, path: String, data: JsonElement? = null): Request {
+        val builder = Request.Builder().url("https://${peer.host}/sync/v1$path")
             .header("Authorization", "Bearer " + reveal(peer.credential))
-            .method(method, body)
-            .build()
+        val body = if (method == "POST" || method == "PUT") {
+            val raw = (data ?: buildJsonObject {}).toString().toByteArray(Charsets.UTF_8)
+            val gz = if (raw.size >= 1024 && "gzip" in peerCaps[peer.id].orEmpty()) gzipBytes(raw).takeIf { it.size < raw.size } else null
+            if (gz != null) builder.header("Content-Encoding", "gzip")
+            (gz ?: raw).toRequestBody("application/json".toMediaType())
+        } else null
+        return builder.method(method, body).build()
     }
 
     private suspend fun exchange(
@@ -613,9 +697,10 @@ class SyncClient(private val g: Graph) {
         while (true) {
             var busyDetail: String? = null
             val result = retrySyncNetwork(onRetry = { retry ->
-                state.value = state.value.copy(stage = "Connection interrupted · retry $retry/5")
+                state.value = state.value.copy(stage = "Connection interrupted · retry $retry/10")
             }) {
                 syncResponse(client, request(peer, method, path, data)) { response ->
+                    parseCaps(response.header("X-Sync-Caps")).takeIf { it.isNotEmpty() }?.let { peerCaps[peer.id] = it }
                     if (response.code == 503) {
                         val txt = response.body?.string().orEmpty()
                         busyDetail =
@@ -648,7 +733,15 @@ class SyncClient(private val g: Graph) {
         val job = currentCoroutineContext().job
         activeSyncJob = job
         state.value = SyncState(true, "Connecting to ${peer.name}…")
+        var transportTag = ""
         try {
+            val (resolvedPeer, resolvedTag) = resolveActivePeer(peer, http, allowRediscover = false)
+            peer = resolvedPeer
+            transportTag = resolvedTag
+            if (transportTag == "USB") {
+                state.value = state.value.copy(stage = "Connected to ${peer.name} via USB")
+            }
+            var sessionHost = peer.host
             var cursor = peer.cursor
             try {
                 fetchConflicts(peer, http)
@@ -657,6 +750,8 @@ class SyncClient(private val g: Graph) {
                 val rediscovered = refreshPeerHost(peer)
                 if (rediscovered != null && rediscovered.host != peer.host) {
                     peer = rediscovered
+                    sessionHost = peer.host
+                    transportTag = ""
                     state.value = state.value.copy(stage = "Found ${peer.name} at ${peer.host}")
                     fetchConflicts(peer, http)
                 } else {
@@ -703,8 +798,8 @@ class SyncClient(private val g: Graph) {
                         a.getValue("canonical").jsonPrimitive.content,
                     )
                 }
-                // refresh peer in case remap updated peer.selected
-                peer = g.dao.peers().firstOrNull { it.id == peer.id } ?: peer
+                // refresh peer in case remap updated its selection while keeping the active USB sessionHost intact
+                peer = (g.dao.peers().firstOrNull { it.id == peer.id } ?: peer).copy(host = sessionHost)
                 val results = response["results"] as? JsonArray
                     ?: error("Desktop returned no sync results; pending changes are kept")
                 val pendingById = pending.associateBy { it.opId }
@@ -762,7 +857,7 @@ class SyncClient(private val g: Graph) {
                     remap(entity, remoteKey, canonKey)
                 }
                 if (remapsAfter.isNotEmpty()) {
-                    peer = g.dao.peers().firstOrNull { it.id == peer.id } ?: peer
+                    peer = (g.dao.peers().firstOrNull { it.id == peer.id } ?: peer).copy(host = sessionHost)
                 }
                 publishTrackChanges(updates, removals)
                 sentOutbox += pending.size
@@ -810,6 +905,9 @@ class SyncClient(private val g: Graph) {
             val bytes = AtomicLong(0L)
             val completed = AtomicInteger(0)
             val totalMedia = tracks.size + selectedCollections.size
+            val pacer = SyncTransferPacer(preferFastStart = transportTag == "USB")
+            val transferGate = AdaptiveTransferGate(pacer)
+            val streamBlobs = "stream" in (peerCaps[peer.id].orEmpty())
             val activeFractions = ConcurrentHashMap<String, Float>()
             val lastProgressPost = AtomicLong(0L)
             fun publishMediaProgress(label: String, force: Boolean = false) {
@@ -820,7 +918,10 @@ class SyncClient(private val g: Graph) {
                 if (force) lastProgressPost.set(now)
                 val inFlight = activeFractions.values.sum()
                 val frac = if (totalMedia > 0) ((completed.get() + inFlight) / totalMedia).coerceIn(0f, 1f) else 1f
-                state.value = state.value.copy(stage = label, progress = frac, transferred = bytes.get())
+                val speed = pacer.speedLabel()
+                val prefix = if (transportTag.isNotEmpty()) "$transportTag · " else ""
+                val suffix = if (speed.isNotEmpty()) " · $speed" else ""
+                state.value = state.value.copy(stage = "$prefix$label$suffix", progress = frac, transferred = bytes.get())
             }
             if (totalMedia > 0) publishMediaProgress("Syncing audio 0/$totalMedia", force = true)
 
@@ -858,12 +959,10 @@ class SyncClient(private val g: Graph) {
                 }
             }
 
-            val transferLimit = Semaphore(3)
             coroutineScope {
                 tracks.map { t ->
                     async(Dispatchers.IO) {
-                        transferLimit.acquire()
-                        try {
+                        transferGate.withPermit {
                             currentCoroutineContext().ensureActive()
                             val needsAudioUpload =
                                 t.hash.matches(hashRegex) &&
@@ -897,7 +996,7 @@ class SyncClient(private val g: Graph) {
                                             val skipHead = missingOnDesktop != null && t.hash in missingOnDesktop
                                             val sentBytes =
                                                 hashLock(t.hash).withLock {
-                                                    upload(peer, http, t.hash, t.uri, t.size, skipHeadCheck = skipHead) { done, total ->
+                                                    upload(peer, http, t.hash, t.uri, t.size, skipHeadCheck = skipHead, pacer = pacer) { done, total ->
                                                         if (total > 0) {
                                                             activeFractions[t.id] = (done.toFloat() / total).coerceIn(0f, 1f)
                                                             publishMediaProgress("Uploading ${t.title} · ${done / 1024} / ${total / 1024} KiB")
@@ -913,7 +1012,7 @@ class SyncClient(private val g: Graph) {
                                         val downloadedInfo =
                                             hashLock(t.hash).withLock {
                                                 val file =
-                                                    download(peer, http, t.hash) { done, total ->
+                                                    download(peer, http, t.hash, streamFull = streamBlobs, pacer = pacer) { done, total ->
                                                         if (total > 0) {
                                                             activeFractions[t.id] = (done.toFloat() / total).coerceIn(0f, 1f)
                                                             publishMediaProgress("Downloading ${t.title} · ${done / 1024} / ${total / 1024} KiB")
@@ -984,7 +1083,7 @@ class SyncClient(private val g: Graph) {
                                             val skipHead = missingOnDesktop != null && t.artHash in missingOnDesktop
                                             val sentBytes =
                                                 hashLock(t.artHash).withLock {
-                                                    upload(peer, http, t.artHash, localArt, skipHeadCheck = skipHead)
+                                                    upload(peer, http, t.artHash, localArt, skipHeadCheck = skipHead, pacer = pacer)
                                                 }
                                             bytes.addAndGet(sentBytes)
                                         }
@@ -994,10 +1093,10 @@ class SyncClient(private val g: Graph) {
                                                 if (cachedTarget.isFile && cachedTarget.length() > 0L) {
                                                     cachedTarget
                                                 } else {
-                                                    val file = download(peer, http, t.artHash)
-                                                    val published = publishSyncBlob(file, artSyncDir, t.artHash, "img")
+                                                    val file = download(peer, http, t.artHash, streamFull = streamBlobs, pacer = pacer)
+                                                    val published = publishSyncBlob(file, artSyncDir, t.artHash, "img", alreadyVerified = true)
                                                     bytes.addAndGet(published.length())
-                                                    file.delete()
+                                                    if (file.exists()) file.delete()
                                                     published
                                                 }
                                             }
@@ -1022,8 +1121,6 @@ class SyncClient(private val g: Graph) {
                             if (needsAudioCheck || needsArtCheck || doneCount == 1 || doneCount % 15 == 0 || doneCount == totalMedia) {
                                 publishMediaProgress("Syncing audio $doneCount/$totalMedia: ${t.title}", force = doneCount == totalMedia)
                             }
-                        } finally {
-                            transferLimit.release()
                         }
                     }
                 }.awaitAll()
@@ -1034,48 +1131,47 @@ class SyncClient(private val g: Graph) {
             coroutineScope {
                 selectedCollections.map { c ->
                     async(Dispatchers.IO) {
-                        transferLimit.acquire()
-                        try {
-                            val cachedTarget = File(artSyncDir, "${c.artHash}.img")
-                            val localArt =
-                                when {
-                                    c.art.isNotBlank() &&
-                                        runCatching { g.input(c.art).use { it.read() >= 0 } }.getOrDefault(false) -> c.art
-                                    cachedTarget.isFile && cachedTarget.length() > 0L -> cachedTarget.toURI().toString()
-                                    else -> null
-                                }
-                            if (localArt != null) {
-                                if (c.art.isBlank()) pendingCollectionWrites += c.copy(art = localArt)
-                                if ((missingOnDesktop == null || c.artHash in missingOnDesktop) && uploadedHashes.add(c.artHash)) {
-                                    val skipHead = missingOnDesktop != null && c.artHash in missingOnDesktop
-                                    hashLock(c.artHash).withLock {
-                                        upload(peer, http, c.artHash, localArt, skipHeadCheck = skipHead)
+                        transferGate.withPermit {
+                            try {
+                                val cachedTarget = File(artSyncDir, "${c.artHash}.img")
+                                val localArt =
+                                    when {
+                                        c.art.isNotBlank() &&
+                                            runCatching { g.input(c.art).use { it.read() >= 0 } }.getOrDefault(false) -> c.art
+                                        cachedTarget.isFile && cachedTarget.length() > 0L -> cachedTarget.toURI().toString()
+                                        else -> null
                                     }
-                                }
-                            } else {
-                                val target =
-                                    hashLock(c.artHash).withLock {
-                                        if (cachedTarget.isFile && cachedTarget.length() > 0L) cachedTarget
-                                        else {
-                                            val file = download(peer, http, c.artHash)
-                                            val published = publishSyncBlob(file, artSyncDir, c.artHash, "img")
-                                            file.delete()
-                                            published
+                                if (localArt != null) {
+                                    if (c.art.isBlank()) pendingCollectionWrites += c.copy(art = localArt)
+                                    if ((missingOnDesktop == null || c.artHash in missingOnDesktop) && uploadedHashes.add(c.artHash)) {
+                                        val skipHead = missingOnDesktop != null && c.artHash in missingOnDesktop
+                                        hashLock(c.artHash).withLock {
+                                            upload(peer, http, c.artHash, localArt, skipHeadCheck = skipHead, pacer = pacer)
                                         }
                                     }
-                                pendingCollectionWrites += c.copy(art = target.toURI().toString())
+                                } else {
+                                    val target =
+                                        hashLock(c.artHash).withLock {
+                                            if (cachedTarget.isFile && cachedTarget.length() > 0L) cachedTarget
+                                            else {
+                                                val file = download(peer, http, c.artHash, streamFull = streamBlobs, pacer = pacer)
+                                                val published = publishSyncBlob(file, artSyncDir, c.artHash, "img", alreadyVerified = true)
+                                                if (file.exists()) file.delete()
+                                                published
+                                            }
+                                        }
+                                    pendingCollectionWrites += c.copy(art = target.toURI().toString())
+                                }
+                                val doneCount = completed.incrementAndGet()
+                                publishMediaProgress("Syncing artwork $doneCount/$totalMedia: ${c.name}", force = doneCount == totalMedia)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: SyncPausedException) {
+                                throw e
+                            } catch (e: Exception) {
+                                completed.incrementAndGet()
+                                recordFailure("${c.name} artwork: ${e.message}")
                             }
-                            val doneCount = completed.incrementAndGet()
-                            publishMediaProgress("Syncing artwork $doneCount/$totalMedia: ${c.name}", force = doneCount == totalMedia)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: SyncPausedException) {
-                            throw e
-                        } catch (e: Exception) {
-                            completed.incrementAndGet()
-                            recordFailure("${c.name} artwork: ${e.message}")
-                        } finally {
-                            transferLimit.release()
                         }
                     }
                 }.awaitAll()
@@ -1108,6 +1204,7 @@ class SyncClient(private val g: Graph) {
             val dl = downloaded.get()
             val ul = uploaded.get()
             val parts = mutableListOf("Sync complete")
+            if (transportTag.isNotEmpty()) parts += transportTag
             if (dl > 0) parts += "$dl downloaded"
             if (ul > 0) parts += "$ul uploaded"
             if (dl == 0 && ul == 0) parts += "up to date"
@@ -1595,10 +1692,14 @@ class SyncClient(private val g: Graph) {
         uri: String,
         expectedSize: Long = 0L,
         skipHeadCheck: Boolean = false,
+        pacer: SyncTransferPacer? = null,
         onProgress: ((Long, Long) -> Unit)? = null,
     ): Long {
         if (!skipHeadCheck) {
-            val exists = retrySyncNetwork(onRetry = ::showRetry) {
+            val exists = retrySyncNetwork(onRetry = { retry ->
+                pacer?.recordTransientError()
+                showRetry(retry)
+            }) {
                 syncResponse(http, request(peer, "HEAD", "/blobs/$hash")) {
                     when {
                         it.isSuccessful -> true
@@ -1614,7 +1715,7 @@ class SyncClient(private val g: Graph) {
         var conflictResets = 0
         var stream = g.input(uri)
         var position = 0L
-        val data = ByteArray(1024 * 1024)
+        var data = ByteArray(256 * 1024)
         try {
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -1631,15 +1732,17 @@ class SyncClient(private val g: Graph) {
                         position++
                     }
                 }
+                val chunkLimit = (pacer?.uploadChunkBytes() ?: (1024 * 1024)).coerceIn(64 * 1024, 4 * 1024 * 1024)
+                if (data.size < chunkLimit) data = ByteArray(chunkLimit)
                 var n = 0
-                while (n < data.size) {
+                while (n < chunkLimit) {
                     currentCoroutineContext().ensureActive()
-                    val read = stream.read(data, n, data.size - n)
+                    val read = stream.read(data, n, chunkLimit - n)
                     if (read < 0) break
                     n += read
                 }
                 position += n
-                val complete = n < data.size
+                val complete = n < chunkLimit
                 val upload =
                     request(peer, "PUT", "/blobs/$hash")
                         .newBuilder()
@@ -1648,7 +1751,9 @@ class SyncClient(private val g: Graph) {
                         .header("X-Complete", if (complete) "1" else "0")
                         .build()
                 var retryingCompletion = false
+                val chunkStartNs = System.nanoTime()
                 val result = retrySyncNetwork(onRetry = {
+                    pacer?.recordTransientError()
                     showRetry(it)
                     retryingCompletion = complete
                 }) {
@@ -1680,6 +1785,7 @@ class SyncClient(private val g: Graph) {
                     conflictResets = 0
                     val next = body["offset"]?.jsonPrimitive?.long ?: offset + n
                     require(next == offset + n) { "Desktop returned an invalid upload offset" }
+                    pacer?.recordTransfer(n.toLong(), (System.nanoTime() - chunkStartNs).coerceAtLeast(1L))
                     offset = next
                     sent += n
                     if (expectedSize > 0L) onProgress?.invoke(offset, expectedSize)
@@ -1692,21 +1798,28 @@ class SyncClient(private val g: Graph) {
     }
 
     private fun showRetry(attempt: Int) {
-        state.value = state.value.copy(stage = "Connection interrupted · retry $attempt/5")
+        state.value = state.value.copy(stage = "Connection interrupted · retry $attempt/10")
     }
 
     private suspend fun download(
         peer: Peer,
         http: OkHttpClient,
         hash: String,
+        streamFull: Boolean = false,
+        pacer: SyncTransferPacer? = null,
         onProgress: ((Long, Long) -> Unit)? = null,
     ): File {
-        return retrySyncNetwork(onRetry = ::showRetry) {
+        return retrySyncNetwork(onRetry = {
+            pacer?.recordTransientError()
+            showRetry(it)
+        }) {
             downloadSyncBlob(
                 http,
                 { request(peer, "GET", "/blobs/$hash") },
                 hash,
                 File(g.context.filesDir, "sync"),
+                streamFull = streamFull,
+                onSample = { chunkBytes, elapsedNs -> pacer?.recordTransfer(chunkBytes, elapsedNs) },
             ) { done, total ->
                 onProgress?.invoke(done, total)
             }
@@ -1817,9 +1930,11 @@ class SyncClient(private val g: Graph) {
             var triggerWorkerPeer: Peer? = null
             g.syncGate.withLock {
                 if (connectedPeer.value != id || state.value.busy) return@withLock
-                val peer = g.dao.peers().firstOrNull { it.id == id } ?: return@withLock
+                val storedPeer = g.dao.peers().firstOrNull { it.id == id } ?: return@withLock
                 try {
-                    val http = client(peer.fingerprint)
+                    val http = client(storedPeer.fingerprint)
+                    // probe USB here too or watchReviews wakes up 5s after a USB sync and screams desktop disconnected
+                    val (peer, _) = resolveActivePeer(storedPeer, http, allowRediscover = false)
                     fetchConflicts(peer, http)
                     val resolved = acceptedChanges.isNotEmpty()
                     if (resolved) pendingMediaSyncPeers.add(id)
@@ -1827,7 +1942,7 @@ class SyncClient(private val g: Graph) {
                     if (peer.allMedia) {
                         val cursor = receiveChanges(peer, http, peer.cursor)
                         cursorChanged = cursor != peer.cursor
-                        g.dao.putPeer((g.dao.peers().firstOrNull { it.id == id } ?: peer).copy(cursor = cursor))
+                        g.dao.putPeer((g.dao.peers().firstOrNull { it.id == id } ?: storedPeer).copy(cursor = cursor))
                         exchange(peer, http, "POST", "/ack", buildJsonObject { put("cursor", cursor) })
                     }
                     // mirror new phone edits into existing shared choices before a desktop click
@@ -1895,9 +2010,11 @@ class SyncClient(private val g: Graph) {
             g.syncGate.withLock {
                 val choices = snapshotSongChoices(snapshot)
                 if (choices.isEmpty()) return@withLock SyncResolutionSummary(message = "No song choices selected")
-                val peer = g.dao.peers().firstOrNull { it.id == choices.first().peer }
+                val storedPeer = g.dao.peers().firstOrNull { it.id == choices.first().peer }
                     ?: error("Desktop is not paired")
-                val http = client(peer.fingerprint)
+                val http = client(storedPeer.fingerprint)
+                val (peer, _) = resolveActivePeer(storedPeer, http, allowRediscover = true)
+                val sessionHost = peer.host
                 var resolved = 0
                 var skipped = snapshot.size - choices.size
                 var failed = 0
@@ -2007,11 +2124,12 @@ class SyncClient(private val g: Graph) {
                         if (choice.id in remaining) skipped++ else resolved++
                     }
                     if (resolved > 0) {
-                        val latestPeer = g.dao.peers().firstOrNull { it.id == peer.id } ?: peer
+                        val latestPeer = g.dao.peers().firstOrNull { it.id == peer.id } ?: storedPeer
                         if (latestPeer.allMedia) {
-                            val nextCursor = receiveChanges(latestPeer, http, latestPeer.cursor)
+                            val activeLatest = latestPeer.copy(host = sessionHost)
+                            val nextCursor = receiveChanges(activeLatest, http, latestPeer.cursor)
                             g.dao.putPeer(latestPeer.copy(cursor = nextCursor))
-                            exchange(latestPeer, http, "POST", "/ack", buildJsonObject { put("cursor", nextCursor) })
+                            exchange(activeLatest, http, "POST", "/ack", buildJsonObject { put("cursor", nextCursor) })
                         }
                         pendingMediaSyncPeers.add(peer.id)
                     }
@@ -2041,10 +2159,12 @@ class SyncClient(private val g: Graph) {
 
     suspend fun resolve(conflict: SyncConflict, usePhone: Boolean) = withContext(Dispatchers.IO) {
         g.syncGate.withLock {
-            val peer = g.dao.peers().firstOrNull { it.id == conflict.peer } ?: error("Desktop is not paired")
-            val current = g.dao.conflictsForPeer(peer.id).firstOrNull { it.id == conflict.id } ?: return@withLock
+            val storedPeer = g.dao.peers().firstOrNull { it.id == conflict.peer } ?: error("Desktop is not paired")
+            val current = g.dao.conflictsForPeer(storedPeer.id).firstOrNull { it.id == conflict.id } ?: return@withLock
             require(current.revision == conflict.revision) { "Desktop changed again; review the updated choice" }
-            val http = client(peer.fingerprint)
+            val http = client(storedPeer.fingerprint)
+            val (peer, _) = resolveActivePeer(storedPeer, http, allowRediscover = true)
+            val sessionHost = peer.host
             val response = exchange(peer, http, "POST", "/resolve", buildJsonObject {
                 put("id", conflict.id); put("usePhone", usePhone); put("revision", conflict.revision)
                 put("phoneVersion", conflict.remote ?: "null")
@@ -2059,11 +2179,12 @@ class SyncClient(private val g: Graph) {
             require(remaining.none { it.id == conflict.id }) {
                 "Desktop changed again; review the updated choice"
             }
-            val latestPeer = g.dao.peers().firstOrNull { it.id == peer.id } ?: peer
+            val latestPeer = g.dao.peers().firstOrNull { it.id == peer.id } ?: storedPeer
             if (latestPeer.allMedia) {
-                val nextCursor = receiveChanges(latestPeer, http, latestPeer.cursor)
+                val activeLatest = latestPeer.copy(host = sessionHost)
+                val nextCursor = receiveChanges(activeLatest, http, latestPeer.cursor)
                 g.dao.putPeer(latestPeer.copy(cursor = nextCursor))
-                exchange(latestPeer, http, "POST", "/ack", buildJsonObject { put("cursor", nextCursor) })
+                exchange(activeLatest, http, "POST", "/ack", buildJsonObject { put("cursor", nextCursor) })
             }
             pendingMediaSyncPeers.add(peer.id)
             if (remaining.isEmpty()) {

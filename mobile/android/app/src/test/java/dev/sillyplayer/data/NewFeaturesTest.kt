@@ -1,6 +1,6 @@
 package dev.sillyplayer.data
 
-import dev.sillyplayer.sync.parseDiscoveryReply
+import dev.sillyplayer.sync.DiscoveryProbe
 import java.util.TimeZone
 import org.junit.Assert.*
 import org.junit.Test
@@ -38,19 +38,17 @@ class NewFeaturesTest {
     }
 
     @Test
-    fun parseDiscoveryReplyValidatesPayload() {
-        val fp = "a".repeat(64)
-        val valid =
-            """{"service":"sillyplayer-sync","v":1,"deviceId":"desk-1","name":"MyPC","port":43817,"fp":"$fp"}"""
-        val desktop = parseDiscoveryReply(valid, "/192.168.1.42")
-        assertNotNull(desktop)
-        assertEquals("desk-1", desktop!!.deviceId)
-        assertEquals("MyPC", desktop.name)
-        assertEquals("192.168.1.42:43817", desktop.host)
-        assertEquals(fp, desktop.fingerprint)
-
-        assertNull(parseDiscoveryReply("""{"service":"other","v":1,"deviceId":"d","port":43817,"fp":"$fp"}""", "192.168.1.42"))
-        assertNull(parseDiscoveryReply("""{"service":"sillyplayer-sync","v":1,"deviceId":"d","port":43817,"fp":"short"}""", "192.168.1.42"))
+    fun discoveryRequiresThePairedKeyAndCurrentNonce() {
+        fun bytes(hex: String) = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val probe = DiscoveryProbe("paired", 1700000000, ByteArray(16) { it.toByte() })
+        assertArrayEquals(bytes("5350323f000000006553f100000102030405060708090a0b0c0d0e0f4198f5cfe0992f8ac2f1912d1ff5a781d5c4d1b3a9dc177d3ad60ddcf350f57e"), probe.packet)
+        val reply = bytes("53503221ab2984549414d8969fd36ed77df29107c56fae0ba0d81df607b845f84e68896c4e1a")
+        assertEquals(43817, probe.replyPort(reply))
+        assertNull(DiscoveryProbe("other", 1700000000, ByteArray(16) { it.toByte() }).replyPort(reply))
+        assertNull(DiscoveryProbe("paired", 1700000000, ByteArray(16)).replyPort(reply))
+        reply[4] = 0
+        assertNull(probe.replyPort(reply))
+        assertNull(probe.replyPort(byteArrayOf()))
     }
 
     @Test

@@ -21,12 +21,13 @@ public:
   QString status() const { return message; }
   Q_INVOKABLE void search(const QString &title, const QString &artist = {});
   Q_INVOKABLE void cancel();
+  void releaseNetwork();
   static QVariantList parse(const QByteArray &json, bool *valid = nullptr);
 signals:
   void changed();
 private:
   QUrl endpoint;
-  QNetworkAccessManager network;
+  QNetworkAccessManager *network = nullptr;
   QNetworkReply *reply = nullptr;
   QTimer dispatch;
   QElapsedTimer lastRequest;

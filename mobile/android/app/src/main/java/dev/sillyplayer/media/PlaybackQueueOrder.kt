@@ -45,6 +45,21 @@ private fun overlaps(a: IntArray, b: IntArray): Boolean {
     return false
 }
 
+internal fun isExcludedFromSmartShuffle(
+    track: dev.sillyplayer.data.Track,
+    excludedTrackIds: Set<String>,
+    excludedArtistsLower: Set<String>,
+): Boolean {
+    if (track.id in excludedTrackIds) return true
+    if (excludedArtistsLower.isNotEmpty() && track.artist.isNotBlank()) {
+        for (part in splitArtists(track.artist)) {
+            val key = part.trim().lowercase(Locale.ROOT)
+            if (key.isNotEmpty() && key in excludedArtistsLower) return true
+        }
+    }
+    return false
+}
+
 // spreads out same artist tracks and favors songs that havent played recently
 // uses interned artist ids + fenwick weighted rejection sampling for O(N log N) runtime
 internal fun smartShuffledQueueOrder(
@@ -54,12 +69,23 @@ internal fun smartShuffledQueueOrder(
     lastPlayedByTrack: Map<String, Long>,
     nowMs: Long = System.currentTimeMillis(),
     random: kotlin.random.Random = kotlin.random.Random.Default,
+    excludedTrackIds: Set<String> = emptySet(),
+    excludedArtists: Set<String> = emptySet(),
 ): List<String> {
     if (entries.isEmpty()) return emptyList()
     val currentEntry = entries[index.coerceIn(entries.indices)]
-    val poolEntries = entries.filter { it.id != currentEntry.id }
+    val allOther = entries.filter { it.id != currentEntry.id }
+    if (allOther.isEmpty()) return listOf(currentEntry.id)
+    val excludedArtistsLower =
+        excludedArtists.flatMap { splitArtists(it) }.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.toSet()
+    val (excludedEntries, eligibleEntries) =
+        if (excludedTrackIds.isEmpty() && excludedArtistsLower.isEmpty()) emptyList<QueueEntry>() to allOther
+        else allOther.partition { isExcludedFromSmartShuffle(it.track, excludedTrackIds, excludedArtistsLower) }
+    // if every remaining song is excluded, fall back so playback never stalls
+    val poolEntries = if (eligibleEntries.isEmpty()) allOther else eligibleEntries
+    val tailExcludedIds = if (eligibleEntries.isEmpty()) emptyList() else excludedEntries.map { it.id }
     val n = poolEntries.size
-    if (n == 0) return listOf(currentEntry.id)
+    if (n == 0) return listOf(currentEntry.id) + tailExcludedIds
 
     val artistToId = HashMap<String, Int>(n)
     fun internArtists(raw: String): IntArray {
@@ -229,8 +255,8 @@ internal fun smartShuffledQueueOrder(
     }
 
     val old = upcomingPlaybackQueue(entries, index, 2, previous).map { it.id }
-    if (tail.size > 1 && listOf(currentEntry.id) + tail == old) tail.add(tail.removeAt(0))
-    return listOf(currentEntry.id) + tail
+    if (tail.size > 1 && listOf(currentEntry.id) + tail + tailExcludedIds == old) tail.add(tail.removeAt(0))
+    return listOf(currentEntry.id) + tail + tailExcludedIds
 }
 
 // translate an adjacent move in the wrapped upcoming view into canonical queue indices

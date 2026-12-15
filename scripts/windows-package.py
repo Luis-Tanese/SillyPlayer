@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stage only runtime dependencies and build an NSIS installer; no Windows ZIP."""
 import hashlib,json,os,re,shutil,subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from extractor_bundle import install_extractor
 root=Path(__file__).resolve().parents[1];sdk=root/'.deps/windows';qt=sdk/'qt/6.4.2/mingw_64'
@@ -30,6 +31,7 @@ def copy(source,dest):
  shutil.copy2(source,dest)
  if source.suffix.lower() in ('.dll','.exe'):deps(dest)
 copy(root/'build/windows/sillyplayer.exe',stage/'SillyPlayer.exe')
+for font_file in sorted((root/'assets/fonts').glob('*.ttf')):copy(font_file,stage/'assets/fonts'/font_file.name)
 for name in ('ffmpeg.exe','ffprobe.exe'):copy(sdk/'native/bin'/name,stage/name)
 modules=['QtQml','QtQml/Models','QtQml/WorkerScript','QtQuick','QtQuick/Window','QtQuick/Layouts','QtQuick/Templates','QtQuick/Controls','QtQuick/Controls/Basic','QtQuick/Controls/Basic/impl','QtQuick/Controls/impl']
 for module in modules:
@@ -44,14 +46,19 @@ for group,names in {'platforms':['qwindows.dll'],'imageformats':['qjpeg.dll','qs
 (stage/'qt.conf').write_text('[Paths]\nPrefix=.\nPlugins=plugins\nQml2Imports=qml\n')
 (stage/'README.txt').write_text('SillyPlayer '+version+'\n\nWindows 10/11 x64. Use the Start menu or desktop shortcut.\nUpdates preserve your library and settings; music stays in its chosen folders.\nExit through the tray menu before updating. The uninstaller does not remove your library or music.\nThis build is not code-signed. Third-party notices: NOTICE.txt.\n')
 notice=['SillyPlayer uses Qt 6.4.2, libmpv 0.36.0 (audio-only minimal build), FFmpeg 6.1.5, TagLib, libarchive, OpenSSL, zlib, QuickJS-NG, yt-dlp and Lucide.\nLibraries remain dynamically replaceable.\nQt source: https://download.qt.io/archive/qt/6.4/6.4.2/submodules/\nlibmpv source: https://github.com/mpv-player/mpv/archive/refs/tags/v0.36.0.tar.gz\nFFmpeg 6.1.5: https://ffmpeg.org/releases/ffmpeg-6.1.5.tar.xz\nTagLib 1.13.1: https://taglib.org/releases/taglib-1.13.1.tar.gz\nlibarchive 3.8.2: https://www.libarchive.org/downloads/libarchive-3.8.2.tar.xz\nOpenSSL: https://openssl-library.org/source/\nQuickJS-NG: https://github.com/quickjs-ng/quickjs\n']
-for name,path in [('LGPLv3','/usr/share/common-licenses/LGPL-3'),('GPLv3','/usr/share/common-licenses/GPL-3'),('LGPLv2.1','/usr/share/common-licenses/LGPL-2.1'),('GPLv2','/usr/share/common-licenses/GPL-2'),('Lucide',root/'assets/icons/LICENSE'),('TagLib',sdk/'src/taglib-1.13.1/COPYING.LGPL'),('libarchive',sdk/'src/libarchive-3.8.2/COPYING'),('OpenSSL',sdk/'msys/mingw64/share/licenses/openssl/LICENSE.txt'),('zlib',sdk/'src/zlib-1.3.1/README'),('LAME',sdk/'src/lame-3.100/COPYING'),('WebP',sdk/'src/libwebp-1.6.0/COPYING'),('QuickJS-NG',root/'packaging/licenses/QuickJS.txt'),('yt-dlp',root/'packaging/licenses/yt-dlp.txt')]:
+def pick_license(*candidates):
+ for c in candidates:
+  p=Path(c)
+  if p.exists():return p
+ return Path(candidates[0])
+for name,path in [('LGPLv3','/usr/share/common-licenses/LGPL-3'),('GPLv3','/usr/share/common-licenses/GPL-3'),('LGPLv2.1','/usr/share/common-licenses/LGPL-2.1'),('GPLv2','/usr/share/common-licenses/GPL-2'),('Lucide',root/'assets/icons/LICENSE'),('Noto Sans (OFL-1.1)',root/'packaging/licenses/NotoSans-OFL.txt'),('TagLib',pick_license(root/'packaging/licenses/TagLib-LGPL.txt',sdk/'src/taglib-1.13.1/COPYING.LGPL')),('libarchive',pick_license(root/'packaging/licenses/libarchive.txt',sdk/'src/libarchive-3.8.2/COPYING')),('OpenSSL',sdk/'msys/mingw64/share/licenses/openssl/LICENSE.txt'),('zlib',pick_license(root/'packaging/licenses/zlib.txt',sdk/'src/zlib-1.3.1/README')),('LAME',pick_license(root/'packaging/licenses/LAME.txt',sdk/'src/lame-3.100/COPYING')),('WebP',pick_license(root/'packaging/licenses/libwebp.txt',sdk/'src/libwebp-1.6.0/COPYING')),('QuickJS-NG',root/'packaging/licenses/QuickJS.txt'),('yt-dlp',root/'packaging/licenses/yt-dlp.txt')]:
  p=Path(path)
  if p.exists():notice.append('\n===== '+name+' =====\n'+p.read_text(errors='replace'))
 qr=(root/'src/third_party/qrcodegen.hpp').read_text();notice.append(qr[:qr.index('*/')+2])
 (stage/'NOTICE.txt').write_text('\n'.join(notice))
-for file in stage.rglob('*'):
- if file.suffix.lower() in ('.dll','.exe'):
-  subprocess.run(['x86_64-w64-mingw32-strip','--strip-unneeded',str(file)],check=True)
+strip_targets=[f for f in stage.rglob('*') if f.suffix.lower() in ('.dll','.exe')]
+with ThreadPoolExecutor(max_workers=max(2,min(6,os.cpu_count() or 4))) as pool:
+ list(pool.map(lambda f: subprocess.run(['x86_64-w64-mingw32-strip','--strip-unneeded',str(f)],check=True), strip_targets))
 install_extractor('win',stage)
 files=sorted(p for p in stage.rglob('*') if p.is_file())
 remove=root/'build/windows/uninstall-files.nsh'
@@ -66,4 +73,5 @@ subprocess.run([str(sdk/'host/usr/bin/makensis'),'-V2','-DVERSION='+version,'-DP
 digest=hashlib.sha256(installer.read_bytes()).hexdigest();(sha_dir/(installer.name+'.sha256')).write_text(digest+'  '+installer.name+'\n')
 manifest={'version':version,'platform':'Windows 10/11 x64','installer':installer.name,'sha256':digest,'installedBytes':size,'installerBytes':installer.stat().st_size,'files':len(files),'dlls':sorted(copied),'codeSigned':False}
 (root/'build/windows/package-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+if os.environ.get('KEEP_STAGE')!='1':shutil.rmtree(stage.parent,ignore_errors=True)
 print(json.dumps(manifest,indent=2))

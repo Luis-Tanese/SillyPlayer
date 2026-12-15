@@ -82,7 +82,7 @@ QString localArtPath(const QString &art) {
 } // namespace
 
 DiscordRpc::DiscordRpc(Store *store, QObject *parent)
-    : QObject(parent), s(store), socket(this), net(this), reconnectTimer(this),
+    : QObject(parent), s(store), socket(this), reconnectTimer(this),
       connectTimeout(this),
       m_clientId(kDefaultClientId),
       m_itunesBaseUrl(QStringLiteral("https://itunes.apple.com/search")),
@@ -492,7 +492,7 @@ void DiscordRpc::startItunesLookup(quint64 gen, const QVariantMap &track, const 
   QNetworkRequest req(url);
   req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("SillyPlayer/1.2"));
   req.setTransferTimeout(6000);
-  auto *reply = net.get(req);
+  auto *reply = netManager()->get(req);
   activeReply = reply;
   connect(reply, &QNetworkReply::finished, this, [this, reply, gen, track, artist, title] {
     reply->deleteLater();
@@ -509,6 +509,21 @@ void DiscordRpc::startItunesLookup(quint64 gen, const QVariantMap &track, const 
   });
 }
 
+QNetworkAccessManager *DiscordRpc::netManager() {
+  if (!net) net = new QNetworkAccessManager(this);
+  return net;
+}
+
+void DiscordRpc::releaseNetwork() {
+  if (!net || activeReply) return;
+  net->clearConnectionCache();
+  net->clearAccessCache();
+  if (!m_enabled) {
+    net->deleteLater();
+    net = nullptr;
+  }
+}
+
 void DiscordRpc::startDeezerLookup(quint64 gen, const QVariantMap &track, const QString &artist,
                                    const QString &title) {
   QUrl url(m_deezerBaseUrl);
@@ -520,7 +535,7 @@ void DiscordRpc::startDeezerLookup(quint64 gen, const QVariantMap &track, const 
   QNetworkRequest req(url);
   req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("SillyPlayer/1.2"));
   req.setTransferTimeout(6000);
-  auto *reply = net.get(req);
+  auto *reply = netManager()->get(req);
   activeReply = reply;
   connect(reply, &QNetworkReply::finished, this, [this, reply, gen, track, artist, title] {
     reply->deleteLater();
@@ -580,7 +595,7 @@ void DiscordRpc::startUploadFallback(quint64 gen, const QVariantMap &track) {
     QNetworkRequest req{QUrl(m_uploadBaseUrl)};
     req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("SillyPlayer/1.2"));
     req.setTransferTimeout(10000);
-    auto *reply = net.post(req, multi);
+    auto *reply = netManager()->post(req, multi);
     multi->setParent(reply);
     activeReply = reply;
     connect(reply, &QNetworkReply::finished, this, [this, reply, gen, trackId] {

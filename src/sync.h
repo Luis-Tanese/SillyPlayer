@@ -27,6 +27,7 @@ protected:
 class SyncManager : public QObject {
   Q_OBJECT
   Q_PROPERTY(bool enabled READ enabled NOTIFY statusChanged)
+  Q_PROPERTY(bool discoveryEnabled READ discoveryEnabled NOTIFY statusChanged)
   Q_PROPERTY(bool busy READ busy NOTIFY statusChanged)
   Q_PROPERTY(double progress READ progress NOTIFY statusChanged)
   Q_PROPERTY(QString status READ status NOTIFY statusChanged)
@@ -40,6 +41,9 @@ public:
   explicit SyncManager(Store *store, QObject *parent = nullptr, quint16 port = 43817);
   ~SyncManager();
   bool enabled() const { return server.isListening(); }
+  bool discoveryEnabled() const { return discoveryAllowed; }
+  Q_INVOKABLE void setDiscoveryEnabled(bool value);
+  Q_INVOKABLE void refreshAddresses();
   bool busy() const {
     return preparing || scopedPreparing || exchanging || resolving || transferring ||
            activeBlobReads > 0 || activeBlobWrites > 0;
@@ -60,11 +64,17 @@ public:
   Q_INVOKABLE void resolveMany(const QVariantList &snapshots, bool usePhone);
   Q_INVOKABLE void cancelResolutions();
   Q_INVOKABLE void prepare();
+  Q_INVOKABLE QVariantMap enableUsbSync();
+  static QVariantMap parseAdbDevices(const QString &output);
+  QString fingerprintPrefix() const { return fingerprint.left(12); }
+  quint16 activePort() const { return server.isListening() ? server.serverPort() : listenPort; }
   void shutdown();
   // protocol operations are public for isolated fixture checks, TLS routes call the same implementation
   static constexpr quint16 kDiscoveryPort = 43818;
-  static QByteArray discoveryReplyPayload(const QString &deviceId, const QString &name,
-                                          quint16 port, const QString &fingerprint);
+  static QByteArray gzipCompress(const QByteArray &data);
+  static bool gzipDecompress(const QByteArray &data, QByteArray *out, int maxBytes = 16 * 1024 * 1024);
+  static QByteArray discoveryReplyPayload(const QByteArray &probe, const QByteArray &key,
+                                          quint16 port, qint64 now);
   static QVariantList mergeEqPresets(const QVariantList &local, const QVariantList &remote);
   static QVariantMap mergeEqState(const QVariantMap &local, const QVariantMap &remote,
                                   const QVariantList &mergedPresets);
@@ -92,12 +102,17 @@ signals:
 
 private:
   Store *s;
-  SyncServer server;
+  SyncServer server, loopback6Server;
   QUdpSocket discovery;
+  QHash<QString, SyncServer *> lanServers;
+  QHash<QString, int> prefixes;
+  bool discoveryAllowed = false;
+  QHash<QByteArray, QString> pairedKeys;
+  QHash<QByteArray, qint64> recentProbes;
   QSslConfiguration tls;
   QString message = "Sync is off", link, qr, pairToken, fingerprint;
   QString certPath, keyPath, stateDir, pairReplacement;
-  mutable QStringList cachedAddresses;
+  QStringList cachedAddresses;
   quint16 listenPort;
   qint64 pairUntil = 0, prepareTotal = 0;
   double progressValue = -1;
@@ -111,7 +126,9 @@ private:
   QThreadPool syncPool;
   QElapsedTimer statusThrottle;
   bool maintenance() const { return maintenanceGuard && maintenanceGuard(); }
-  void refreshAddresses();
+  void closeListeners();
+  bool localPeer(const QHostAddress &peer, const QHostAddress &local = {}) const;
+  void refreshPairedKeys();
   void emitStatus(bool force = false);
   void noteTransferActivity(const QString &detail = QString(), bool countFile = false);
   void finishTransferActivity();
@@ -136,25 +153,31 @@ private:
                               const QString &expectedPhone, const QString &peer = QString(), bool tracksOnly = false);
   void startResolutions(const QVariantList &snapshots, bool usePhone, const QString &peer,
                         QSslSocket *socket = nullptr);
-  QTimer debounce, expiry, appliedTimer, transferIdleTimer;
+  QTimer debounce, expiry, appliedTimer, transferIdleTimer, addressRefreshTimer;
   QFutureWatcher<QVariantMap> worker;
   QSet<QSslSocket *> sockets, blobSockets;
   QSet<QString> activeUploads;
   QHash<QString, qint64> lastSeenWritten;
   int activeBlobReads = 0, activeBlobWrites = 0;
-  QHash<QString, QPair<qint64, int>> pairingAttempts;
+  QHash<QString, QPair<qint64, int>> pairingAttempts, authAttempts;
+  QString matchPeerToken(const QByteArray &digest) const;
   void accept(qintptr descriptor);
   void startDiscovery();
   void stopDiscovery();
   void handleDiscoveryDatagram();
   void processRequest(QSslSocket *socket);
   void route(QSslSocket *socket, const QString &method, const QString &target,
-             const QMap<QString, QString> &headers, const QByteArray &body);
+             const QMap<QString, QString> &headers, QByteArray body, const QString &peer);
   void finishReply(QSslSocket *socket, bool keep);
   void reply(QSslSocket *socket, int status, const QVariantMap &json);
   void rawReply(QSslSocket *socket, int status, const QByteArray &body,
                 const QByteArray &type = "application/json",
                 const QByteArray &headers = {});
+  void pumpStream(QSslSocket *socket, const QByteArray &head,
+                  std::shared_ptr<QIODevice> source, qint64 remaining,
+                  bool keep, std::function<bool(bool)> onFinish = {});
+  void streamFileReply(QSslSocket *socket, const QString &path, qint64 offset,
+                       qint64 totalSize, qint64 expectedMtime);
   void initializeTls();
   QVariantMap wire(const QString &entity, const QString &key,
                    const QVariantMap &hashes = {}) const;

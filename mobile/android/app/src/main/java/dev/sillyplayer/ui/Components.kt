@@ -2,6 +2,17 @@ package dev.sillyplayer.ui
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -92,7 +103,7 @@ fun Artwork(
     Box(
         modifier
             .size(size.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(if (size <= 48) MaterialTheme.shapes.small else MaterialTheme.shapes.large)
             .background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center,
     ) {
@@ -141,7 +152,7 @@ fun IconAction(
     onClick: () -> Unit,
 ) {
     IconButton(onClick = onClick, enabled = enabled) {
-        Glyph(icon, label, Modifier.size(22.dp), tint = tint)
+        Glyph(icon, label, Modifier.size(22.dp), tint = if (enabled) tint else LocalContentColor.current)
     }
 }
 
@@ -299,6 +310,39 @@ fun Input(
 }
 
 @Composable
+fun SectionTabs(selected: String, options: List<Pair<String, String>>, onPick: (String) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).selectableGroup().padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        for ((key, label) in options) {
+            val active = key == selected
+            Box(
+                Modifier
+                    .clip(MaterialTheme.shapes.small)
+                    .selectable(active, role = Role.Tab) { onPick(key) }
+                    .heightIn(min = 48.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label,
+                    Modifier
+                        .background(
+                            if (active) MaterialTheme.colorScheme.primary.copy(alpha = .12f)
+                            else androidx.compose.ui.graphics.Color.Transparent,
+                            MaterialTheme.shapes.small,
+                        )
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    fontSize = 14.sp,
+                    fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun SearchBarField(
     value: String,
     onChange: (String) -> Unit,
@@ -308,14 +352,14 @@ fun SearchBarField(
     onSubmit: (() -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(14.dp)
+    val shape = MaterialTheme.shapes.medium
     val borderColor =
         if (focused) MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
         else MaterialTheme.colorScheme.outlineVariant
     Row(
         modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .heightIn(min = 48.dp)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .border(1.dp, borderColor, shape)
@@ -415,78 +459,130 @@ fun SortControl(
     onToggleDirection: () -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(10.dp)
-    Surface(
-        shape = shape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.height(34.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box {
-                Row(
-                    Modifier
-                        .fillMaxHeight()
-                        .clickable { open = true }
-                        .padding(start = 10.dp, end = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        value,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Glyph("chevron-down", modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                DropdownMenu(open, { open = false }) {
-                    for (choice in options) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    choice,
-                                    color = if (choice == value) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                    fontWeight = if (choice == value) FontWeight.Medium else FontWeight.Normal,
-                                )
-                            },
-                            trailingIcon = if (choice == value) { { Glyph("check", modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary) } } else null,
-                            onClick = {
-                                open = false
-                                onPick(choice)
-                            },
-                        )
-                    }
-                }
+    @Composable
+    fun label(choice: String) = when (choice) {
+        "Recently Added" -> tr("music.sort.recentlyAdded")
+        "Playlist Order" -> tr("music.sort.playlistOrder")
+        "Default Order" -> tr("music.sort.defaultOrder")
+        "Recently Updated" -> tr("music.sort.recentlyUpdated")
+        "Title" -> tr("music.sort.title")
+        "Artist" -> tr("music.sort.artist")
+        "Duration" -> tr("music.sort.duration")
+        "Name" -> tr("music.sort.name")
+        "Songs" -> tr("music.sort.songs")
+        else -> choice
+    }
+    val direction = tr(if (ascending) "common.ascending" else "common.descending")
+    Box {
+        val current = label(value)
+        TextButton(
+            onClick = { open = true },
+            modifier = Modifier.semantics { stateDescription = "$current, $direction" },
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
+        ) {
+            Text(tr("common.sort"), maxLines = 1)
+            Spacer(Modifier.width(4.dp))
+            Glyph(if (ascending) "arrow-up" else "arrow-down", modifier = Modifier.size(18.dp))
+        }
+        DropdownMenu(open, { open = false }) {
+            for (choice in options) {
+                DropdownMenuItem(
+                    text = { Text(label(choice)) },
+                    trailingIcon = if (choice == value) {
+                        { Glyph("check", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) }
+                    } else null,
+                    onClick = {
+                        open = false
+                        onPick(choice)
+                    },
+                )
             }
-            Box(Modifier.width(1.dp).height(18.dp).background(MaterialTheme.colorScheme.outlineVariant))
-            Row(
-                Modifier
-                    .fillMaxHeight()
-                    .clickable { onToggleDirection() }
-                    .padding(horizontal = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Glyph(
-                    if (ascending) "arrow-up" else "arrow-down",
-                    if (ascending) tr("common.ascending") else tr("common.descending"),
-                    Modifier.size(15.dp),
-                    tint = MaterialTheme.colorScheme.primary,
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            for (up in listOf(true, false)) {
+                DropdownMenuItem(
+                    text = { Text(tr(if (up) "common.ascending" else "common.descending")) },
+                    leadingIcon = { Glyph(if (up) "arrow-up" else "arrow-down", modifier = Modifier.size(18.dp)) },
+                    trailingIcon = if (up == ascending) {
+                        { Glyph("check", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) }
+                    } else null,
+                    onClick = {
+                        open = false
+                        if (ascending != up) onToggleDirection()
+                    },
                 )
             }
         }
     }
 }
 
+private object HelpPosition : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize,
+    ): IntOffset {
+        val x = anchorBounds.center.x - popupContentSize.width / 2
+        val y = if (anchorBounds.bottom + popupContentSize.height <= windowSize.height) anchorBounds.bottom
+            else anchorBounds.top - popupContentSize.height
+        return IntOffset(x.coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0)), y.coerceAtLeast(0))
+    }
+}
+
 @Composable
-fun Choice(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().clickable { onChange(!checked) },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Checkbox(checked, onChange)
-        Text(label, Modifier.weight(1f), fontSize = 14.sp)
+fun HelpButton(explanation: String) {
+    val source = remember { MutableInteractionSource() }
+    val hovered by source.collectIsHoveredAsState()
+    var pinned by remember { mutableStateOf(false) }
+    var dismissed by remember { mutableStateOf(false) }
+    LaunchedEffect(hovered) { if (!hovered) dismissed = false }
+    val name = tr("common.help")
+    Box {
+        IconButton(
+            onClick = { pinned = !pinned; dismissed = hovered && !pinned },
+            modifier = Modifier.size(48.dp).clearAndSetSemantics {
+                contentDescription = "$name. $explanation"
+                role = Role.Button
+                onClick { pinned = !pinned; true }
+            },
+            interactionSource = source,
+        ) {
+            val tint = if (pinned || hovered) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+            Box(Modifier.size(20.dp).border(1.dp, tint, CircleShape), contentAlignment = Alignment.Center) {
+                Text("?", fontSize = 13.sp, lineHeight = 16.sp, color = tint)
+            }
+        }
+        if (pinned || (hovered && !dismissed)) {
+            Popup(
+                popupPositionProvider = HelpPosition,
+                properties = PopupProperties(focusable = pinned),
+                onDismissRequest = { pinned = false; dismissed = hovered },
+            ) {
+                Surface(
+                    modifier = Modifier.padding(horizontal = 8.dp).widthIn(max = 300.dp).heightIn(max = 280.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    shape = MaterialTheme.shapes.medium,
+                    shadowElevation = 4.dp,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Text(explanation, Modifier.verticalScroll(rememberScrollState()).padding(14.dp), fontSize = 14.sp, lineHeight = 20.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun Choice(label: String, checked: Boolean, help: String = "", onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f).clickable { onChange(!checked) },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Checkbox(checked, onChange)
+            Text(label, fontSize = 14.sp)
+        }
+        if (help.isNotBlank()) HelpButton(help)
     }
 }
 
@@ -707,6 +803,7 @@ fun AppModalDialog(
     icon: String = "",
     danger: Boolean = false,
     dismissible: Boolean = true,
+    compact: Boolean = false,
     actions: @Composable RowScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -718,9 +815,9 @@ fun AppModalDialog(
         Surface(
             modifier =
                 Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 20.dp)
-                    .widthIn(max = 440.dp),
+                    .padding(20.dp)
+                    .widthIn(max = if (compact) 400.dp else 440.dp)
+                    .fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
             color = MaterialTheme.colorScheme.surfaceContainer,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
@@ -728,8 +825,8 @@ fun AppModalDialog(
             tonalElevation = 0.dp,
         ) {
             Column(
-                Modifier.padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                Modifier.padding(if (compact) 14.dp else 20.dp),
+                verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 14.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Row(
@@ -1028,5 +1125,32 @@ fun DragGrip(onStep: (Int) -> Unit) {
                 }
             }
         },
+    )
+}
+
+
+@Composable
+internal fun ActionMenuItem(labelKey: String, onClick: () -> Unit) {
+    val glyph = menuIcon(labelKey)
+    val danger = glyph == "trash-2"
+    DropdownMenuItem(
+        text = {
+            Text(
+                tr(labelKey),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                color = if (danger) MaterialTheme.colorScheme.error else LocalContentColor.current,
+            )
+        },
+        leadingIcon = if (glyph.isEmpty()) null else {
+            {
+                Glyph(
+                    glyph,
+                    modifier = Modifier.size(20.dp),
+                    tint = if (danger) MaterialTheme.colorScheme.error else LocalContentColor.current,
+                )
+            }
+        },
+        onClick = onClick,
     )
 }

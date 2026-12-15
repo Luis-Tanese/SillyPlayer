@@ -4,6 +4,7 @@ import QtQuick.Layouts
 
 ColumnLayout {
     id: syncSettings
+    Component.onCompleted: app.sync.refreshAddresses()
     Layout.fillWidth: true
     spacing: 10
     property var conflictRows: app.sync.conflicts
@@ -69,14 +70,14 @@ ColumnLayout {
     function consequence(row, phone) {
         try {
             var value = JSON.parse(phone ? row.remote : row.local)
-            if (!value) return "Remove this song from the synced libraries. Audio files stay on disk."
-            return "Use the " + (phone ? "phone" : "desktop") + " version on both devices."
-        } catch (error) { return "Apply this version on both devices." }
+            if (!value) return Theme.t("sync.removeSong")
+            return Theme.t("sync.useVersion", {device: Theme.t(phone ? "sync.devicePhone" : "sync.deviceDesktop")})
+        } catch (error) { return Theme.t("sync.applyVersion") }
     }
-    Label { text: Theme.t("settings.category.sync"); color: Theme.text; font.pixelSize: 20; font.weight: Font.DemiBold }
+    Label { text: Theme.t("settings.category.sync"); color: Theme.text; font.pixelSize: Theme.titleSize; font.weight: Font.DemiBold }
     Rectangle {
         Layout.fillWidth: true
-        implicitHeight: syncMainCard.implicitHeight + 36
+        implicitHeight: syncMainCard.implicitHeight + Theme.cardPadding * 2
         radius: 10
         color: Theme.surface
         border.width: 1
@@ -84,37 +85,88 @@ ColumnLayout {
         ColumnLayout {
             id: syncMainCard
             anchors.fill: parent
-            anchors.margins: 18
-            spacing: 12
+            anchors.margins: Theme.cardPadding
+            spacing: 8
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 10
-                AppCheck { text: Theme.t("sync.enableWifi"); checked: app.sync.enabled; onToggled: app.sync.setEnabled(checked); Layout.fillWidth: true }
+                AppCheck { text: Theme.t("sync.enableWifi"); help: Theme.t("sync.hint"); checked: app.sync.enabled; onToggled: app.sync.setEnabled(checked); Layout.fillWidth: true }
                 Label { text: app.sync.status; color: app.sync.enabled ? Theme.accent : Theme.muted; font.pixelSize: 12 }
+            }
+            AppCheck {
+                visible: app.sync.enabled
+                text: Theme.t("sync.discovery")
+                help: Theme.t("sync.discoveryHelp")
+                checked: app.sync.discoveryEnabled
+                onToggled: app.sync.setDiscoveryEnabled(checked)
+            }
+            property string usbStatus: ""
+            property bool usbOk: true
+            function chosenAddress() {
+                const list = app.sync.addresses || [];
+                return list[address.currentIndex] || list[0] || "127.0.0.1";
             }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 10
                 visible: app.sync.enabled
-                AppCombo { id: address; model: app.sync.addresses; Layout.fillWidth: true }
-                FlatButton { text: Theme.t("sync.pairPhone"); glyph: "plus"; primary: true; onClicked: app.sync.pair(address.currentText) }
-                FlatButton { text: Theme.t("sync.prepareLibrary"); outlined: true; enabled: !app.sync.busy; onClicked: app.sync.prepare() }
+                AppCombo { id: address; model: (app.sync.addresses || []).map(a => a === "127.0.0.1" ? "127.0.0.1 (USB)" : a); Layout.fillWidth: true }
+                FlatButton { text: Theme.t("sync.pairPhone"); glyph: "plus"; primary: true; onClicked: app.sync.pair(syncMainCard.chosenAddress()) }
             }
+            Flow {
+                Layout.fillWidth: true
+                spacing: 10
+                visible: app.sync.enabled
+                Row {
+                    FlatButton { text: Theme.t("sync.prepareLibrary"); outlined: true; enabled: !app.sync.busy; onClicked: app.sync.prepare() }
+                    HelpButton { anchors.verticalCenter: parent.verticalCenter; explanation: Theme.t("sync.prepareHelp") }
+                }
+                Row {
+                    FlatButton {
+                        objectName: "enableUsbSyncBtn"
+                        text: Theme.t("sync.enableUsb")
+                        outlined: true
+                        onClicked: {
+                            const res = app.sync.enableUsbSync();
+                            if (res && res.message) {
+                                syncMainCard.usbOk = !!res.ok;
+                                syncMainCard.usbStatus = res.message;
+                            }
+                        }
+                    }
+                    HelpButton { anchors.verticalCenter: parent.verticalCenter; explanation: Theme.t("sync.usbHelp") }
+                }
+            }
+            Label { visible: app.sync.enabled && syncMainCard.usbStatus.length > 0; text: syncMainCard.usbStatus; color: syncMainCard.usbOk ? Theme.accent : Theme.danger; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             AppProgress {
                 visible: app.sync.busy
                 Layout.fillWidth: true
                 indeterminate: app.sync.progress < 0
                 value: Math.max(0, app.sync.progress)
             }
-            Label { visible: app.sync.enabled; text: Theme.t("sync.hint"); color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-            Image { visible: !!app.sync.pairingQr; source: app.sync.pairingQr; sourceSize: Qt.size(300,300); Layout.preferredWidth: 300; Layout.preferredHeight: visible ? 300 : 0; fillMode: Image.PreserveAspectFit; smooth: false }
-            FlatButton { visible: !!app.sync.pairingLink; text: Theme.t("sync.copyPairingLink"); glyph: "external-link"; outlined: true; onClicked: app.sync.copyLink() }
+            Label { visible: !!app.sync.pairingLink; text: Theme.t("sync.pairWarning"); color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            Rectangle {
+                visible: !!app.sync.pairingQr
+                Layout.preferredWidth: 316
+                Layout.preferredHeight: visible ? 316 : 0
+                radius: 12
+                color: "#ffffff"
+                Image {
+                    anchors.fill: parent
+                    anchors.margins: 10
+                    source: app.sync.pairingQr
+                    sourceSize: Qt.size(640, 640)
+                    fillMode: Image.PreserveAspectFit
+                    smooth: false
+                }
+            }
+            FlatButton { visible: !!app.sync.pairingLink; text: Theme.t("sync.copyPairingLink"); glyph: "copy"; outlined: true; onClicked: app.sync.copyLink() }
         }
     }
     Rectangle {
         visible: app.sync.devices.length > 0
         Layout.fillWidth: true
-        implicitHeight: devicesCard.implicitHeight + 36
+        implicitHeight: devicesCard.implicitHeight + Theme.cardPadding * 2
         radius: 10
         color: Theme.surface
         border.width: 1
@@ -122,7 +174,7 @@ ColumnLayout {
         ColumnLayout {
             id: devicesCard
             anchors.fill: parent
-            anchors.margins: 18
+            anchors.margins: Theme.cardPadding
             spacing: 10
             Label { text: Theme.t("sync.pairedDevices"); color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
             Repeater {
@@ -132,8 +184,8 @@ ColumnLayout {
                     Layout.fillWidth: true
                     spacing: 8
                     Label { text: modelData.name; color: Theme.text; Layout.fillWidth: true; elide: Text.ElideRight }
-                    FlatButton { text: Theme.t("sync.pairAgain"); outlined: true; enabled: app.sync.enabled; onClicked: app.sync.pair(address.currentText, modelData.id) }
-                    FlatButton { text: Theme.t("sync.unpair"); glyph: "x"; outlined: true; danger: true; onClicked: app.sync.revoke(modelData.id) }
+                    FlatButton { text: Theme.t("sync.pairAgain"); outlined: true; enabled: app.sync.enabled; onClicked: app.sync.pair(syncMainCard.chosenAddress(), modelData.id) }
+                    FlatButton { text: Theme.t("sync.unpair"); glyph: "link-2-off"; outlined: true; danger: true; onClicked: app.sync.revoke(modelData.id) }
                 }
             }
         }
@@ -226,6 +278,7 @@ ColumnLayout {
         clip: true
         spacing: 16
         cacheBuffer: 120
+        Component.onCompleted: Theme.tuneScroll(this)
         model: syncSettings.conflictRows
         ScrollBar.vertical: ScrollBar {}
         delegate: Rectangle {

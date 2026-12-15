@@ -2,11 +2,15 @@ package dev.sillyplayer.sync
 
 import dev.sillyplayer.data.JsonCodec
 import dev.sillyplayer.data.Outbox
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.security.cert.CertificateException
+import java.util.zip.GZIPOutputStream
 import javax.net.ssl.SSLException
 import kotlin.random.Random
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -67,7 +71,90 @@ internal fun transientSyncFailure(error: Exception): Boolean {
     return true
 }
 
+internal fun gzipBytes(raw: ByteArray): ByteArray {
+    val out = ByteArrayOutputStream(raw.size / 2 + 64)
+    GZIPOutputStream(out).use { it.write(raw) }
+    return out.toByteArray()
+}
+
+// dynamically adapts chunk sizes and parallelism so shaky wifi stays moving while fast LAN/USB saturates the link
+internal class SyncTransferPacer(preferFastStart: Boolean = false) {
+    private var ewmaBps = if (preferFastStart) 6_000_000.0 else 0.0
+    private var errors = 0
+    private var lastErrorNs = 0L
+
+    @Synchronized fun recordTransfer(bytes: Long, elapsedNs: Long) {
+        if (bytes <= 0L || elapsedNs <= 0L) return
+        val instant = (bytes / (elapsedNs / 1e9)).coerceIn(1_024.0, 500_000_000.0)
+        ewmaBps = if (ewmaBps <= 0.0) instant else ewmaBps * 0.65 + instant * 0.35
+        if (errors > 0 && System.nanoTime() - lastErrorNs > 6_000_000_000L) errors--
+    }
+
+    @Synchronized fun recordTransientError() {
+        errors = (errors + 1).coerceAtMost(6)
+        lastErrorNs = System.nanoTime()
+        if (ewmaBps > 0.0) ewmaBps = (ewmaBps * 0.5).coerceAtLeast(16_384.0)
+    }
+
+    @Synchronized fun uploadChunkBytes(): Int = when {
+        errors >= 2 || (ewmaBps > 0.0 && ewmaBps < 110_000.0) -> 64 * 1024
+        errors >= 1 || (ewmaBps > 0.0 && ewmaBps < 260_000.0) -> 128 * 1024
+        ewmaBps <= 0.0 -> 256 * 1024
+        ewmaBps >= 10_000_000.0 -> 4 * 1024 * 1024
+        ewmaBps >= 3_000_000.0 -> 2 * 1024 * 1024
+        ewmaBps >= 1_000_000.0 -> 1024 * 1024
+        ewmaBps >= 350_000.0 -> 512 * 1024
+        else -> 256 * 1024
+    }
+
+    @Synchronized fun targetConcurrency(): Int = when {
+        errors >= 2 || (ewmaBps > 0.0 && ewmaBps < 120_000.0) -> 1
+        errors >= 1 || (ewmaBps > 0.0 && ewmaBps < 350_000.0) -> 2
+        ewmaBps >= 3_000_000.0 && errors == 0 -> 6
+        else -> 4
+    }
+
+    @Synchronized fun speedLabel(): String = when {
+        ewmaBps <= 0.0 -> ""
+        ewmaBps >= 1_048_576.0 -> "%.1f MiB/s".format(ewmaBps / 1_048_576.0)
+        else -> "%.0f KiB/s".format(ewmaBps / 1024.0)
+    }
+}
+
+internal class AdaptiveTransferGate(private val pacer: SyncTransferPacer) {
+    private val mutex = Mutex()
+    private var active = 0
+    private val waiters = ArrayDeque<CompletableDeferred<Unit>>()
+
+    suspend fun <T> withPermit(block: suspend () -> T): T {
+        val waiter = mutex.withLock {
+            if (active < pacer.targetConcurrency() && waiters.isEmpty()) { active++; null }
+            else CompletableDeferred<Unit>().also { waiters.addLast(it) }
+        }
+        if (waiter != null) try { waiter.await() } catch (e: Throwable) {
+            val handedOff = mutex.withLock { !waiters.remove(waiter) && waiter.isCompleted && !waiter.isCancelled }
+            if (handedOff) release()
+            throw e
+        }
+        return try { block() } finally { release() }
+    }
+
+    private suspend fun release() {
+        val wake = mutex.withLock {
+            active = (active - 1).coerceAtLeast(0)
+            buildList {
+                while (active < pacer.targetConcurrency() && waiters.isNotEmpty()) {
+                    val next = waiters.removeFirst()
+                    if (!next.isCancelled) { active++; add(next) }
+                }
+            }
+        }
+        wake.forEach { it.complete(Unit) }
+    }
+}
+
 internal suspend fun <T> retrySyncNetwork(
+    maxAttempts: Int = 10,
     onRetry: (Int) -> Unit = {},
     wait: suspend (Long) -> Unit = { delay(it) },
     operation: suspend () -> T,
@@ -82,10 +169,11 @@ internal suspend fun <T> retrySyncNetwork(
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
             if (!transientSyncFailure(error)) throw error
-            if (attempt == 5) throw SyncPausedException(error)
+            if (attempt == maxAttempts) throw SyncPausedException(error)
             onRetry(++attempt)
-            val base = minOf(15_000L, 1_000L shl (attempt - 1))
-            wait((base * Random.nextDouble(.8, 1.2)).toLong().coerceAtMost(15_000))
+            // fast capped jittered backoff keeps byte-resumable transfers moving on flaky wifi instead of stalling for 15s
+            val base = minOf(4_000L, 250L shl minOf(attempt - 1, 4))
+            wait((base * Random.nextDouble(.8, 1.2)).toLong().coerceAtMost(4_000L))
         }
     }
 }

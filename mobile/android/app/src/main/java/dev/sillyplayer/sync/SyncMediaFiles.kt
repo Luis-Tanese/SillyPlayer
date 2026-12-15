@@ -147,6 +147,8 @@ suspend fun downloadSyncBlob(
     request: () -> Request,
     hash: String,
     directory: File,
+    streamFull: Boolean = false,
+    onSample: (Long, Long) -> Unit = { _, _ -> },
     progress: (Long, Long) -> Unit = { _, _ -> },
 ): File {
     require(hash.matches(Regex("[a-f0-9]{64}")))
@@ -165,10 +167,12 @@ suspend fun downloadSyncBlob(
             streamDigest = if (offset == 0L) MessageDigest.getInstance("SHA-256") else null
             writtenBytes = offset
         }
-        syncResponse(http,
-            request().newBuilder().header("Range", "bytes=$offset-")
-                .header("Accept-Encoding", "identity").build(),
-        ) { response ->
+        val reqBuilder =
+            request().newBuilder()
+                .header("Range", "bytes=$offset-")
+                .header("Accept-Encoding", "identity")
+        if (streamFull) reqBuilder.header("X-Stream-Blob", "1")
+        syncResponse(http, reqBuilder.build()) { response ->
             if (response.code == 416 && offset > 0) {
                 // a full retained stage with a bad checksum must not keep asking for an EOF range forever
                 // discard it and fetch from zero
@@ -187,7 +191,7 @@ suspend fun downloadSyncBlob(
             val end = range.groupValues[2].toLong()
             val total = range.groupValues[3].toLong()
             require(
-                start == offset && end >= start && end < total && end - start < 8 * 1024 * 1024L
+                start == offset && end >= start && end < total && (streamFull || end - start < 8 * 1024 * 1024L)
             ) {
                 "Invalid resume range"
             }
@@ -195,6 +199,8 @@ suspend fun downloadSyncBlob(
                 val out = syncStorage { FileOutputStream(file, true) }
                 try {
                     val buffer = ByteArray(256 * 1024)
+                    var sampleBytes = 0L
+                    var sampleStartNs = System.nanoTime()
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         val n = input.read(buffer)
@@ -205,11 +211,20 @@ suspend fun downloadSyncBlob(
                         syncStorage { out.write(buffer, 0, n) }
                         streamDigest?.update(buffer, 0, n)
                         writtenBytes += n
+                        sampleBytes += n
                         val now = System.nanoTime()
+                        if (sampleBytes >= 128 * 1024L || now - sampleStartNs >= 400_000_000L) {
+                            onSample(sampleBytes, now - sampleStartNs)
+                            sampleBytes = 0L
+                            sampleStartNs = now
+                        }
                         if (writtenBytes == total || now - lastProgress >= 150_000_000L) {
                             lastProgress = now
                             progress(writtenBytes, total)
                         }
+                    }
+                    if (sampleBytes > 0L) {
+                        onSample(sampleBytes, (System.nanoTime() - sampleStartNs).coerceAtLeast(1L))
                     }
                     syncStorage { out.flush() }
                 } finally {
@@ -234,12 +249,27 @@ suspend fun downloadSyncBlob(
 }
 
 // persistent app storage, independent of cache cleanup or document-picker setup
-fun publishSyncBlob(source: File, directory: File, hash: String, extension: String): File {
+fun publishSyncBlob(
+    source: File,
+    directory: File,
+    hash: String,
+    extension: String,
+    alreadyVerified: Boolean = false,
+): File {
     require(hash.matches(Regex("[a-f0-9]{64}")))
     directory.mkdirs()
     val suffix = extension.lowercase().takeIf { it.matches(Regex("[a-z0-9]{1,10}")) } ?: "mp3"
     val target = File(directory, "$hash.$suffix")
     if (target.isFile && target.length() > 0L) return target
+    if (alreadyVerified && source.isFile) {
+        // fast atomic move avoids copying and re-hashing gigabytes of flash I/O when downloadSyncBlob already verified SHA-256
+        val moved =
+            runCatching {
+                Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                true
+            }.getOrDefault(false)
+        if (moved && target.isFile) return target
+    }
     val stage = File.createTempFile(".sync-", ".part", directory)
     try {
         val digest = MessageDigest.getInstance("SHA-256")

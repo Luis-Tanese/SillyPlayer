@@ -56,6 +56,7 @@ AppDialog {
             Layout.fillHeight: true
             clip: true
             spacing: 12
+            Component.onCompleted: Theme.tuneScroll(this)
             model: StableListModel { rows: app.libraryTools.view === "duplicates" ? app.libraryTools.groups : app.libraryTools.view === "recover" ? app.libraryTools.candidates : app.libraryTools.missing }
             ScrollBar.vertical: ScrollBar {}
             delegate: Item {

@@ -2,7 +2,39 @@ pragma Singleton
 import QtQuick
 
 QtObject {
+    property var pinnedHelp: null
     readonly property bool light: app.settings.light
+    readonly property string fontFamily: app.fonts.activeFamily
+    readonly property int controlHeight: 36
+    readonly property int controlRadius: 8
+    readonly property int pageGap: 12
+    readonly property int cardPadding: 14
+    readonly property int rowHeight: 56
+    readonly property int coverSize: 40
+    readonly property int titleSize: 20
+    readonly property int bodySize: 14
+    readonly property int detailSize: 12
+    function pageMargin(width) { return width > 700 ? 20 : 12; }
+
+    // stop qt quick flickables from yeeting past the bounds and rubber-banding back
+    // snappier deceleration keeps smooth scrolling without skating across half the library
+    function tuneScroll(view) {
+        const f = view && view.contentItem && view.contentItem.boundsBehavior !== undefined ? view.contentItem : view;
+        if (!f || f.boundsBehavior === undefined) return;
+        f.boundsBehavior = Flickable.StopAtBounds;
+        f.boundsMovement = Flickable.StopAtBounds;
+        f.flickDeceleration = 4500;
+        f.maximumFlickVelocity = 2800;
+        f.pixelAligned = true;
+    }
+    function resetScroll(view) {
+        const f = view && view.contentItem && view.contentItem.boundsBehavior !== undefined ? view.contentItem : view;
+        if (!f) return;
+        if (typeof f.cancelFlick === "function") f.cancelFlick();
+        if (typeof f.positionViewAtBeginning === "function") f.positionViewAtBeginning();
+        else if (f.contentY !== undefined) f.contentY = f.originY || 0;
+    }
+
     // reactive translation helper: reading i18n.revision re-evaluates bindings instantly on language switch
     function t(key, args) {
         void i18n.revision;

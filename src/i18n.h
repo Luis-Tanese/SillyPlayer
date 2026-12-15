@@ -23,6 +23,8 @@ public:
   Q_INVOKABLE void setLanguage(const QString &code);
   Q_INVOKABLE QString t(const QString &key, const QVariantMap &args = {}) const;
   Q_INVOKABLE void reload();
+  Q_INVOKABLE QVariantMap importLocaleFile(const QString &sourcePath = {});
+  Q_INVOKABLE void openLocalesFolder();
 
   static QString resolveCode(const QString &requested, const QString &systemLocale,
                              const QStringList &availableCodes);

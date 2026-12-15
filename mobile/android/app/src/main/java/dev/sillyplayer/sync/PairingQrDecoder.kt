@@ -8,9 +8,13 @@ import java.net.URI
 import java.net.URLDecoder
 import java.nio.ByteBuffer
 
-// multi-pass QR decoder for CameraX Y-plane frames, prioritizes the centered viewfinder then alternates full-frame/inverted passes
+// fast multi-scale QR decoder for CameraX Y-plane frames
+// uses 2x box downsampling to eliminate monitor moire and adaptive contrast stretch for screen glare
 class PairingQrDecoder {
     private var pixels = ByteArray(0)
+    private var halfRoi = ByteArray(0)
+    private var stretchedRoi = ByteArray(0)
+    private var halfFull = ByteArray(0)
     private var frameCount = 0
     private val reader = QRCodeReader()
     private val fastHints: Map<DecodeHintType, Any> =
@@ -34,6 +38,58 @@ class PairingQrDecoder {
         } finally {
             reader.reset()
         }
+
+    // 2x2 box average shrinks decode cost 4x and smooths out LCD/OLED subpixel moire on monitors
+    private fun boxDownsample2x(
+        src: ByteArray,
+        srcWidth: Int,
+        roiLeft: Int,
+        roiTop: Int,
+        roiWidth: Int,
+        roiHeight: Int,
+        dst: ByteArray,
+    ): Pair<Int, Int> {
+        val outW = roiWidth / 2
+        val outH = roiHeight / 2
+        var di = 0
+        for (y in 0 until outH) {
+            val r0 = (roiTop + y * 2) * srcWidth + roiLeft
+            val r1 = r0 + srcWidth
+            for (x in 0 until outW) {
+                val c = x * 2
+                val sum =
+                    (src[r0 + c].toInt() and 0xFF) +
+                        (src[r0 + c + 1].toInt() and 0xFF) +
+                        (src[r1 + c].toInt() and 0xFF) +
+                        (src[r1 + c + 1].toInt() and 0xFF)
+                dst[di++] = (sum ushr 2).toByte()
+            }
+        }
+        return outW to outH
+    }
+
+    // linear luminance stretch recovers low-contrast or glare-washed QRs from bright desktop screens
+    private fun contrastStretch(src: ByteArray, count: Int, dst: ByteArray): Boolean {
+        var lo = 255
+        var hi = 0
+        var i = 0
+        while (i < count) {
+            val v = src[i].toInt() and 0xFF
+            if (v < lo) lo = v
+            if (v > hi) hi = v
+            i += 4
+        }
+        val span = hi - lo
+        // skip stretch when contrast is already wide or image is completely flat
+        if (span < 12 || span > 220) return false
+        val scale = (255 shl 10) / span
+        for (idx in 0 until count) {
+            val v = (src[idx].toInt() and 0xFF) - lo
+            val mapped = ((v * scale) ushr 10).coerceIn(0, 255)
+            dst[idx] = mapped.toByte()
+        }
+        return true
+    }
 
     fun decode(
         buffer: ByteBuffer,
@@ -72,36 +128,74 @@ class PairingQrDecoder {
         }
 
         val frame = frameCount++
-        val roiSize = (minOf(width, height) * 82 / 100).coerceIn(1, minOf(width, height))
+        val minDim = minOf(width, height)
+        val roiSize = (minDim * 80 / 100).coerceIn(1, minDim)
         val roiLeft = (width - roiSize) / 2
         val roiTop = (height - roiSize) / 2
         val hasDistinctRoi = roiSize < width || roiSize < height
 
+        // pass 1: 2x box-downsampled centered ROI eliminates monitor moire and decodes 3-4x faster
+        var halfRoiSource: PlanarYUVLuminanceSource? = null
+        if (roiSize >= 240) {
+            val outW = roiSize / 2
+            val outH = roiSize / 2
+            val outCount = outW * outH
+            if (halfRoi.size != outCount) halfRoi = ByteArray(outCount)
+            boxDownsample2x(pixels, width, roiLeft, roiTop, roiSize, roiSize, halfRoi)
+            halfRoiSource = PlanarYUVLuminanceSource(halfRoi, outW, outH, 0, 0, outW, outH, false)
+            tryDecode(BinaryBitmap(HybridBinarizer(halfRoiSource)), fastHints)?.let { return it }
+            tryDecode(BinaryBitmap(GlobalHistogramBinarizer(halfRoiSource)), fastHints)?.let { return it }
+
+            // pass 2: contrast-stretched 2x ROI for bright screen glare or washed-out cameras
+            if (stretchedRoi.size != outCount) stretchedRoi = ByteArray(outCount)
+            if (contrastStretch(halfRoi, outCount, stretchedRoi)) {
+                val stretchSrc =
+                    PlanarYUVLuminanceSource(stretchedRoi, outW, outH, 0, 0, outW, outH, false)
+                tryDecode(BinaryBitmap(HybridBinarizer(stretchSrc)), fastHints)?.let { return it }
+            }
+        }
+
+        // pass 3: full-resolution centered ROI for small or distant QR codes
         val roiSource =
             if (hasDistinctRoi)
                 PlanarYUVLuminanceSource(pixels, width, height, roiLeft, roiTop, roiSize, roiSize, false)
             else PlanarYUVLuminanceSource(pixels, width, height, 0, 0, width, height, false)
-
-        // pass 1: fast global histogram on the centered viewfinder (fastest for bright desktop displays)
         tryDecode(BinaryBitmap(GlobalHistogramBinarizer(roiSource)), fastHints)?.let { return it }
-
-        // pass 2: fast hybrid binarizer on the centered viewfinder (handles uneven lighting/glare)
         tryDecode(BinaryBitmap(HybridBinarizer(roiSource)), fastHints)?.let { return it }
 
-        // pass 3: alternate between full-frame and hard/inverted passes so frame latency stays low
-        if (frame % 2 == 0) {
-            if (hasDistinctRoi) {
-                val full = PlanarYUVLuminanceSource(pixels, width, height, 0, 0, width, height, false)
-                tryDecode(BinaryBitmap(HybridBinarizer(full)), fastHints)?.let { return it }
+        // pass 4: alternate heavier fallbacks across frames so live preview stays smooth
+        when (frame % 3) {
+            0 -> {
+                // off-center QR across the full frame (downsampled first for speed + anti-moire)
+                if (hasDistinctRoi && width >= 320 && height >= 240) {
+                    val fw = width / 2
+                    val fh = height / 2
+                    val fc = fw * fh
+                    if (halfFull.size != fc) halfFull = ByteArray(fc)
+                    boxDownsample2x(pixels, width, 0, 0, width, height, halfFull)
+                    val fullHalfSrc = PlanarYUVLuminanceSource(halfFull, fw, fh, 0, 0, fw, fh, false)
+                    tryDecode(BinaryBitmap(HybridBinarizer(fullHalfSrc)), fastHints)?.let { return it }
+                    tryDecode(BinaryBitmap(HybridBinarizer(fullHalfSrc)), hardHints)?.let { return it }
+                } else if (hasDistinctRoi) {
+                    val full = PlanarYUVLuminanceSource(pixels, width, height, 0, 0, width, height, false)
+                    tryDecode(BinaryBitmap(HybridBinarizer(full)), fastHints)?.let { return it }
+                }
             }
-            if (frame % 4 == 0) {
-                val full = PlanarYUVLuminanceSource(pixels, width, height, 0, 0, width, height, false)
-                tryDecode(BinaryBitmap(HybridBinarizer(full)), hardHints)?.let { return it }
+            1 -> {
+                // deep search on centered ROI plus inverted luminance for light-on-dark screens
+                val target = halfRoiSource ?: roiSource
+                tryDecode(BinaryBitmap(HybridBinarizer(target)), hardHints)?.let { return it }
+                tryDecode(BinaryBitmap(GlobalHistogramBinarizer(target.invert())), fastHints)?.let { return it }
+                tryDecode(BinaryBitmap(HybridBinarizer(target.invert())), fastHints)?.let { return it }
             }
-        } else {
-            tryDecode(BinaryBitmap(HybridBinarizer(roiSource)), hardHints)?.let { return it }
-            // QRCodeReader does not handle ALSO_INVERTED internally, explicitly invert luminance for light-on-dark QRs
-            tryDecode(BinaryBitmap(GlobalHistogramBinarizer(roiSource.invert())), fastHints)?.let { return it }
+            else -> {
+                // full-res hard search catches tight high-density QRs at awkward angles
+                tryDecode(BinaryBitmap(HybridBinarizer(roiSource)), hardHints)?.let { return it }
+                if (hasDistinctRoi) {
+                    val full = PlanarYUVLuminanceSource(pixels, width, height, 0, 0, width, height, false)
+                    tryDecode(BinaryBitmap(GlobalHistogramBinarizer(full)), hardHints)?.let { return it }
+                }
+            }
         }
         return null
     }

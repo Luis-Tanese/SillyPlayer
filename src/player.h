@@ -61,7 +61,12 @@ public:
   int crossfadeMs() const { return transitionMs; }
   double transitionGainValue() const { return transitionGain; }
   void setEq(bool enabled, const QVariantList &gains);
+  void setDsp(bool autoPreamp, double preampDb, double bassDb, double trebleDb, bool mono);
   QString activeEqFilter() const { return eqFilter; }
+  QVariantList audioDevices() const;
+  QString audioDevice() const { return selectedAudioDevice; }
+  void setAudioDevice(const QString &device);
+  bool monoAudio() const { return dspMono; }
   void setUiVisible(bool visible);
   void requestPositionSync(bool force = false);
   QVariantMap bufferStats() const;
@@ -112,6 +117,16 @@ private:
   bool pause = true, canSeek = false, stalled = false, hasFile = false,
        resumePaused = false;
   QString err, backendError, eqFilter, sourcePath, sourceAudio;
+  QString selectedAudioDevice = "auto";
+  bool eqEnabledState = false;
+  QVariantList eqGainsState;
+  bool dspAutoPreamp = true;
+  double dspPreampDb = 0.0;
+  double dspBassDb = 0.0;
+  double dspTrebleDb = 0.0;
+  bool dspMono = false;
+  void rebuildEqFilter();
+  void applyAudioOutputProps();
   QVariantMap sourceHeaders;
   bool recoveryTried = false;
   bool pitchFollows = false, pendingSeek = false, seekStarted = false;

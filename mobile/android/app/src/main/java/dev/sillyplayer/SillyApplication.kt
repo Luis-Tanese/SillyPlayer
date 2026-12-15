@@ -46,6 +46,7 @@ class Graph(val context: Context) {
     val dao = db.dao()
     val prefs = PreferenceStore(context, scope)
     val message = MutableStateFlow("")
+    val localeRevision = MutableStateFlow(0)
     val openPlayer = MutableStateFlow(false)
     val playbackError = MutableStateFlow("")
     val library = LibraryRepository(this)
@@ -53,6 +54,8 @@ class Graph(val context: Context) {
     val updates by lazy { dev.sillyplayer.online.UpdateChecker(this) }
     val backup by lazy { BackupRepository(this) }
     val sync by lazy { SyncClient(this) }
+    val autoEq by lazy { dev.sillyplayer.media.AutoEqRepository(this) }
+    val scrobbler by lazy { dev.sillyplayer.online.Scrobbler(this) }
     val developer by lazy { LibraryReset(this) }
     val engine = MutableStateFlow<PlaybackEngine?>(null)
 
@@ -76,6 +79,37 @@ class Graph(val context: Context) {
                 flags.edit().putBoolean("legacy_rhythm_cancelled", true).apply()
             }
         }
+    }
+
+    fun trimMemory() {
+        runCatching { coil3.SingletonImageLoader.get(context).memoryCache?.clear() }
+        System.gc()
+    }
+
+    suspend fun diagnosticsSnapshot(): Map<String, String> = withContext(Dispatchers.IO) {
+        val rt = Runtime.getRuntime()
+        val jvmUsedMiB = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0)
+        val nativeMiB = android.os.Debug.getNativeHeapAllocatedSize() / (1024.0 * 1024.0)
+        val dbFile = context.getDatabasePath("library.sqlite3")
+        val dbMiB = if (dbFile.isFile) dbFile.length() / (1024.0 * 1024.0) else 0.0
+        val p = prefs.state.value
+        val trackCount = library.tracks.value.size
+        val colCount = library.collections.value.size
+        val peerCount = sync.peers.value.size
+        val conflictCount = sync.conflicts.value.size
+        val eng = engine.value
+        val route = eng?.activeOutputRoute?.value ?: "speaker"
+        val devName = eng?.activeOutputDeviceName?.value.orEmpty()
+        val routeLabel = if (devName.isNotBlank()) "$route ($devName)" else route
+        mapOf(
+            "version" to "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+            "os" to "Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT}) · ${android.os.Build.MODEL}",
+            "memory" to "%.1f MiB JVM · %.1f MiB native".format(java.util.Locale.US, jvmUsedMiB, nativeMiB),
+            "library" to "$trackCount songs · $colCount playlists · %.2f MiB DB".format(java.util.Locale.US, dbMiB),
+            "audio" to "Media3 · route: $routeLabel · EQ ${if (p.eqEnabled) p.eqPreset else "Off"}",
+            "sync" to "$peerCount paired · $conflictCount conflicts · ${scrobbler.queuedCount.value} queued scrobbles",
+            "scanDetail" to library.status.value,
+        )
     }
 
     fun task(block: suspend () -> Unit) {

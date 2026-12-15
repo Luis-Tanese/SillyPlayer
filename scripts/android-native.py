@@ -4,6 +4,18 @@ import hashlib,json,os,shutil,subprocess,tarfile,urllib.request
 from pathlib import Path
 root=Path(__file__).resolve().parents[1];deps=root/'.deps';sdk=deps/'android-sdk';base=deps/'android-native';downloads=deps/'android-downloads'
 base.mkdir(exist_ok=True);downloads.mkdir(exist_ok=True)
+# fast-path when all prebuilt ABI static libs and json header are already installed so sources/downloads are not needed
+ABIS=[('arm64-v8a','aarch64-linux-android','armv8-a','aarch64','android-arm64'),('armeabi-v7a','armv7a-linux-androideabi','armv7-a','arm','android-arm')]
+header=base/'include/json.hpp'
+if header.is_file() and all(
+    (base/abi/'lib/libmp3lame.a').is_file()
+    and (base/abi/'lib/libcrypto.a').is_file()
+    and (base/abi/'lib/libtag.a').is_file()
+    and (base/abi/'lib/libavformat.a').is_file()
+    and (base/abi/'.revision-3').is_file()
+    for abi, *_ in ABIS
+):
+    raise SystemExit(0)
 ndk=sdk/'ndk/28.1.13356709';tools=ndk/'toolchains/llvm/prebuilt/linux-x86_64/bin'
 if not tools.exists():raise SystemExit('Run python3 scripts/android-bootstrap.py first')
 PINNED={'lame-3.100': 'ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e', 'taglib-1.13.1': 'c8da2b10f1bfec2cd7dbfcd33f4a2338db0765d851a50583d410bacf055cfd0b', 'openssl-3.5.4': '967311f84955316969bdb1d8d4b983718ef42338639c621ec4c34fddef355e99', 'ffmpeg-6.1.5': '05fbe9db1f5452a3605bb1d9bf91da9d4bb08162891692e4f172b58c49109412'}

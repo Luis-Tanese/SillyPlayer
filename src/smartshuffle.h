@@ -14,6 +14,7 @@ struct SmartShuffleItem {
   int index = 0;
   QString artist;
   qint64 lastPlayed = 0;
+  QString trackId;
 };
 
 inline QSet<QString> normalizedArtistTokens(const QString &raw) {
@@ -31,6 +32,19 @@ inline bool artistSetsOverlap(const QSet<QString> &a, const QSet<QString> &b) {
   for (const auto &token : a)
     if (b.contains(token)) return true;
   return false;
+}
+
+inline QVector<SmartShuffleItem> filterSmartShuffleExclusions(
+    const QVector<SmartShuffleItem> &items, const QSet<QString> &excludedIds,
+    const QSet<QString> &excludedArtistsLower) {
+  if (excludedIds.isEmpty() && excludedArtistsLower.isEmpty()) return items;
+  QVector<SmartShuffleItem> kept;
+  for (const auto &it : items)
+    if ((it.trackId.isEmpty() || !excludedIds.contains(it.trackId)) &&
+        !artistSetsOverlap(normalizedArtistTokens(it.artist), excludedArtistsLower))
+      kept.append(it);
+  // fall back to full pool if everything is excluded so playback never stalls
+  return kept.isEmpty() ? items : kept;
 }
 
 // picks less recently heard songs first while avoiding back to back same artist

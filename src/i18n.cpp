@@ -1,12 +1,17 @@
 #include "i18n.h"
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocale>
+#include <QRegularExpression>
+#include <QSaveFile>
 #include <QSet>
+#include <QUrl>
 
 namespace {
 QString normalizeTag(const QString &raw) {
@@ -33,6 +38,57 @@ void I18n::reload() {
   refreshResolved();
   ++m_revision;
   emit changed();
+}
+
+QVariantMap I18n::importLocaleFile(const QString &sourcePath) {
+  if (m_customDir.isEmpty())
+    return {{"ok", false}, {"message", "Custom locales directory is not configured"}};
+  QString chosen = sourcePath.trimmed();
+  if (chosen.isEmpty())
+    chosen = QFileDialog::getOpenFileName(nullptr, "Import locale file", QDir::homePath(), "Locale JSON files (*.json);;All files (*)");
+  if (chosen.isEmpty()) return {{"ok", false}, {"cancelled", true}};
+  QFileInfo fi(chosen);
+  if (!fi.isFile()) return {{"ok", false}, {"message", "Selected locale file does not exist"}};
+  if (fi.size() <= 0 || fi.size() > 2 * 1024 * 1024)
+    return {{"ok", false}, {"message", "Locale file is empty or exceeds 2 MiB limit"}};
+  QFile in(fi.absoluteFilePath());
+  if (!in.open(QIODevice::ReadOnly))
+    return {{"ok", false}, {"message", "Could not read selected locale file"}};
+  const QByteArray raw = in.read(2 * 1024 * 1024 + 1);
+  if (raw.size() > 2 * 1024 * 1024)
+    return {{"ok", false}, {"message", "Locale file exceeds 2 MiB limit"}};
+  QJsonParseError err{};
+  const auto doc = QJsonDocument::fromJson(raw, &err);
+  if (err.error != QJsonParseError::NoError || !doc.isObject())
+    return {{"ok", false}, {"message", "Locale file must be a valid JSON object"}};
+  const auto obj = doc.object();
+  int stringCount = 0;
+  for (auto it = obj.begin(); it != obj.end(); ++it) {
+    if (it.key() != "_meta" && it.value().isString()) ++stringCount;
+  }
+  if (stringCount == 0)
+    return {{"ok", false}, {"message", "Locale file contains no translation strings"}};
+  QString code = normalizeTag(fi.completeBaseName());
+  code.remove(QRegularExpression("[^A-Za-z0-9-]"));
+  if (code.isEmpty() || code.size() > 32 || code.compare("system", Qt::CaseInsensitive) == 0 ||
+      code.compare("languages", Qt::CaseInsensitive) == 0)
+    return {{"ok", false}, {"message", "Name the file after a language code, like fr.json or pt-BR.json"}};
+  if (!QDir().mkpath(m_customDir))
+    return {{"ok", false}, {"message", "Could not create locales folder"}};
+  const QString destPath = QDir(m_customDir).filePath(code + ".json");
+  QSaveFile out(destPath);
+  if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate) || out.write(raw) != raw.size() || !out.commit())
+    return {{"ok", false}, {"message", "Could not save locale file"}};
+  reload();
+  const auto &map = catalogs[code];
+  const QString name = map.value("_meta.name", code);
+  return {{"ok", true}, {"code", code}, {"name", name}, {"entries", stringCount}};
+}
+
+void I18n::openLocalesFolder() {
+  if (m_customDir.isEmpty()) return;
+  QDir().mkpath(m_customDir);
+  QDesktopServices::openUrl(QUrl::fromLocalFile(m_customDir));
 }
 
 void I18n::loadCatalogs() {

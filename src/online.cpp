@@ -405,6 +405,11 @@ QVariantMap Online::musicMetadata(const QVariantMap &details, bool useUploaderAs
           {"album", details.value("album", "")},
           {"origin", origin}};
 }
+void Online::releaseNetwork() {
+  if (imageReply || !images) return;
+  images->deleteLater();
+  images = nullptr;
+}
 void Online::cacheArtwork(const QVariantMap &details, int attempt) {
   const auto generation = ++imageGeneration;
   if (imageReply) { imageReply->abort(); imageReply = nullptr; }
@@ -420,7 +425,8 @@ void Online::cacheArtwork(const QVariantMap &details, int attempt) {
   QUrl url(candidates[attempt]);
   if (url.scheme() != "https" && url.scheme() != "http") return;
   QNetworkRequest request(url); request.setTransferTimeout(5000);
-  auto reply = images.get(request); imageReply = reply;
+  if (!images) images = new QNetworkAccessManager(this);
+  auto reply = images->get(request); imageReply = reply;
   connect(reply, &QNetworkReply::readyRead, reply, [reply] {
     if (reply->bytesAvailable() > 8 * 1024 * 1024) reply->abort();
   });

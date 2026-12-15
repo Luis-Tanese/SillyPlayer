@@ -18,8 +18,8 @@ Dialog {
         color: Theme.text
         font.pixelSize: 19
         font.weight: Font.DemiBold
-        leftPadding: 24
-        rightPadding: 24
+        leftPadding: control.leftPadding
+        rightPadding: control.rightPadding
         topPadding: 22
         bottomPadding: 12
         elide: Text.ElideRight

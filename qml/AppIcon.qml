@@ -3,7 +3,8 @@ import QtQuick.Controls.impl
 
 IconImage {
     property string glyph: ""
-    source: glyph ? "qrc:/assets/icons/" + glyph + ".svg" : ""
+    // skip loading and rasterizing hidden menu and toolbar svgs until shown
+    source: (glyph && visible) ? "qrc:/assets/icons/" + glyph + ".svg" : ""
     color: Theme.muted
     sourceSize.width: width
     sourceSize.height: height

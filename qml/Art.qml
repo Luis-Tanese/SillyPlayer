@@ -9,7 +9,7 @@ Rectangle {
     // pick tight DPR-aware tiers so covers stay crisp without oversized pixmap allocations
     readonly property int decodeSize: {
         const px = Math.max(width, height) * Screen.devicePixelRatio;
-        return px <= 56 ? 80 : px <= 96 ? 128 : px <= 180 ? 224 : px <= 320 ? 384 : 512;
+        return px <= 44 ? 48 : px <= 84 ? 88 : px <= 140 ? 144 : px <= 280 ? 288 : 448;
     }
     readonly property bool isLocalSource: !!art.source && !art.source.startsWith("http://") && !art.source.startsWith("https://") && !art.source.startsWith("image://") && !art.source.startsWith("qrc:/")
     readonly property real radiusFraction: Math.min(0.5, art.radius / Math.max(1, Math.min(art.width > 0 ? art.width : art.implicitWidth, art.height > 0 ? art.height : art.implicitHeight)))
@@ -26,7 +26,7 @@ Rectangle {
     implicitWidth: 44
     implicitHeight: 44
     color: (art.fillSquare && art.isLocalSource && img.status === Image.Ready) ? "transparent" : Theme.hover
-    radius: 12
+    radius: width <= 48 ? Theme.controlRadius : 12
     clip: true
     Image {
         id: img
@@ -36,6 +36,8 @@ Rectangle {
         fillMode: art.fillSquare ? Image.PreserveAspectCrop : Image.PreserveAspectFit
         smooth: true
         mipmap: false
+        // leave QML's global pixmap cache off or scrolling a big library hoards tens of MiB of dead RGBA covers
+        cache: false
         asynchronous: true
     }
     AppIcon {

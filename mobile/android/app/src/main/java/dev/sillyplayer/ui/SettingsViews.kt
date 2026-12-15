@@ -12,12 +12,19 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.sillyplayer.Graph
+import dev.sillyplayer.R
 import dev.sillyplayer.data.*
 import java.util.Locale
 import kotlinx.coroutines.withContext
@@ -28,6 +35,7 @@ import kotlinx.serialization.json.*
 private fun SettingsCard(
     title: String = "",
     subtitle: String = "",
+    help: String = "",
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Surface(
@@ -36,23 +44,17 @@ private fun SettingsCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (title.isNotBlank()) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        title,
-                        fontSize = 15.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    if (subtitle.isNotBlank()) {
-                        Text(
-                            subtitle,
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(title, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface)
+                        if (subtitle.isNotBlank())
+                            Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    if (help.isNotBlank()) HelpButton(help)
                 }
             }
             content()
@@ -146,63 +148,37 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
     Column(
         Modifier.fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-            .padding(bottom = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(if (category == null) 2.dp else 12.dp),
     ) {
-        val categoryLabels =
+        val categories =
             mapOf(
-                "Appearance" to tr("settings.category.appearance"),
-                "Playback" to tr("settings.category.playback"),
-                "Library and storage" to tr("settings.category.library"),
-                "Phone sync" to tr("settings.category.sync"),
-                "Backup and restore" to tr("settings.category.backup"),
-                "Permissions" to tr("settings.category.permissions"),
-                "About" to tr("settings.category.about"),
+                "Appearance" to "settings.category.appearance",
+                "Playback" to "settings.category.playback",
+                "Library and storage" to "settings.category.library",
+                "Phone sync" to "settings.category.sync",
+                "Backup and restore" to "settings.category.backup",
+                "Permissions" to "settings.category.permissions",
+                "About" to "settings.category.about",
             )
         if (category == null) {
-            Text(
-                tr("settings.title"),
-                fontSize = 22.sp,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.padding(bottom = 4.dp),
-            )
-            val categories =
-                listOf(
-                    Triple("Appearance", "settings", tr("settings.category.appearance.desc")),
-                    Triple("Playback", "play", tr("settings.category.playback.desc")),
-                    Triple("Library and storage", "folder", tr("settings.category.library.desc")),
-                    Triple("Phone sync", "rotate-ccw", tr("settings.category.sync.desc")),
-                    Triple("Backup and restore", "download", tr("settings.category.backup.desc")),
-                    Triple("Permissions", "info", tr("settings.category.permissions.desc")),
-                    Triple("About", "info", tr("settings.category.about.desc")),
-                )
-            for ((name, icon, desc) in categories) {
+            for ((name, key) in categories) {
+                val icon = menuIcon(key)
+                val label = tr(key)
                 Surface(
                     onClick = { category = name },
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = MaterialTheme.shapes.medium,
+                    shape = MaterialTheme.shapes.small,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
+                        Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                            shape = MaterialTheme.shapes.small,
-                            modifier = Modifier.size(38.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Glyph(icon, modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
-                            }
-                        }
-                        Spacer(Modifier.width(14.dp))
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(categoryLabels[name] ?: name, fontSize = 15.sp, color = MaterialTheme.colorScheme.onSurface)
-                            Text(desc, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        Glyph("arrow-right", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Glyph(icon, modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(label, Modifier.weight(1f), fontSize = 15.sp)
+                        Glyph("chevron-right", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -213,36 +189,17 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 IconAction("arrow-left", tr("settings.back")) { category = null }
-                Text(categoryLabels[category] ?: (category ?: ""), fontSize = 20.sp, color = MaterialTheme.colorScheme.onSurface)
+                Text(tr(categories[category] ?: "settings.title"), fontSize = 20.sp, color = MaterialTheme.colorScheme.onSurface)
             }
         }
         if (category == "Permissions") {
-            SettingsCard("Permissions", "Required for reading music folders and showing playback controls.") {
+            SettingsCard {
                 PermissionNotice(pickers)
             }
         }
         if (category == "Appearance") {
-            SettingsCard(tr("settings.appearance.theme"), tr("settings.appearance.theme.desc")) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    PickMenu(canonicalPalette(prefs.palette), Palettes.keys.toList()) { p ->
-                        g.task { g.prefs.update { it.copy(palette = p) } }
-                    }
-                    val darkLabel = tr("settings.appearance.mode.dark")
-                    val lightLabel = tr("settings.appearance.mode.light")
-                    PickMenu(if (prefs.light) lightLabel else darkLabel, listOf(darkLabel, lightLabel)) { mode ->
-                        g.task { g.prefs.update { it.copy(light = mode == lightLabel) } }
-                    }
-                }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Choice(tr("settings.appearance.cropArtwork"), prefs.cropArtwork) { on ->
-                    g.task { g.prefs.update { it.copy(cropArtwork = on) } }
-                }
-                Hint(tr("settings.appearance.cropArtwork.desc"))
-            }
-            val languages = remember { I18nCatalog.languages(g.context) }
+            val localeRev by g.localeRevision.collectAsStateWithLifecycle()
+            val languages = remember(localeRev) { I18nCatalog.languages(g.context) }
             val systemLabel = tr("settings.appearance.language.system")
             val langLabels = remember(languages, systemLabel) {
                 languages.map { opt ->
@@ -253,10 +210,39 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
             }
             val activeLangIndex =
                 languages.indexOfFirst { it.code.equals(prefs.language, ignoreCase = true) }.coerceAtLeast(0)
-            SettingsCard(tr("settings.appearance.language"), tr("settings.appearance.language.desc")) {
-                PickMenu(langLabels.getOrElse(activeLangIndex) { systemLabel }, langLabels) { picked ->
-                    val chosen = languages.getOrNull(langLabels.indexOf(picked)) ?: return@PickMenu
-                    g.task { g.prefs.update { it.copy(language = chosen.code) } }
+            SettingsCard {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(tr("settings.appearance.palette"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        PickMenu(canonicalPalette(prefs.palette), Palettes.keys.toList()) { p ->
+                            g.task { g.prefs.update { it.copy(palette = p) } }
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(tr("settings.appearance.mode"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val darkLabel = tr("settings.appearance.mode.dark")
+                        val lightLabel = tr("settings.appearance.mode.light")
+                        PickMenu(if (prefs.light) lightLabel else darkLabel, listOf(darkLabel, lightLabel)) { mode ->
+                            g.task { g.prefs.update { it.copy(light = mode == lightLabel) } }
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(tr("settings.appearance.language.label"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    HelpButton(tr("settings.appearance.language.customHint"))
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    PickMenu(langLabels.getOrElse(activeLangIndex) { systemLabel }, langLabels) { picked ->
+                        val chosen = languages.getOrNull(langLabels.indexOf(picked)) ?: return@PickMenu
+                        g.task { g.prefs.update { it.copy(language = chosen.code) } }
+                    }
+                    SettingsAction(tr("settings.appearance.language.import"), "plus") { pickers.importLocale() }
+                }
+                Choice(tr("settings.appearance.cropArtwork"), prefs.cropArtwork, tr("settings.appearance.cropArtwork.desc")) { on ->
+                    g.task { g.prefs.update { it.copy(cropArtwork = on) } }
                 }
             }
         }
@@ -266,7 +252,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SettingsAction(tr("player.eq"), "settings") { eq = true }
+                    SettingsAction(tr("player.eq"), menuIcon("player.eq")) { eq = true }
                     SettingsAction(
                         if (prefs.sleepEnd > 0) tr("settings.playback.sleepTimerActive") else tr("player.sleepTimer"),
                         "clock",
@@ -279,16 +265,32 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                 }
             }
             SettingsCard(tr("settings.playback.focusFades")) {
-                Choice(tr("settings.playback.smartShuffle"), prefs.smartShuffle) { on ->
+                Choice(tr("settings.playback.smartShuffle"), prefs.smartShuffle, tr("settings.playback.smartShuffle.desc")) { on ->
                     g.task { g.prefs.update { it.copy(smartShuffle = on) } }
                 }
-                Hint(tr("settings.playback.smartShuffle.desc"))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Choice(tr("settings.playback.duckVolume"), prefs.duckAudio) { on ->
+                if (prefs.smartShuffle) {
+                    var editingArtists by rememberSaveable { mutableStateOf<Boolean?>(null) }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SettingsAction("${tr("settings.shuffle.songs")} (${prefs.excludedShuffleTracks.size})") { editingArtists = false }
+                        SettingsAction("${tr("settings.shuffle.artists")} (${prefs.excludedShuffleArtists.size})") { editingArtists = true }
+                    }
+                    editingArtists?.let { artists ->
+                        val saved = if (artists) prefs.excludedShuffleArtists else prefs.excludedShuffleTracks
+                        ShuffleBlacklist(g, artists, saved, { editingArtists = null }) { selected ->
+                            g.task {
+                                g.prefs.update {
+                                    if (artists) it.copy(excludedShuffleArtists = selected)
+                                    else it.copy(excludedShuffleTracks = selected)
+                                }
+                            }
+                            editingArtists = null
+                        }
+                    }
+                }
+                Choice(tr("settings.playback.duckVolume"), prefs.duckAudio, tr("settings.playback.duckVolume.desc")) { on ->
                     g.task { g.prefs.update { it.copy(duckAudio = on) } }
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Choice(tr("settings.playback.pauseFade"), prefs.pauseFade) { on ->
+                Choice(tr("settings.playback.pauseFade"), prefs.pauseFade, tr("settings.playback.pauseFade.desc")) { on ->
                     g.task { g.prefs.update { it.copy(pauseFade = on) } }
                 }
                 if (prefs.pauseFade) {
@@ -304,8 +306,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                         },
                     )
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Choice(tr("settings.playback.crossfade"), prefs.crossfadeMs > 0) { on ->
+                Choice(tr("settings.playback.crossfade"), prefs.crossfadeMs > 0, tr("settings.playback.crossfade.desc")) { on ->
                     g.task { g.prefs.update { it.copy(crossfadeMs = if (on) 3000 else 0) } }
                 }
                 if (prefs.crossfadeMs > 0) {
@@ -322,9 +323,62 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                     )
                 }
             }
+            val scrobbleStatus by g.scrobbler.status.collectAsStateWithLifecycle()
+            val scrobbleQueued by g.scrobbler.queuedCount.collectAsStateWithLifecycle()
+            SettingsCard(tr("settings.scrobble.title")) {
+                @Composable fun Field(value: String, labelKey: String, secret: Boolean = false, onChange: (String) -> Unit) {
+                    OutlinedTextField(
+                        value = value, onValueChange = onChange, label = { Text(tr(labelKey)) }, singleLine = true,
+                        visualTransformation = if (secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Choice(tr("settings.scrobble.privateMode"), prefs.privateMode, tr("settings.scrobble.privatePhone")) { on -> g.task { g.prefs.update { it.copy(privateMode = on) } } }
+                Choice(tr("settings.scrobble.listenBrainz"), prefs.listenBrainzEnabled, tr("settings.scrobble.listenBrainzHelp")) { on -> g.task { g.prefs.update { it.copy(listenBrainzEnabled = on) } } }
+                var lbToken by remember(prefs.listenBrainzToken) { mutableStateOf(prefs.listenBrainzToken) }
+                var lbUrl by remember(prefs.listenBrainzUrl) { mutableStateOf(prefs.listenBrainzUrl) }
+                if (prefs.listenBrainzEnabled) {
+                    Field(lbToken, "settings.scrobble.listenBrainzToken", secret = true) { lbToken = it }
+                    Field(lbUrl, "settings.scrobble.listenBrainzUrl") { lbUrl = it }
+                    SettingsAction(tr("settings.scrobble.verify"), primary = true) {
+                        val token = lbToken.trim()
+                        val url = lbUrl.trim().ifBlank { "https://api.listenbrainz.org" }
+                        g.task {
+                            g.prefs.update { it.copy(listenBrainzToken = token, listenBrainzUrl = url) }
+                            g.scrobbler.testListenBrainz(token, url)
+                        }
+                    }
+                }
+                Choice(tr("settings.scrobble.lastFm"), prefs.lastFmEnabled, tr("settings.scrobble.lastFm.desc")) { on -> g.task { g.prefs.update { it.copy(lastFmEnabled = on) } } }
+                var lfmKey by remember(prefs.lastFmApiKey) { mutableStateOf(prefs.lastFmApiKey) }
+                var lfmSecret by remember(prefs.lastFmApiSecret) { mutableStateOf(prefs.lastFmApiSecret) }
+                var lfmUser by remember(prefs.lastFmUsername) { mutableStateOf(prefs.lastFmUsername) }
+                var lfmPass by remember { mutableStateOf("") }
+                if (prefs.lastFmSessionKey.isNotBlank()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text(tr("settings.scrobble.lastFmConnected", "user" to prefs.lastFmUsername.ifBlank { "Last.fm" }), fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
+                        SettingsAction(tr("settings.scrobble.disconnect"), danger = true) {
+                            g.task { g.prefs.update { it.copy(lastFmSessionKey = "", lastFmUsername = "", lastFmEnabled = false) }; g.scrobbler.status.value = "" }
+                        }
+                    }
+                } else if (prefs.lastFmEnabled) {
+                    Field(lfmKey, "settings.scrobble.lastFmApiKey") { lfmKey = it }
+                    Field(lfmSecret, "settings.scrobble.lastFmApiSecret", secret = true) { lfmSecret = it }
+                    Field(lfmUser, "settings.scrobble.lastFmUser") { lfmUser = it }
+                    Field(lfmPass, "settings.scrobble.lastFmPass", secret = true) { lfmPass = it }
+                    SettingsAction(tr("settings.scrobble.connect"), primary = true) {
+                        val k = lfmKey.trim(); val s = lfmSecret.trim(); val u = lfmUser.trim(); val p = lfmPass; lfmPass = ""
+                        g.task { g.scrobbler.authenticateLastFm(k, s, u, p) }
+                    }
+                }
+                if (scrobbleQueued > 0) {
+                    SettingsAction("${tr("settings.scrobble.flush")} ($scrobbleQueued)") { g.task { g.scrobbler.flushQueue() } }
+                }
+                if (scrobbleStatus.isNotBlank()) Text(scrobbleStatus, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         if (category == "Library and storage") {
-            SettingsCard("Music Folders", status) {
+            SettingsCard(tr("settings.library.folders"), status) {
                 for (root in roots) Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHighest,
                     shape = MaterialTheme.shapes.small,
@@ -335,73 +389,66 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            root.name + if (!root.available) " · Unavailable" else "",
+                            root.name + if (!root.available) " · " + tr("common.unavailable") else "",
                             Modifier.weight(1f),
                             fontSize = 13.sp,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        IconAction("folder", "Locate Moved Folder") { pickers.folder("replace:" + root.id) }
+                        IconAction("folder", tr("settings.library.locateFolder")) { pickers.folder("replace:" + root.id) }
                         IconAction(
                             "trash-2",
-                            "Move Folder Songs to Trash",
+                            tr("settings.library.trashFolder"),
                             enabled = root.available && !syncBusy && !backup.busy && !resetting,
                         ) { clearWatchedRoot = root }
-                        IconAction("x", "Remove Watched Folder") { g.task { g.library.removeRoot(root.id) } }
+                        IconAction("x", tr("settings.library.removeWatchedFolder")) { g.task { g.library.removeRoot(root.id) } }
                     }
                 }
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SettingsAction("Add Folder", "folder") { pickers.folder("root") }
-                    SettingsAction("Add Files", "plus") { pickers.files() }
-                    SettingsAction("Rescan", "rotate-ccw", !backup.busy) { g.task { g.library.reconcile(true) } }
+                    SettingsAction(tr("settings.library.addFolder"), "folder") { pickers.folder("root") }
+                    SettingsAction(tr("settings.library.addFiles"), "plus") { pickers.files() }
+                    SettingsAction(tr("settings.library.rescan"), "refresh-cw", !backup.busy) { g.task { g.library.reconcile(true) } }
                 }
             }
             val selectedFolderName =
                 roots.firstOrNull { it.uri == prefs.musicDir }?.name
-                    ?: if (prefs.musicDir.isBlank()) "Choose an existing folder, such as Music"
-                    else "Audio folder selected"
+                    ?: if (prefs.musicDir.isBlank()) tr("settings.library.chooseFolder")
+                    else tr("settings.library.folderSelected")
             val recoveryStatus by g.library.recovery.status.collectAsStateWithLifecycle()
             val lastSavedAt by g.library.recovery.lastSavedAt.collectAsStateWithLifecycle()
             val savingDb by g.library.recovery.saving.collectAsStateWithLifecycle()
-            val lastSavedLabel =
-                remember(lastSavedAt) {
-                    if (lastSavedAt > 0L)
-                        "Database last saved: " +
-                            java.text.DateFormat.getDateTimeInstance(
-                                    java.text.DateFormat.SHORT,
-                                    java.text.DateFormat.SHORT,
-                                )
-                                .format(java.util.Date(lastSavedAt))
-                    else "Database not saved to folder yet"
+            val lastSavedLabel = if (lastSavedAt > 0L) {
+                val date = remember(lastSavedAt) {
+                    java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT, java.text.DateFormat.SHORT)
+                        .format(java.util.Date(lastSavedAt))
                 }
+                tr("settings.library.dbLastSaved", "date" to date)
+            } else tr("settings.library.dbNotSaved")
             val copyingMusic by g.library.copyingMusic.collectAsStateWithLifecycle()
             val copyMusicStatus by g.library.copyMusicStatus.collectAsStateWithLifecycle()
             val clearingFolder by g.library.clearingFolder.collectAsStateWithLifecycle()
             val clearFolderStatus by g.library.clearFolderStatus.collectAsStateWithLifecycle()
             val songs by g.library.tracks.collectAsStateWithLifecycle()
-            SettingsCard("Download Folder", selectedFolderName) {
-                Hint(
-                    "Keeps downloaded audio and a portable library copy so playlists, likes, history, and settings survive reinstalling."
-                )
-                Hint(lastSavedLabel)
+            SettingsCard(tr("settings.library.downloadFolder"), selectedFolderName,
+                tr("settings.library.downloadFolderDesc") + "\n" + lastSavedLabel) {
                 Hint(recoveryStatus)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SettingsAction("Change Folder", "folder", !clearingFolder) { pickers.folder("destination") }
+                    SettingsAction(tr("settings.library.changeFolder"), "folder", !clearingFolder) { pickers.folder("destination") }
                     SettingsAction(
-                        if (savingDb) "Saving Database…" else "Save Database Now",
-                        "download",
+                        if (savingDb) tr("settings.library.savingDb") else tr("settings.library.saveDbNow"),
+                        "save",
                         prefs.musicDir.isNotBlank() && !savingDb && !clearingFolder && !resetting,
                     ) {
                         g.task { g.library.recovery.saveNow(allowEmpty = false) }
                     }
                     SettingsAction(
-                        "Clear Folder",
+                        tr("settings.library.clearFolder"),
                         "trash-2",
                         prefs.musicDir.isNotBlank() && !syncBusy && !backup.busy && !copyingMusic && !clearingFolder && !resetting,
                         danger = true,
@@ -411,27 +458,39 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                 }
                 if (clearingFolder) Progress(clearFolderStatus)
                 else Hint(clearFolderStatus)
-                if (songs.any { it.uri.startsWith("file:") && "/music/Synced/" in it.uri && !it.deleted })
+                if (remember(songs) { songs.any { it.uri.startsWith("file:") && "/music/Synced/" in it.uri && !it.deleted } })
                     SettingsAction(
-                        "Copy App-Stored Songs to Folder",
-                        "folder",
+                        tr("settings.library.copySynced"),
+                        "copy",
                         prefs.musicDir.isNotBlank() && !copyingMusic && !clearingFolder && !backup.busy,
                     ) {
                         g.task { g.library.copyAppStoredMusic() }
                     }
                 Hint(copyMusicStatus)
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Choice(tr("settings.library.useUploaderAsArtist"), prefs.useUploaderAsArtist) { on ->
+                Choice(tr("settings.library.useUploaderAsArtist"), prefs.useUploaderAsArtist, tr("settings.library.useUploaderAsArtistDesc")) { on ->
                     g.task { g.prefs.update { it.copy(useUploaderAsArtist = on) } }
                 }
-                Hint(tr("settings.library.useUploaderAsArtistDesc"))
+                Choice(tr("settings.library.allowDuplicates"), prefs.allowPlaylistDuplicates, tr("settings.library.allowDuplicatesDesc")) { on ->
+                    g.task { g.prefs.update { it.copy(allowPlaylistDuplicates = on) } }
+                }
             }
-            SettingsCard("Library Tools") {
-                FlowRow(
+            SettingsCard {
+                var expanded by rememberSaveable { mutableStateOf(false) }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton({ expanded = !expanded }) {
+                        Glyph(if (expanded) "chevron-up" else "chevron-down", modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(tr("settings.library.tools"))
+                    }
+                    Spacer(Modifier.weight(1f))
+                    HelpButton(tr("settings.library.toolsHelp"))
+                }
+                if (expanded) FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SettingsAction("Find Missing Files", "folder", !checking) {
+                    SettingsAction(tr("settings.library.findMissing"), "folder-search", !checking) {
                         checking = true
                         g.task {
                             try {
@@ -453,7 +512,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                             }
                         }
                     }
-                    SettingsAction("Find Exact Duplicates", "list-checks", !checking) {
+                    SettingsAction(tr("settings.library.findDuplicates"), "files", !checking) {
                         checking = true
                         g.task {
                             try {
@@ -463,21 +522,15 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                             }
                         }
                     }
-                    SettingsAction("Repair Downloaded Songs", "rotate-ccw", !checking) {
+                    SettingsAction(tr("settings.library.repairDownloads"), "wrench", !checking) {
                         checking = true
                         g.task { try { g.online.repairDownloadedSongs() } finally { checking = false } }
                     }
-                    SettingsAction("Reinstate Folder", "folder", !checking && !resetting) {
+                    SettingsAction(tr("settings.library.reinstateFolder"), "folder", !checking && !resetting) {
                         pickers.folder("reinstate")
                     }
                 }
                 if (checking) Progress("Checking Library…")
-            }
-            SettingsCard("Playlists") {
-                Choice("Allow Duplicate Songs in Playlists", prefs.allowPlaylistDuplicates) { on ->
-                    g.task { g.prefs.update { it.copy(allowPlaylistDuplicates = on) } }
-                }
-                Hint("Off by default. Skips songs already in the playlist while keeping existing duplicates.")
             }
             SettingsCard("Trash", "${trash.size} ${if (trash.size == 1) "file" else "files"} · kept until you empty Trash") {
                 for (entry in trash.take(30)) Row(
@@ -493,23 +546,23 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                     )
                     Action("Restore", "rotate-ccw") { g.task { g.library.restoreTrash(entry) } }
                 }
-                SettingsAction("Empty Trash", "trash-2", trash.isNotEmpty(), danger = true) { emptyTrash = true }
+                SettingsAction(tr("settings.library.emptyTrash"), "trash-2", trash.isNotEmpty(), danger = true) { emptyTrash = true }
             }
         }
         if (category == "Backup and restore") {
-            SettingsCard("ZIP Archive", "Includes audio, playlists, likes, covers, source links, and song modifiers.") {
+            SettingsCard(tr("settings.backup.zipArchive"), help = tr("settings.backup.desc")) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    SettingsAction("Back Up Library", "download", !backup.busy, primary = true) {
+                    SettingsAction(tr("settings.backup.backupLibrary"), "archive", !backup.busy, primary = true) {
                         g.task { exportPreview = g.backup.preview() }
                     }
-                    SettingsAction("Restore Library", "folder", !backup.busy) { restoreInfo = true }
+                    SettingsAction(tr("settings.backup.restoreLibrary"), "archive-restore", !backup.busy) { restoreInfo = true }
                 }
                 if (backup.busy) {
                     Progress(backup.stage, backup.progress)
-                    SettingsAction("Cancel", "x", danger = true) { g.backup.cancel() }
+                    SettingsAction(tr("common.cancel"), "x", danger = true) { g.backup.cancel() }
                 }
                 Hint(backup.message)
                 if (backup.omissions.isNotEmpty()) Hint("Omitted: " + backup.omissions.joinToString(", "))
@@ -518,31 +571,51 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
         if (category == "Phone sync") SyncSettings(g, pickers)
         if (category == "About") {
             val update by g.updates.state.collectAsStateWithLifecycle()
-            SettingsCard("Updates", "Check GitHub releases for newer versions. Updates are never downloaded automatically.") {
-                Choice("Notify About Updates", prefs.updateNotifications) { enabled ->
-                    g.task { g.prefs.update { it.copy(updateNotifications = enabled) } }
-                }
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+            val haptics = LocalHapticFeedback.current
+            var logoTaps by remember { mutableIntStateOf(0) }
+            var devHint by remember { mutableStateOf("") }
+            val devUnlockedLabel = tr("settings.about.devUnlockedPhone")
+            SettingsCard {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
-                    SettingsAction(
-                        if (update.checking) "Checking…" else "Check for Updates",
-                        "rotate-ccw",
-                        !update.checking,
-                        primary = !update.updateAvailable,
-                    ) {
-                        g.task { g.updates.check(manual = true) }
-                    }
-                    if (update.updateAvailable) {
-                        SettingsAction("View v${update.latestVersion}", "external-link", primary = true) {
-                            g.updates.openReleasePage()
-                        }
+                    Image(
+                        painterResource(R.drawable.sillyplayer),
+                        contentDescription = "SillyPlayer",
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clickable {
+                                if (!prefs.developerModeUnlocked) {
+                                    logoTaps += 1
+                                    if (logoTaps >= 3) {
+                                        logoTaps = 0
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        devHint = devUnlockedLabel
+                                        g.task { g.prefs.update { it.copy(developerModeUnlocked = true, developerMode = true) } }
+                                    }
+                                } else {
+                                    val next = !prefs.developerMode
+                                    devHint = ""
+                                    g.task { g.prefs.update { it.copy(developerMode = next) } }
+                                }
+                            },
+                    )
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("SillyPlayer", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Silly Cat Productions", fontSize = 13.sp)
+                        Text(
+                            tr("settings.about.version", "version" to dev.sillyplayer.BuildConfig.VERSION_NAME),
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
-                if (update.status.isNotBlank()) Hint(update.status)
-            }
-            SettingsCard("SillyPlayer", "Silly Cat Productions · Version ${dev.sillyplayer.BuildConfig.VERSION_NAME}") {
+                if (devHint.isNotBlank()) {
+                    Text(devHint, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -563,13 +636,37 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                             )
                         }
                     }
-                    SettingsAction("Third-Party Licenses", "info") { licenses = true }
+                    SettingsAction(tr("settings.about.thirdParty"), "info") { licenses = true }
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                Choice("Developer Mode", prefs.developerMode) { enabled ->
-                    g.task { g.prefs.update { it.copy(developerMode = enabled) } }
+            }
+            SettingsCard(tr("update.title"), help = tr("update.desc")) {
+                Choice(tr("update.notify"), prefs.updateNotifications) { enabled ->
+                    g.task { g.prefs.update { it.copy(updateNotifications = enabled) } }
                 }
-                if (prefs.developerMode) DeveloperSettings(g)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SettingsAction(
+                        if (update.checking) tr("update.checking") else tr("update.check"),
+                        "refresh-cw",
+                        !update.checking,
+                        primary = !update.updateAvailable,
+                    ) {
+                        g.task { g.updates.check(manual = true) }
+                    }
+                    if (update.updateAvailable) {
+                        SettingsAction(tr("update.viewVersion", "version" to update.latestVersion), "external-link", primary = true) {
+                            g.updates.openReleasePage()
+                        }
+                    }
+                }
+                if (update.status.isNotBlank()) Hint(update.status)
+            }
+            if (prefs.developerMode) {
+                SettingsCard(tr("settings.about.devTools")) {
+                    DeveloperSettings(g)
+                }
             }
         }
     }
@@ -627,8 +724,8 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
     }
     if (restoreInfo)
         Confirmation(
-            "Restore Library",
-            "Choose a SillyPlayer ZIP. Files and checksums are verified before importing. Existing edits are kept.",
+            tr("settings.backup.restoreLibrary"),
+            tr("settings.backup.restoreHelp"),
             "Choose ZIP",
             { restoreInfo = false },
         ) {
@@ -650,7 +747,7 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
             onDismissRequest = { missing = null },
             title = tr("settings.tools.missingFiles"),
             subtitle = tr(if (rows.size == 1) "common.songs.one" else "common.songs.other", "count" to rows.size),
-            icon = "folder",
+            icon = "folder-search",
             actions = { ModalPrimaryButton(tr("common.close")) { missing = null } },
         ) {
             LazyColumn(Modifier.heightIn(max = 400.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -691,7 +788,7 @@ private fun DuplicateDialog(g: Graph, groups: List<List<Track>>, onDismiss: () -
         onDismissRequest = onDismiss,
         title = tr("settings.tools.exactDuplicates"),
         subtitle = if (group != null) tr("settings.tools.groupProgress", "index" to (index + 1), "total" to groups.size) else tr("settings.tools.complete"),
-        icon = "list-checks",
+        icon = "files",
         actions = {
             if (group != null) {
                 ModalTonalButton(tr("common.skip")) { index++ }
@@ -761,9 +858,9 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
     LaunchedEffect(pending) { if (pending.isNotBlank()) link = pending }
     val connected by g.sync.connectedPeer.collectAsStateWithLifecycle()
     SettingsCard(
-        "Pair Desktop",
-        if (connected != null) "Connected · shared choices refresh while open."
-        else "Enable Phone Sync on desktop, then scan its QR code or paste its pairing link.",
+        tr("sync.pairDesktop"),
+        if (connected != null) tr("sync.connected") else "",
+        help = tr("sync.pairPhoneHelp"),
     ) {
         if (scanning)
             PairingQrScanner(
@@ -781,13 +878,13 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
                     }
                 },
             )
-        Input(link, { link = it }, "Pairing Link")
+        Input(link, { link = it }, tr("sync.pairingLink"))
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            SettingsAction("Scan QR", "search", primary = true) { scanning = true }
-            SettingsAction("Pair Desktop", "plus", link.isNotBlank() && !sync.busy) {
+            SettingsAction(tr("sync.scanQr"), "qr-code", primary = true) { scanning = true }
+            SettingsAction(tr("sync.pairDesktop"), "plus", link.isNotBlank() && !sync.busy) {
                 g.task {
                     val paired = g.sync.pair(link)
                     link = ""
@@ -802,7 +899,7 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
                     " · ${String.format(Locale.US, "%.1f", mb)} MiB"
                 } else ""
             Progress(sync.stage + transferInfo, sync.progress)
-            SettingsAction("Cancel Sync", "x", danger = true) { g.sync.cancel() }
+            SettingsAction(tr("sync.cancel"), "x", danger = true) { g.sync.cancel() }
         }
         Hint(sync.message)
         if (resolution.message.isNotBlank() && resolution.message != sync.message) Hint(resolution.message)
@@ -825,19 +922,22 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SettingsAction("Choose Music", "list-music", !sync.busy) { choosing = peer }
+                SettingsAction(tr("sync.chooseMusic"), "list-music", !sync.busy) { choosing = peer }
                 SettingsAction(
-                    if (sync.stage == "Paused") "Resume" else "Sync Now",
-                    "rotate-ccw",
+                    if (sync.stage == "Paused") tr("sync.resume") else tr("sync.now"),
+                    if (sync.stage == "Paused") "play" else "refresh-cw",
                     !sync.busy,
                     primary = true,
                 ) {
                     g.sync.start(peer)
                 }
-                SettingsAction("Find on Wi-Fi", "search", !sync.busy) {
-                    g.task { g.message.value = g.sync.rediscover(peer) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SettingsAction(tr("sync.findWifi"), "wifi", !sync.busy) {
+                        g.task { g.message.value = g.sync.rediscover(peer) }
+                    }
+                    HelpButton(tr("sync.findWifiHelp"))
                 }
-                SettingsAction("Unpair", "x", !sync.busy, danger = true) { unpair = peer }
+                SettingsAction(tr("sync.unpair"), "link-2-off", !sync.busy, danger = true) { unpair = peer }
             }
         }
     }
@@ -852,7 +952,7 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
                 ) {
                     Column(Modifier.padding(12.dp)) {
                         Text("${group.size} Song Conflicts · $peerName", fontSize = 14.sp)
-                        Hint("Review each song below, or resolve all ${group.size} at once.")
+                        Hint(tr("sync.songConflictsDesc", "count" to group.size))
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -908,10 +1008,12 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
     choosing?.let { peer -> SyncScopeDialog(g, peer, pickers) { choosing = null } }
     unpair?.let { peer ->
         Confirmation(
-            "Unpair ${peer.name}?",
-            "Local music and playlists are kept. Revoke this phone from desktop Settings too if you want its desktop credentials removed.",
-            "Unpair",
+            tr("sync.unpairName", "name" to peer.name),
+            tr("sync.unpairHelp"),
+            tr("sync.unpair"),
             { unpair = null },
+            danger = true,
+            icon = "link-2-off",
         ) {
             g.task { g.sync.unpair(peer) }
         }
@@ -1039,7 +1141,7 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
         onDismissRequest = onDismiss,
         title = tr("sync.musicToSync"),
         subtitle = tr("sync.musicToSyncDesc"),
-        icon = "rotate-ccw",
+        icon = "refresh-cw",
         actions = {
             ModalTonalButton(tr("common.cancel"), onClick = onDismiss)
             ModalPrimaryButton(tr("sync.saveAndSync"), icon = "check", enabled = all || selected.isNotEmpty()) {
@@ -1063,10 +1165,10 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
             if (loadingCatalog) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Hint("Loading ${peer.name} library…")
+                    Hint(tr("sync.loadingLibrary", "name" to peer.name))
                 }
             } else if (catalogError.isNotBlank()) {
-                Hint("Showing phone library only (${catalogError})")
+                Hint(tr("sync.phoneOnly", "error" to catalogError))
             }
             Row(
                 Modifier.fillMaxWidth(),
@@ -1090,7 +1192,7 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
             SearchBarField(query, { query = it }, tr("sync.searchSongsOrPlaylists"))
             LazyColumn(Modifier.heightIn(max = 320.dp)) {
                 if (!loadingCatalog && mergedItems.isEmpty()) {
-                    item { Hint("No matching playlists or songs") }
+                    item { Hint(tr("sync.noMatches")) }
                 }
                 items(
                     mergedItems,
@@ -1148,7 +1250,7 @@ fun SyncReviewPrompt(g: Graph) {
         AppModalDialog(
             onDismissRequest = {},
             title = tr("sync.applyingChoices"),
-            icon = "rotate-ccw",
+            icon = "refresh-cw",
             dismissible = false,
             actions = { ModalTonalButton(tr("common.cancel"), "x") { g.sync.cancel() } },
         ) {
@@ -1181,7 +1283,7 @@ fun SyncReviewPrompt(g: Graph) {
             onDismissRequest = { deferred.add(conflict.id) },
             title = tr("sync.conflict.title"),
             subtitle = if (conflicts.size > 1) tr("sync.remaining", "count" to conflicts.size) else tr("sync.conflictReview"),
-            icon = "rotate-ccw",
+            icon = "refresh-cw",
             actions = {
                 TextButton(
                     onClick = { deferred.add(conflict.id) },
@@ -1361,7 +1463,7 @@ private fun ConflictView(
                 }
             }
         }
-        Hint("Updates both devices. Existing audio files on disk stay untouched on removals.")
+        Hint(tr("sync.conflict.note"))
     }
     if (showActions) {
         Surface(
@@ -1767,15 +1869,66 @@ private fun LicensesDialog(g: Graph, onDismiss: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DeveloperSettings(g: Graph) {
     val resetting by g.resetting.collectAsStateWithLifecycle()
     val syncBusy by g.sync.busy.collectAsStateWithLifecycle()
     val backup by g.backup.state.collectAsStateWithLifecycle()
+    val clipboard = LocalClipboardManager.current
     var confirming by remember { mutableStateOf(false) }
     var text by remember { mutableStateOf("") }
     var removeFiles by remember { mutableStateOf(false) }
-    Section(tr("settings.about.devTools"))
+    var refreshTick by remember { mutableIntStateOf(0) }
+    val diag by produceState<Map<String, String>>(emptyMap(), refreshTick) {
+        value = g.diagnosticsSnapshot()
+    }
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        shape = MaterialTheme.shapes.small,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(tr("settings.about.devDiagnostics"), Modifier.weight(1f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                IconAction("refresh-cw", tr("common.refresh")) { refreshTick++ }
+            }
+            if (diag.isNotEmpty()) {
+                Text("${diag["version"]} · ${diag["os"]}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("RAM: ${diag["memory"]}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Library: ${diag["library"]}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Audio: ${diag["audio"]}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Sync: ${diag["sync"]}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val scan = diag["scanDetail"].orEmpty()
+                if (scan.isNotBlank()) Text("Last scan: $scan", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+    val copiedLabel = tr("settings.about.diagnosticsCopied")
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SettingsAction(tr("settings.about.copyDiagnostics"), "copy") {
+            val report = buildString {
+                appendLine("SillyPlayer Android Diagnostics (tokens redacted)")
+                appendLine("Version: ${diag["version"].orEmpty()}")
+                appendLine("OS: ${diag["os"].orEmpty()}")
+                appendLine("Memory: ${diag["memory"].orEmpty()}")
+                appendLine("Library: ${diag["library"].orEmpty()}")
+                appendLine("Audio: ${diag["audio"].orEmpty()}")
+                appendLine("Sync: ${diag["sync"].orEmpty()}")
+                appendLine("Last Scan: ${diag["scanDetail"].orEmpty().ifBlank { "none" }}")
+            }
+            clipboard.setText(AnnotatedString(report))
+            g.message.value = copiedLabel
+        }
+        SettingsAction(tr("settings.about.trimMemory"), "sparkles") {
+            g.trimMemory()
+            refreshTick++
+        }
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     Hint(tr("settings.about.resetPhoneDesc"))
     SettingsAction(tr("settings.about.resetPhone"), "trash-2", !resetting && !syncBusy && !backup.busy, danger = true) {
         text = ""
@@ -1816,4 +1969,65 @@ private fun DeveloperSettings(g: Graph) {
         ) {
             ModalSectionCard { Progress(tr("settings.about.clearingLocalRecords")) }
         }
+}
+
+private data class ShuffleEntry(val value: String, val title: String, val detail: String, val art: String)
+
+@Composable
+private fun ShuffleBlacklist(
+    g: Graph,
+    artists: Boolean,
+    saved: List<String>,
+    dismiss: () -> Unit,
+    save: (List<String>) -> Unit,
+) {
+    val tracks by g.library.tracks.collectAsStateWithLifecycle()
+    val unavailable = tr("common.unavailable")
+    fun key(value: String) = if (artists) value.lowercase() else value
+    var selected by rememberSaveable(artists) { mutableStateOf<List<String>>(ArrayList(saved)) }
+    val checked = remember(selected) { selected.associateBy(::key) }
+    var query by rememberSaveable(artists) { mutableStateOf("") }
+    val entries by produceState<List<ShuffleEntry>>(emptyList(), artists, tracks, saved, unavailable) {
+        val snapshot = tracks
+        value = withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val pool = linkedMapOf<String, ShuffleEntry>()
+            for (track in snapshot) {
+                if (artists) {
+                    for (name in splitArtists(track.artist)) {
+                        if (!name.equals("Unknown artist", true))
+                            pool.putIfAbsent(key(name), ShuffleEntry(name, name, "", track.art))
+                    }
+                } else pool[track.id] = ShuffleEntry(track.id, track.title, track.artist, track.art)
+            }
+            val first = saved.distinctBy(::key).map { pool.remove(key(it)) ?: ShuffleEntry(it, it, unavailable, "") }
+            first + if (artists) pool.values.sortedBy { key(it.title) } else pool.values
+        }
+    }
+    val filtered = remember(query, entries) {
+        if (query.isBlank()) entries
+        else entries.filter { it.title.contains(query, true) || it.detail.contains(query, true) }
+    }
+    AppModalDialog(
+        onDismissRequest = dismiss,
+        title = tr(if (artists) "settings.shuffle.artists" else "settings.shuffle.songs"),
+        compact = true,
+        actions = {
+            ModalTonalButton(tr("common.cancel"), onClick = dismiss)
+            ModalPrimaryButton(tr("common.save")) { save(selected) }
+        },
+    ) {
+        SearchBarField(query, { query = it }, tr(if (artists) "music.search.artists" else "music.search.library"))
+        if (filtered.isEmpty()) Hint(tr("settings.shuffle.empty"))
+        LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 280.dp)) {
+            items(filtered, key = { key(it.value) }) { entry ->
+                val existing = checked[key(entry.value)]
+                MusicPickerRow(entry.title, entry.detail, entry.art, existing != null) {
+                    selected = ArrayList(if (existing != null) selected - existing else selected + entry.value)
+                }
+            }
+        }
+        TextButton({ selected = ArrayList() }, enabled = selected.isNotEmpty()) {
+            Text("${tr("common.clearAll")} (${selected.size})")
+        }
+    }
 }

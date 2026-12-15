@@ -37,6 +37,7 @@ data class Pickers(
     val locate: (String) -> Unit,
     val exportPlaylist: (String, String) -> Unit = { _, _ -> },
     val importPlaylist: () -> Unit = {},
+    val importLocale: () -> Unit = {},
 )
 
 @Composable
@@ -109,7 +110,8 @@ fun AppScreen(g: Graph, pickers: Pickers) {
         }
     }
     val current = currentFromDb ?: playback.music
-    val strings = remember(prefs.language) { I18nCatalog.load(g.context, prefs.language) }
+    val localeRev by g.localeRevision.collectAsStateWithLifecycle()
+    val strings = remember(prefs.language, localeRev) { I18nCatalog.load(g.context, prefs.language) }
     SillyTheme(prefs) {
         CompositionLocalProvider(
             LocalCropArtwork provides prefs.cropArtwork,
@@ -154,9 +156,11 @@ fun AppScreen(g: Graph, pickers: Pickers) {
                                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
                                     }
-                                IconAction("settings", tr("nav.settings")) {
-                                    expanded = false
-                                    page = "Settings"
+                                if (page != "Settings" || expanded) {
+                                    IconAction("settings", tr("nav.settings")) {
+                                        expanded = false
+                                        page = "Settings"
+                                    }
                                 }
                             }
                             if (update.updateAvailable && prefs.updateNotifications && !updateBannerDismissed && !expanded) {

@@ -29,9 +29,12 @@ public:
   void shutdown();
   void reload();
   void resetState();
+  void setPrivateMode(bool enabled) { m_privateMode = enabled; }
+  bool privateMode() const { return m_privateMode; }
 signals:
   void summaryChanged();
   void rankingsChanged();
+  void playQualified(const QString &trackId, qint64 playedAtMs);
   void error(const QString &message);
 private:
   Store *s;
@@ -41,7 +44,7 @@ private:
   qint64 started=0, qualifiedAt=0, lastObservation=0, lastSummaryMinute=-1, lastPrune=0;
   struct PendingPlay { QString session, track; qint64 at; };
   QList<PendingPlay> pendingPlays;
-  bool qualified=false, dirty=false, closed=false, reportedError=false;
+  bool qualified=false, dirty=false, closed=false, reportedError=false, m_privateMode=false;
   ListeningSample previous;
   QElapsedTimer clock;
   QTimer poller, checkpoint;

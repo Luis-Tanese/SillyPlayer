@@ -5,34 +5,36 @@ import QtQuick.Layouts
 Item {
     id: actions
     objectName: "bulkActions"
-    required property var pane
+    required property var musicPane
     required property var shell
     property var pendingRows: []
     property string failureText: ""
     property var cleanPreview: []
     property bool modalActive: picker.opened || trashConfirm.opened || failures.opened || batchTagsDialog.opened || cleanTitlesDialog.opened
-    function ids() { return pendingRows.map(t => t.id); }
+    function ids() { return pendingRows.filter(t => t && t.id).map(t => t.id); }
     function report(result, verb) {
+        if (!result) return false;
         if (result.status === "error") {
             failureText = result.message || Theme.t("common.couldNotSave");
             failures.open();
             return false;
         }
-        const count = result.added === undefined ? result.removed : result.added;
-        pane.resultMessage = count + " " + verb + (result.skipped ? " · " + Theme.t("music.bulk.skipped", {count: result.skipped}) : "");
+        const count = result.added === undefined ? (result.removed || 0) : result.added;
+        if (musicPane)
+            musicPane.resultMessage = count + " " + verb + (result.skipped ? " · " + Theme.t("music.bulk.skipped", {count: result.skipped}) : "");
         return true;
     }
     function run(action) {
-        pendingRows = pane.selectedRows.slice();
+        pendingRows = (musicPane && musicPane.selectedRows) ? musicPane.selectedRows.slice() : [];
         if (!pendingRows.length) return;
         if (action === "playlist") { search.text = ""; picker.open(); }
         else if (action === "next" || action === "queue") report(app.queueTracks(ids(), action === "next"), Theme.t("music.bulk.queued"));
         else if (action === "remove") {
-            const result = pane.collectionId === "liked" ? app.unlikeTracks(ids()) : app.removeMembers(pane.collectionId, pendingRows.map(t => t.memberId));
+            const result = musicPane.collectionId === "liked" ? app.unlikeTracks(ids()) : app.removeMembers(musicPane.collectionId, pendingRows.filter(t => t && t.memberId).map(t => t.memberId));
             report(result, Theme.t("music.bulk.removedFromCollection"));
         } else if (action === "library") {
             const result = app.removeLibraryTracks(ids());
-            if (report(result, Theme.t("music.bulk.removedFromLibrary")) && result.failures.length) {
+            if (report(result, Theme.t("music.bulk.removedFromLibrary")) && result && result.failures && result.failures.length) {
                 failureText = result.failures.map(f => f.id + ": " + f.error).join("\n"); failures.open();
             }
         } else if (action === "editTags") {
@@ -45,7 +47,7 @@ Item {
             const changes = [];
             const seen = ({});
             for (const row of pendingRows) {
-                if (seen[row.id]) continue;
+                if (!row || !row.id || seen[row.id]) continue;
                 seen[row.id] = true;
                 const oldTitle = row.title || "";
                 const cleaned = app.cleanTitle(oldTitle);
@@ -53,7 +55,7 @@ Item {
             }
             cleanPreview = changes;
             if (!changes.length) {
-                pane.resultMessage = Theme.t("music.bulk.alreadyClean");
+                if (musicPane) musicPane.resultMessage = Theme.t("music.bulk.alreadyClean");
                 return;
             }
             cleanTitlesDialog.open();
@@ -66,19 +68,25 @@ Item {
     Connections {
         target: app
         function onBatchTrashFinished(result) {
-            const n = result.successful.length;
-            pane.resultMessage = Theme.t(n === 1 ? "music.bulk.movedToTrash.one" : "music.bulk.movedToTrash.other", {count: n}) + (result.failures.length ? " · " + Theme.t("music.bulk.failed", {count: result.failures.length}) : "");
-            if (result.failures.length) {
-                actions.failureText = result.failures.map(f => (f.title || f.id || "Library") + ": " + f.error).join("\n\n");
+            if (!result) return;
+            const okList = result.successful || [];
+            const failList = result.failures || [];
+            const n = okList.length;
+            if (actions.musicPane)
+                actions.musicPane.resultMessage = Theme.t(n === 1 ? "music.bulk.movedToTrash.one" : "music.bulk.movedToTrash.other", {count: n}) + (failList.length ? " · " + Theme.t("music.bulk.failed", {count: failList.length}) : "");
+            if (failList.length) {
+                actions.failureText = failList.map(f => (f.title || f.id || "Library") + ": " + f.error).join("\n\n");
                 failures.open();
             }
-            if (!app.current.id) actions.shell.expanded = false;
+            if (!app.current.id && actions.shell) actions.shell.expanded = false;
         }
     }
     Connections {
         target: library
         function onBatchEditFinished(result) {
-            pane.resultMessage = result.message || Theme.t("music.bulk.tagsUpdated");
+            if (!result) return;
+            if (actions.musicPane)
+                actions.musicPane.resultMessage = result.message || Theme.t("music.bulk.tagsUpdated");
             if (result.failures && result.failures.length) {
                 actions.failureText = result.failures.map(f => (f.title || f.id || "Library") + ": " + f.error).join("\n\n");
                 failures.open();
@@ -90,7 +98,7 @@ Item {
         objectName: "bulkPlaylistDialog"
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(actions.shell.width - 40, 460)
+        width: Math.min((actions.shell ? actions.shell.width : 900) - 40, 460)
         title: Theme.t("music.bulk.addToPlaylist")
         standardButtons: Dialog.Close
         property string pendingCreateName: ""
@@ -174,20 +182,21 @@ Item {
                 }
             }
             ListView {
-                Layout.fillWidth: true; Layout.preferredHeight: Math.max(80, Math.min(300, actions.shell.height - 360)); clip: true
+                Layout.fillWidth: true; Layout.preferredHeight: Math.max(80, Math.min(300, (actions.shell ? actions.shell.height : 700) - 360)); clip: true
+                Component.onCompleted: Theme.tuneScroll(this)
                 model: {
                     if (!picker.visible) return [];
-                    const editable = app.collections.filter(c => c.kind === "playlist" || c.kind === "custom");
+                    const editable = (app.collections || []).filter(c => c && (c.kind === "playlist" || c.kind === "custom"));
                     const pinned = editable.filter(c => !!c.pinned);
                     const rest = editable.filter(c => !c.pinned);
                     return pinned.concat([{id:"liked",name:Theme.t("music.likedSongs"),kind:"liked",count:library.likedCount}], rest)
-                        .filter(c => c.name.toLowerCase().includes(search.text.toLowerCase()));
+                        .filter(c => (c.name || "").toLowerCase().includes(search.text.toLowerCase()));
                 }
                 ScrollBar.vertical: ScrollBar {}
                 delegate: CollectionRow {
                     required property var modelData
                     width: ListView.view.width
-                    title: modelData.name; cover: modelData.cover || ""; glyph: modelData.kind === "liked" ? "heart" : ""
+                    title: modelData.name; cover: modelData.cover || ""; glyph: modelData.kind === "liked" ? "heart" : "list-music"
                     pinned: !!modelData.pinned
                     subtitle: Theme.t((modelData.count || 0) === 1 ? "common.songs.one" : "common.songs.other", {count: modelData.count || 0})
                     onClicked: actions.addTo(modelData.id, "auto")
@@ -200,13 +209,13 @@ Item {
         id: trashConfirm
         objectName: "bulkTrashDialog"
         parent: Overlay.overlay; anchors.centerIn: parent
-        width: Math.min(actions.shell.width - 40, 460)
+        width: Math.min((actions.shell ? actions.shell.width : 900) - 40, 460)
         title: Theme.t("music.bulk.trashTitle"); standardButtons: Dialog.Cancel
         ColumnLayout {
             width: parent.width; spacing: 14
             Label {
                 text: {
-                    const paths = ({}); actions.pendingRows.forEach(t => paths[t.path] = true);
+                    const paths = ({}); actions.pendingRows.forEach(t => { if (t && t.path) paths[t.path] = true; });
                     const entries = actions.pendingRows.length;
                     const files = Object.keys(paths).length;
                     return Theme.t(entries === 1 ? "common.entries.one" : "common.entries.other", {count: entries}) + " · " + Theme.t(files === 1 ? "common.audioFiles.one" : "common.audioFiles.other", {count: files});
@@ -219,7 +228,7 @@ Item {
                 enabled: !library.trashing
                 onClicked: {
                     const n = actions.pendingRows.length;
-                    if (app.trashTracks(actions.ids())) { trashConfirm.close(); actions.pane.resultMessage = Theme.t(n === 1 ? "music.bulk.movingToTrash.one" : "music.bulk.movingToTrash.other", {count: n}); }
+                    if (app.trashTracks(actions.ids())) { trashConfirm.close(); if (actions.musicPane) actions.musicPane.resultMessage = Theme.t(n === 1 ? "music.bulk.movingToTrash.one" : "music.bulk.movingToTrash.other", {count: n}); }
                 }
             }
         }
@@ -228,7 +237,7 @@ Item {
         id: batchTagsDialog
         objectName: "bulkEditTagsDialog"
         parent: Overlay.overlay; anchors.centerIn: parent
-        width: Math.min(actions.shell.width - 40, 460)
+        width: Math.min((actions.shell ? actions.shell.width : 900) - 40, 460)
         title: Theme.t("music.bulk.editTags")
         standardButtons: Dialog.Save | Dialog.Cancel
         property string coverPath: ""
@@ -258,15 +267,15 @@ Item {
             if (batchTagsDialog.coverPath) tags.cover = batchTagsDialog.coverPath;
             if (!Object.keys(tags).length) return;
             const n = actions.pendingRows.length;
-            if (library.editTagsBatch(actions.ids(), tags))
-                actions.pane.resultMessage = Theme.t(n === 1 ? "music.bulk.updatingTags.one" : "music.bulk.updatingTags.other", {count: n});
+            if (library.editTagsBatch(actions.ids(), tags) && actions.musicPane)
+                actions.musicPane.resultMessage = Theme.t(n === 1 ? "music.bulk.updatingTags.one" : "music.bulk.updatingTags.other", {count: n});
         }
     }
     AppDialog {
         id: cleanTitlesDialog
         objectName: "bulkCleanTitlesDialog"
         parent: Overlay.overlay; anchors.centerIn: parent
-        width: Math.min(actions.shell.width - 40, 520)
+        width: Math.min((actions.shell ? actions.shell.width : 900) - 40, 520)
         title: Theme.t("music.bulk.cleanTitlesTitle")
         standardButtons: Dialog.Cancel
         ColumnLayout {
@@ -278,27 +287,30 @@ Item {
             ScrollView {
                 Layout.fillWidth: true; Layout.preferredHeight: Math.min(220, actions.cleanPreview.length * 42 + 8)
                 clip: true; contentWidth: availableWidth
+                onContentItemChanged: Theme.tuneScroll(this)
+                Component.onCompleted: Theme.tuneScroll(this)
                 ColumnLayout {
                     width: parent.width; spacing: 6
                     Repeater {
                         model: actions.cleanPreview.slice(0, 20)
                         ColumnLayout {
+                            id: cleanRow
                             required property var modelData
                             Layout.fillWidth: true; spacing: 1
-                            Label { text: modelData.before; color: Theme.muted; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
-                            Label { text: "→ " + modelData.after; color: Theme.accent; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
+                            Label { text: cleanRow.modelData.before; color: Theme.muted; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                            Label { text: "→ " + cleanRow.modelData.after; color: Theme.accent; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
                         }
                     }
                 }
             }
             FlatButton {
                 text: Theme.t(actions.cleanPreview.length === 1 ? "music.bulk.cleanButton.one" : "music.bulk.cleanButton.other", {count: actions.cleanPreview.length})
-                glyph: "check"; primary: true; Layout.alignment: Qt.AlignRight
+                glyph: "sparkles"; primary: true; Layout.alignment: Qt.AlignRight
                 onClicked: {
                     cleanTitlesDialog.close();
                     const n = actions.cleanPreview.length;
-                    if (library.cleanTitles(actions.cleanPreview.map(c => c.id)))
-                        actions.pane.resultMessage = Theme.t(n === 1 ? "music.bulk.cleaningTitles.one" : "music.bulk.cleaningTitles.other", {count: n});
+                    if (library.cleanTitles(actions.cleanPreview.map(c => c.id)) && actions.musicPane)
+                        actions.musicPane.resultMessage = Theme.t(n === 1 ? "music.bulk.cleaningTitles.one" : "music.bulk.cleaningTitles.other", {count: n});
                 }
             }
         }
@@ -307,10 +319,12 @@ Item {
         id: failures
         objectName: "bulkFailureDialog"
         parent: Overlay.overlay; anchors.centerIn: parent
-        width: Math.min(actions.shell.width - 40, 520)
+        width: Math.min((actions.shell ? actions.shell.width : 900) - 40, 520)
         title: Theme.t("music.bulk.someChangesFailed"); standardButtons: Dialog.Close
         ScrollView {
-            width: parent.width; height: Math.max(80, Math.min(280, actions.shell.height - 220)); clip: true; contentWidth: availableWidth
+            width: parent.width; height: Math.max(80, Math.min(280, (actions.shell ? actions.shell.height : 700) - 220)); clip: true; contentWidth: availableWidth
+            onContentItemChanged: Theme.tuneScroll(this)
+            Component.onCompleted: Theme.tuneScroll(this)
             Label { width: parent.width; text: actions.failureText; wrapMode: Text.Wrap; color: Theme.text }
         }
     }

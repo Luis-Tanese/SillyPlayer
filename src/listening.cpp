@@ -83,6 +83,7 @@ void Listening::poll() {
 }
 void Listening::observe(const ListeningSample &sample,qint64 monotonicMs,qint64 utcMs) {
   if(closed || track.isEmpty()) return;
+  if(m_privateMode) { previous=sample; lastObservation=monotonicMs; wallBudget=audioBudget=0; return; }
   const double elapsed=monotonicMs-lastObservation;
   const double media=(sample.position-previous.position)*1000;
   const bool continuous=previous.active && sample.active && previous.generation==sample.generation && previous.seek==sample.seek &&
@@ -103,6 +104,7 @@ void Listening::observe(const ListeningSample &sample,qint64 monotonicMs,qint64 
       qualified=true; qualifiedAt=utcMs;
       pendingPlays.append({session,track,qualifiedAt});
       flush(); // count, recent ordering and restart checkpoint commit together
+      emit playQualified(track, qualifiedAt);
     }
     const qint64 minute=qMax(qint64(0),qint64(totalMs))/60000;
     if(minute!=lastSummaryMinute) { lastSummaryMinute=minute; emit summaryChanged(); }

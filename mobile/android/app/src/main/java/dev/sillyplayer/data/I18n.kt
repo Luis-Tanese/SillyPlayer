@@ -1,8 +1,11 @@
 package dev.sillyplayer.data
 
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
+import java.io.File
 import java.util.Locale
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -81,29 +84,105 @@ object I18nCatalog {
             }
         }.getOrDefault(emptyMap())
 
-    fun languages(context: Context): List<LanguageOption> =
+    private fun customLocalesDir(context: Context): File = File(context.filesDir, "locales")
+
+    private fun readMeta(text: String): Pair<String?, String?> =
         runCatching {
-            val raw = context.assets.open("i18n/languages.json").bufferedReader().use { it.readText() }
-            JsonCodec.decodeFromString<List<LanguageOption>>(raw)
-        }.getOrDefault(
-            listOf(
-                LanguageOption("system", "System default", "System default"),
-                LanguageOption("en", "English", "English"),
+            val meta = JsonCodec.parseToJsonElement(text).jsonObject["_meta"]?.jsonObject ?: return@runCatching null to null
+            meta["name"]?.jsonPrimitive?.content to meta["nativeName"]?.jsonPrimitive?.content
+        }.getOrDefault(null to null)
+
+    fun languages(context: Context): List<LanguageOption> {
+        val base =
+            runCatching {
+                val raw = context.assets.open("i18n/languages.json").bufferedReader().use { it.readText() }
+                JsonCodec.decodeFromString<List<LanguageOption>>(raw)
+            }.getOrDefault(
+                listOf(
+                    LanguageOption("system", "System default", "System default"),
+                    LanguageOption("en", "English", "English"),
+                )
             )
-        )
+        val merged = linkedMapOf<String, LanguageOption>()
+        for (opt in base) merged[opt.code.lowercase()] = opt
+        val customDir = customLocalesDir(context)
+        if (customDir.isDirectory) {
+            customDir.listFiles { f -> f.isFile && f.name.endsWith(".json", ignoreCase = true) }
+                ?.sortedBy { it.name.lowercase() }
+                ?.forEach { file ->
+                    val code = normalizeTag(file.nameWithoutExtension).replace(Regex("[^A-Za-z0-9-]"), "")
+                    if (code.isEmpty() || code.equals("system", true) || code.equals("languages", true)) return@forEach
+                    val raw = runCatching { file.readText() }.getOrNull() ?: return@forEach
+                    val (name, nativeName) = readMeta(raw)
+                    if (!merged.containsKey(code.lowercase())) {
+                        val display = name?.takeIf { it.isNotBlank() } ?: code
+                        merged[code.lowercase()] = LanguageOption(code, display, nativeName?.takeIf { it.isNotBlank() } ?: display)
+                    }
+                }
+        }
+        return merged.values.toList()
+    }
+
+    fun importLocale(context: Context, uri: Uri): Result<LanguageOption> = runCatching {
+        val maxBytes = 2 * 1024 * 1024
+        val displayName =
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            } ?: uri.lastPathSegment.orEmpty()
+        val baseName = displayName.substringAfterLast('/').substringBeforeLast('.', displayName)
+        val code = normalizeTag(baseName).replace(Regex("[^A-Za-z0-9-]"), "")
+        require(code.isNotEmpty() && code.length <= 32 && !code.equals("system", true) && !code.equals("languages", true)) {
+            "Name the file after a language code, like fr.json or pt-BR.json"
+        }
+        val bytes =
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16384)
+                var total = 0
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n < 0) break
+                    total += n
+                    require(total <= maxBytes) { "Locale file exceeds 2 MiB limit" }
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            } ?: error("Could not read selected locale file")
+        val text = bytes.toString(Charsets.UTF_8)
+        val entries = parseCatalogJson(text)
+        require(entries.isNotEmpty()) { "Locale file must be a valid JSON object with translation strings" }
+        val dir = customLocalesDir(context).apply { mkdirs() }
+        val target = File(dir, "$code.json")
+        val temp = File(dir, "$code.json.tmp")
+        temp.writeBytes(bytes)
+        if (!temp.renameTo(target)) {
+            target.writeBytes(bytes)
+            temp.delete()
+        }
+        val (name, nativeName) = readMeta(text)
+        val display = name?.takeIf { it.isNotBlank() } ?: code
+        LanguageOption(code, display, nativeName?.takeIf { it.isNotBlank() } ?: display)
+    }
 
     fun load(context: Context, requestedLanguage: String): I18nStrings {
         val langs = languages(context)
         val available = langs.map { it.code }.filter { !it.equals("system", ignoreCase = true) }
         val resolved = resolveLanguageCode(requestedLanguage, Locale.getDefault().toLanguageTag(), available)
-        fun readAsset(code: String): Map<String, String> =
-            runCatching {
-                context.assets.open("i18n/$code.json").bufferedReader().use { parseCatalogJson(it.readText()) }
-            }.getOrDefault(emptyMap())
-        val en = readAsset("en")
-        val target = if (resolved.equals("en", ignoreCase = true)) en else readAsset(resolved)
+        fun readCatalog(code: String): Map<String, String> {
+            val bundled =
+                runCatching {
+                    context.assets.open("i18n/$code.json").bufferedReader().use { parseCatalogJson(it.readText()) }
+                }.getOrDefault(emptyMap())
+            val customFile = File(customLocalesDir(context), "$code.json")
+            val custom =
+                if (customFile.isFile) runCatching { parseCatalogJson(customFile.readText()) }.getOrDefault(emptyMap())
+                else emptyMap()
+            return if (custom.isEmpty()) bundled else bundled + custom
+        }
+        val en = readCatalog("en")
+        val target = if (resolved.equals("en", ignoreCase = true)) en else readCatalog(resolved)
         val base =
-            if ('-' in resolved) readAsset(resolved.substringBefore('-'))
+            if ('-' in resolved) readCatalog(resolved.substringBefore('-'))
             else emptyMap()
         val mergedFallback = if (base.isEmpty()) en else en + base
         return I18nStrings(

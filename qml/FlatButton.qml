@@ -11,13 +11,12 @@ ToolButton {
     property bool outlined: false
     property bool danger: false
     Layout.minimumWidth: navigation ? implicitWidth : 0
-    implicitHeight: navigation ? 40 : 36
-    implicitWidth: Math.max(36, Math.ceil(labelMetrics.advanceWidth) + leftPadding + rightPadding + (glyph ? icon.width + (text ? spacing : 0) : 0))
+    implicitHeight: Theme.controlHeight
+    implicitWidth: Math.max(Theme.controlHeight, Math.ceil(labelMetrics.advanceWidth) + leftPadding + rightPadding + (glyph ? icon.width + (text ? spacing : 0) : 0))
     TextMetrics { id: labelMetrics; text: control.text; font: control.font }
-    leftPadding: text ? 14 : 8
-    rightPadding: text ? 14 : 8
+    leftPadding: text ? 12 : 8
+    rightPadding: text ? 12 : 8
     spacing: 8
-    icon.source: glyph ? "qrc:/assets/icons/" + glyph + ".svg" : ""
     icon.width: 18
     icon.height: 18
     icon.color: primary ? Theme.base : danger ? Theme.danger : checked ? Theme.accent : Theme.text
@@ -56,9 +55,9 @@ ToolButton {
         }
     }
     background: Rectangle {
-        radius: 8
-        border.width: control.outlined && !control.primary ? 1 : 0
-        border.color: control.danger ? Qt.alpha(Theme.danger, 0.45) : control.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.separator
+        radius: Theme.controlRadius
+        border.width: control.visualFocus || control.outlined && !control.primary ? 1 : 0
+        border.color: control.visualFocus ? Theme.accent : control.danger ? Qt.alpha(Theme.danger, 0.45) : control.hovered ? Qt.alpha(Theme.accent, 0.45) : Theme.separator
         color: control.primary
                ? (control.down ? Qt.darker(Theme.accent, 1.12) : Theme.accent)
                : control.down

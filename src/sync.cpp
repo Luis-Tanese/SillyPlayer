@@ -2,6 +2,7 @@
 #include "contenthash.h"
 #include "platformfiles.h"
 #include "third_party/qrcodegen.hpp"
+#include <QBuffer>
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -19,9 +20,18 @@
 #include <QSqlError>
 #include <QJsonDocument>
 #include <QNetworkInterface>
+#include <QNetworkInformation>
+#include <QMessageAuthenticationCode>
+#include <QtEndian>
+#include <QSslCipher>
+#include <QProcess>
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QStandardPaths>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 #include <QSslCertificate>
 #include <QSslKey>
 #include <QSslSocket>
@@ -40,6 +50,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <zlib.h>
 #include <stdexcept>
 
 namespace {
@@ -197,7 +208,7 @@ SyncManager::SyncManager(Store *store, QObject *parent, quint16 port)
       !s->exec("CREATE INDEX IF NOT EXISTS sync_art_hash ON sync_entities(json_extract(payload,'$.artHash')) WHERE payload<>'null'"))
     throw std::runtime_error("Cannot initialize sync lookup indexes");
   // isolate sync file I/O from the global 2-thread pool so UI scans and tag reads never stall
-  syncPool.setMaxThreadCount(qBound(2, QThread::idealThreadCount(), 4));
+  syncPool.setMaxThreadCount(qBound(4, QThread::idealThreadCount(), 8));
   syncPool.setExpiryTimeout(15000);
   stateDir = QFileInfo(s->db().databaseName()).absolutePath() + "/sync";
   QDir().mkpath(stateDir + "/incoming");
@@ -205,6 +216,8 @@ SyncManager::SyncManager(Store *store, QObject *parent, quint16 port)
   certPath = stateDir + "/certificate.pem";
   keyPath = stateDir + "/private-key.pem";
   server.accept = [this](qintptr fd) { accept(fd); };
+  discoveryAllowed = s->setting("syncDiscovery", false).toBool();
+  connect(this, &SyncManager::devicesChanged, this, &SyncManager::refreshPairedKeys);
   statusThrottle.start();
   debounce.setInterval(1200);
   debounce.setSingleShot(true);
@@ -216,6 +229,9 @@ SyncManager::SyncManager(Store *store, QObject *parent, quint16 port)
   transferIdleTimer.setInterval(5000);
   transferIdleTimer.setSingleShot(true);
   connect(&transferIdleTimer, &QTimer::timeout, this, &SyncManager::finishTransferActivity);
+  // keep LAN listeners updated on packaged builds where QNetworkInformation plugins are absent
+  addressRefreshTimer.setInterval(60000);
+  connect(&addressRefreshTimer, &QTimer::timeout, this, &SyncManager::refreshAddresses);
   // start expiry timer only while a pairing link is active instead of waking every 5s while idle
   expiry.setInterval(5000);
   connect(&expiry, &QTimer::timeout, this, [this] {
@@ -282,30 +298,79 @@ void SyncManager::cleanupStaleIncoming() {
       QFile::remove(path);
   }
 }
+static QHostAddress normalizeAddress(const QHostAddress &address) {
+  // unwrap ipv4-mapped ipv6 loopback and LAN addrs so dual-stack sockets never trip subnet checks
+  bool ok = false;
+  const quint32 v4 = address.toIPv4Address(&ok);
+  return ok ? QHostAddress(v4) : address;
+}
+static bool privateAddress(const QHostAddress &address) {
+  const QHostAddress norm = normalizeAddress(address);
+  if (norm.protocol() != QAbstractSocket::IPv4Protocol) return false;
+  const quint32 ip = norm.toIPv4Address();
+  return (ip >> 24) == 10 || (ip >> 20) == 0xac1 || (ip >> 16) == 0xc0a8 || norm.isLinkLocal();
+}
+
+bool SyncManager::localPeer(const QHostAddress &peer, const QHostAddress &local) const {
+  const QHostAddress normPeer = normalizeAddress(peer);
+  const QHostAddress normLocal = normalizeAddress(local);
+  if (normPeer.isLoopback()) return normLocal.isNull() || normLocal.isLoopback();
+  if (!privateAddress(normPeer)) return false;
+  for (auto it = prefixes.cbegin(); it != prefixes.cend(); ++it) {
+    const QHostAddress address(it.key());
+    if ((normLocal.isNull() || normLocal == address) && normPeer.isInSubnet(address, it.value())) return true;
+  }
+  return false;
+}
+
+void SyncManager::closeListeners() {
+  server.close();
+  loopback6Server.close();
+  qDeleteAll(lanServers);
+  lanServers.clear();
+  prefixes.clear();
+  pairedKeys.clear();
+  cachedAddresses.clear();
+  emit addressesChanged();
+}
+
 void SyncManager::refreshAddresses() {
+  if (!enabled()) return;
   QStringList result;
-  for (auto address : QNetworkInterface::allAddresses())
-    if (address.protocol() == QAbstractSocket::IPv4Protocol &&
-        !address.isLoopback())
-      result << address.toString();
-  if (result.isEmpty())
-    result << "127.0.0.1";
+  prefixes.clear();
+  for (const auto &iface : QNetworkInterface::allInterfaces()) {
+    if (!iface.flags().testFlag(QNetworkInterface::IsUp)) continue;
+    for (const auto &entry : iface.addressEntries()) {
+      const auto ip = entry.ip();
+      if (!privateAddress(ip) || entry.prefixLength() <= 0) continue;
+      const auto address = ip.toString();
+      if (!lanServers.contains(address)) {
+        auto listener = new SyncServer(this);
+        listener->accept = server.accept;
+        if (!listener->listen(ip, server.serverPort())) {
+          if (lanServers.isEmpty()) emit error(listener->errorString());
+          delete listener;
+          continue;
+        }
+        lanServers.insert(address, listener);
+      }
+      prefixes.insert(address, entry.prefixLength());
+      result << address;
+    }
+  }
+  for (const auto &address : lanServers.keys())
+    if (!prefixes.contains(address)) delete lanServers.take(address);
+  // poll faster while waiting for wifi to come up at startup then drop to once per minute
+  const int nextInterval = lanServers.isEmpty() ? 10000 : 60000;
+  if (addressRefreshTimer.interval() != nextInterval) addressRefreshTimer.setInterval(nextInterval);
+  // always keep loopback at the end so users on isolated wifi can still pair over USB
+  if (!result.contains("127.0.0.1")) result << "127.0.0.1";
   if (result != cachedAddresses) {
     cachedAddresses = result;
     emit addressesChanged();
   }
 }
-QStringList SyncManager::addresses() const {
-  if (cachedAddresses.isEmpty()) {
-    for (auto address : QNetworkInterface::allAddresses())
-      if (address.protocol() == QAbstractSocket::IPv4Protocol &&
-          !address.isLoopback())
-        cachedAddresses << address.toString();
-    if (cachedAddresses.isEmpty())
-      cachedAddresses << "127.0.0.1";
-  }
-  return cachedAddresses;
-}
+QStringList SyncManager::addresses() const { return cachedAddresses; }
 void SyncManager::emitStatus(bool force) {
   if (!force && statusThrottle.isValid() && statusThrottle.elapsed() < 250)
     return;
@@ -463,6 +528,21 @@ void SyncManager::initializeTls() {
   tls.setLocalCertificate(certificate);
   tls.setPrivateKey(privateKey);
   tls.setProtocol(QSsl::TlsV1_2OrLater);
+  QList<QSslCipher> suites;
+  for (const auto &cipher : QSslConfiguration::supportedCiphers()) {
+    const auto name = cipher.name();
+    if (name == "TLS_AES_128_GCM_SHA256" || name == "TLS_AES_256_GCM_SHA384" ||
+        name == "TLS_CHACHA20_POLY1305_SHA256" || name == "ECDHE-ECDSA-AES128-GCM-SHA256" ||
+        name == "ECDHE-ECDSA-AES256-GCM-SHA384" || name == "ECDHE-ECDSA-CHACHA20-POLY1305")
+      suites << cipher;
+  }
+  // windows schannel hands back a placeholder cipher list and negotiates OS TLS suites itself
+  const bool schannelBackend =
+      QSslSocket::activeBackend().compare(QLatin1String("schannel"), Qt::CaseInsensitive) == 0;
+  if (!suites.isEmpty())
+    tls.setCiphers(suites);
+  else if (!schannelBackend)
+    throw std::runtime_error("No supported sync cipher");
   tls.setPeerVerifyMode(QSslSocket::VerifyNone);
   fingerprint = QString::fromLatin1(
       certificate.digest(QCryptographicHash::Sha256).toHex());
@@ -474,12 +554,20 @@ void SyncManager::setEnabled(bool value) {
     try {
       prepareStop = std::make_shared<std::atomic_bool>(false);
       initializeTls();
-      if (!server.listen(QHostAddress::AnyIPv4, listenPort))
+      if (!server.listen(QHostAddress::LocalHost, listenPort))
         throw std::runtime_error(server.errorString().toStdString());
+      // best-effort ::1 mirror in case adb reverse resolves localhost to ipv6 on windows or linux
+      loopback6Server.accept = server.accept;
+      loopback6Server.listen(QHostAddress::LocalHostIPv6, server.serverPort());
+      refreshPairedKeys();
+      if (QNetworkInformation::loadDefaultBackend())
+        connect(QNetworkInformation::instance(), &QNetworkInformation::reachabilityChanged,
+                this, &SyncManager::refreshAddresses, Qt::UniqueConnection);
       refreshAddresses();
-      startDiscovery();
+      addressRefreshTimer.start();
+      if (discoveryAllowed) startDiscovery();
       // avoid hashing the entire library on toggle so selective sync stays instant
-      message = "Ready to pair / sync";
+      message = "Ready to sync";
     } catch (const std::exception &e) {
       message = QString::fromUtf8(e.what());
       emit error(message);
@@ -489,13 +577,14 @@ void SyncManager::setEnabled(bool value) {
     debounce.stop();
     appliedTimer.stop();
     transferIdleTimer.stop();
+    addressRefreshTimer.stop();
     pendingApplied = false;
     transferring = false;
     transferFiles = 0;
     progressValue = -1;
     prepareTotal = 0;
     stopDiscovery();
-    server.close();
+    closeListeners();
     for (auto socket : QSet<QSslSocket *>(sockets))
       socket->disconnectFromHost();
     pairToken.clear();
@@ -534,13 +623,14 @@ void SyncManager::pair(const QString &address, const QString &replacement) {
   query.addQueryItem("token", pairToken);
   url.setQuery(query);
   link = url.toString(QUrl::FullyEncoded);
+  // medium ECC plus a chunky 5-module white border so phone cameras stop fighting monitor moire
   const auto code = qrcodegen::QrCode::encodeText(link.toUtf8().constData(),
-                                                  qrcodegen::QrCode::Ecc::LOW);
+                                                  qrcodegen::QrCode::Ecc::MEDIUM);
   QString svg =
       QString(
-          "<svg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -4 %1 %1'><path "
-          "fill='white' d='M-4-4h%1v%1H-4z'/><path fill='black' d='")
-          .arg(code.getSize() + 8);
+          "<svg xmlns='http://www.w3.org/2000/svg' shape-rendering='crispEdges' viewBox='-5 -5 %1 %1'><path "
+          "fill='#ffffff' d='M-5-5h%1v%1H-5z'/><path fill='#000000' d='")
+          .arg(code.getSize() + 10);
   for (int y = 0; y < code.getSize(); ++y)
     for (int x = 0; x < code.getSize(); ++x)
       if (code.getModule(x, y))
@@ -556,6 +646,15 @@ void SyncManager::revoke(const QString &id) {
   s->exec("DELETE FROM sync_peers WHERE id=?", {id});
   s->exec("DELETE FROM sync_conflicts WHERE peer=?", {id});
   lastSeenWritten.remove(id);
+  // kick revoked devices out the door right away and sweep their half-finished uploads
+  refreshPairedKeys();
+  for (auto socket : QSet<QSslSocket *>(sockets)) {
+    if (socket && socket->property("peerId").toString() == id)
+      socket->abort();
+  }
+  QDir incoming(stateDir + "/incoming");
+  for (const auto &entry : incoming.entryList({id + "-*.part"}, QDir::Files))
+    incoming.remove(entry);
   emit devicesChanged();
   emit conflictsChanged();
   emit changed();
@@ -1852,8 +1951,200 @@ void SyncManager::startResolutions(const QVariantList &snapshots, bool usePhone,
   });
   timer->start(0);
 }
+QByteArray SyncManager::gzipCompress(const QByteArray &data) {
+  if (data.isEmpty()) return {};
+  z_stream zs{};
+  if (deflateInit2(&zs, 4, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) return {};
+  zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(data.constData()));
+  zs.avail_in = static_cast<uInt>(data.size());
+  QByteArray out(static_cast<qsizetype>(deflateBound(&zs, static_cast<uLong>(data.size()))) + 32, Qt::Uninitialized);
+  zs.next_out = reinterpret_cast<Bytef *>(out.data());
+  zs.avail_out = static_cast<uInt>(out.size());
+  const int rc = deflate(&zs, Z_FINISH);
+  const auto total = static_cast<qsizetype>(zs.total_out);
+  deflateEnd(&zs);
+  if (rc != Z_STREAM_END) return {};
+  out.resize(total);
+  return out;
+}
+
+bool SyncManager::gzipDecompress(const QByteArray &data, QByteArray *out, int maxBytes) {
+  if (!out) return false;
+  out->clear();
+  if (data.isEmpty()) return true;
+  z_stream zs{};
+  if (inflateInit2(&zs, 15 + 32) != Z_OK) return false;
+  zs.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(data.constData()));
+  zs.avail_in = static_cast<uInt>(data.size());
+  char chunk[16384];
+  int rc = Z_OK;
+  while (rc == Z_OK) {
+    zs.next_out = reinterpret_cast<Bytef *>(chunk);
+    zs.avail_out = sizeof(chunk);
+    rc = inflate(&zs, Z_NO_FLUSH);
+    const qsizetype produced = static_cast<qsizetype>(sizeof(chunk) - zs.avail_out);
+    if ((rc != Z_OK && rc != Z_STREAM_END) || out->size() + produced > maxBytes) {
+      inflateEnd(&zs);
+      out->clear();
+      return false;
+    }
+    out->append(chunk, produced);
+  }
+  inflateEnd(&zs);
+  return rc == Z_STREAM_END;
+}
+
+static QString findAdbExecutable() {
+  const QString fromPath = QStandardPaths::findExecutable("adb");
+  if (!fromPath.isEmpty()) return fromPath;
+#ifdef Q_OS_WIN
+  const QString bin = QStringLiteral("adb.exe");
+#else
+  const QString bin = QStringLiteral("adb");
+#endif
+  QStringList candidates;
+  const QString appDir = QCoreApplication::applicationDirPath();
+  candidates << appDir + "/" + bin << appDir + "/platform-tools/" + bin;
+  for (const char *env : {"ANDROID_HOME", "ANDROID_SDK_ROOT"}) {
+    const QString root = qEnvironmentVariable(env).trimmed();
+    if (!root.isEmpty()) candidates << root + "/platform-tools/" + bin;
+  }
+  const QString home = QDir::homePath();
+#ifdef Q_OS_WIN
+  const QString localAppData = qEnvironmentVariable("LOCALAPPDATA").trimmed();
+  if (!localAppData.isEmpty()) candidates << localAppData + "/Android/Sdk/platform-tools/" + bin;
+  candidates << home + "/AppData/Local/Android/Sdk/platform-tools/" + bin
+             << home + "/platform-tools/" + bin
+             << home + "/scoop/shims/" + bin
+             << QStringLiteral("C:/platform-tools/adb.exe")
+             << QStringLiteral("C:/Android/platform-tools/adb.exe")
+             << QStringLiteral("C:/Android/Sdk/platform-tools/adb.exe");
+  const QString programData = qEnvironmentVariable("ProgramData").trimmed();
+  if (!programData.isEmpty()) candidates << programData + "/chocolatey/bin/" + bin;
+#else
+  candidates << home + "/Android/Sdk/platform-tools/" + bin
+             << home + "/platform-tools/" + bin
+             << QStringLiteral("/usr/bin/adb")
+             << QStringLiteral("/usr/local/bin/adb")
+             << QStringLiteral("/opt/android-sdk/platform-tools/adb")
+             << QStringLiteral("/usr/lib/android-sdk/platform-tools/adb");
+#endif
+  for (const QString &candidate : candidates) {
+    const QFileInfo fi(candidate);
+#ifdef Q_OS_WIN
+    if (fi.exists() && fi.isFile()) return fi.absoluteFilePath();
+#else
+    if (fi.exists() && fi.isFile() && fi.isExecutable()) return fi.absoluteFilePath();
+#endif
+  }
+  return {};
+}
+
+static bool runAdbCommand(const QString &adbPath, const QStringList &args, int timeoutMs,
+                          QString *stdoutOut, QString *stderrOut, bool *timedOut = nullptr) {
+  QProcess proc;
+#ifdef Q_OS_WIN
+  // hide the cmd flash without a kill-on-close job object so we dont spawn the adb daemon and immediately murder it
+  proc.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) {
+    a->flags |= CREATE_NO_WINDOW;
+  });
+#endif
+  proc.start(adbPath, args);
+  if (!proc.waitForStarted(2000)) {
+    if (stderrOut) *stderrOut = proc.errorString();
+    return false;
+  }
+  if (!proc.waitForFinished(timeoutMs)) {
+    proc.kill();
+    proc.waitForFinished(500);
+    if (timedOut) *timedOut = true;
+    return false;
+  }
+  if (stdoutOut) *stdoutOut = QString::fromUtf8(proc.readAllStandardOutput());
+  if (stderrOut) *stderrOut = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+  return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
+}
+
+QVariantMap SyncManager::parseAdbDevices(const QString &output) {
+  QStringList ready;
+  int unauthorized = 0, offline = 0, noPermissions = 0;
+  bool seenHeader = false;
+  const QStringList lines = output.split('\n');
+  for (const QString &raw : lines) {
+    const QString line = raw.trimmed();
+    if (line.isEmpty() || line.startsWith('*')) continue;
+    if (line.startsWith(QLatin1String("List of devices"), Qt::CaseInsensitive)) {
+      seenHeader = true;
+      continue;
+    }
+    if (!seenHeader) continue;
+    const QStringList parts = line.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+    if (parts.size() < 2) continue;
+    const QString &serial = parts[0];
+    const QString &state = parts[1];
+    if (state == QLatin1String("device")) ready << serial;
+    else if (state == QLatin1String("unauthorized")) ++unauthorized;
+    else if (state == QLatin1String("offline")) ++offline;
+    else if (state == QLatin1String("no")) ++noPermissions;
+  }
+  return {{"ready", ready}, {"unauthorized", unauthorized}, {"offline", offline}, {"noPermissions", noPermissions}};
+}
+
+QVariantMap SyncManager::enableUsbSync() {
+  if (!server.isListening()) setEnabled(true);
+  if (!server.isListening()) return {{"ok", false}, {"message", "Could not start desktop sync server"}};
+  refreshAddresses();
+  const quint16 activePort = server.serverPort() ? server.serverPort() : listenPort;
+  const QString adbPath = findAdbExecutable();
+  if (adbPath.isEmpty())
+    return {{"ok", false},
+            {"message", "adb not found — install Android Platform Tools for USB debugging sync, or turn on USB tethering on your phone"}};
+  QString devicesOut, devicesErr;
+  bool devicesTimeout = false;
+  if (!runAdbCommand(adbPath, {"devices"}, 8000, &devicesOut, &devicesErr, &devicesTimeout)) {
+    if (devicesTimeout) return {{"ok", false}, {"message", "adb timed out while checking USB devices"}};
+    return {{"ok", false}, {"message", devicesErr.isEmpty() ? "Could not query USB devices via adb" : devicesErr}};
+  }
+  const QVariantMap parsed = parseAdbDevices(devicesOut);
+  const QStringList ready = parsed.value("ready").toStringList();
+  const int unauthorized = parsed.value("unauthorized").toInt();
+  const int offline = parsed.value("offline").toInt();
+  const int noPermissions = parsed.value("noPermissions").toInt();
+  if (ready.isEmpty()) {
+    if (unauthorized > 0)
+      return {{"ok", false}, {"message", "Phone connected, but USB debugging isn't allowed yet — unlock your phone and tap Allow"}};
+    if (noPermissions > 0)
+      return {{"ok", false}, {"message", "USB phone detected without permission — install android-udev rules or reconnect the cable"}};
+    if (offline > 0)
+      return {{"ok", false}, {"message", "Phone appears offline over USB — unplug and replug the cable, then try again"}};
+    return {{"ok", false}, {"message", "No Android phone detected over USB — enable USB debugging on your phone or use USB tethering"}};
+  }
+  const QString portSpec = QString("tcp:%1").arg(activePort);
+  int okCount = 0;
+  QString lastErr;
+  // reverse per serial so having an emulator or second phone plugged in never blows up with more-than-one-device
+  for (const QString &serial : ready) {
+    QString revOut, revErr;
+    bool revTimeout = false;
+    if (runAdbCommand(adbPath, {"-s", serial, "reverse", portSpec, portSpec}, 5000, &revOut, &revErr, &revTimeout)) {
+      ++okCount;
+    } else if (revTimeout) {
+      lastErr = "adb reverse timed out";
+    } else if (!revErr.isEmpty()) {
+      lastErr = revErr;
+    }
+  }
+  if (okCount == 0)
+    return {{"ok", false}, {"message", lastErr.isEmpty() ? "Could not create USB sync tunnel" : lastErr}};
+  if (okCount > 1)
+    return {{"ok", true}, {"message", QString("USB sync ready on %1 devices (port %2) — tap Sync on your phone").arg(okCount).arg(activePort)}};
+  if (unauthorized > 0)
+    return {{"ok", true}, {"message", QString("USB sync ready (port %1) — tap Sync on your phone (another USB device still needs Allow USB Debugging)").arg(activePort)}};
+  return {{"ok", true}, {"message", QString("USB sync ready (port %1) — tap Sync on your phone").arg(activePort)}};
+}
+
 void SyncManager::accept(qintptr descriptor) {
-  if (sockets.size() >= 32) {
+  if (sockets.size() >= 64) {
     QTcpSocket rejected;
     rejected.setSocketDescriptor(descriptor);
     rejected.abort();
@@ -1864,7 +2155,14 @@ void SyncManager::accept(qintptr descriptor) {
     socket->deleteLater();
     return;
   }
+  if (!enabled() || !localPeer(socket->peerAddress(), socket->localAddress())) {
+    socket->abort();
+    socket->deleteLater();
+    return;
+  }
   sockets.insert(socket);
+  socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
+  socket->setSocketOption(QAbstractSocket::KeepAliveOption, 1);
   socket->setSslConfiguration(tls);
   socket->setReadBufferSize(9 * 1024 * 1024);
   // reap idle connections without cutting off long active transfers
@@ -1884,7 +2182,7 @@ void SyncManager::accept(qintptr descriptor) {
   socket->startServerEncryption();
 }
 void SyncManager::processRequest(QSslSocket *socket) {
-  if (!socket || socket->property("handled").toBool())
+  if (!enabled() || !socket || socket->property("handled").toBool())
     return;
   auto timeout = socket->findChild<QTimer *>("idleTimeout");
   if (timeout)
@@ -1901,7 +2199,7 @@ void SyncManager::processRequest(QSslSocket *socket) {
     return;
   }
   const int end = buffer.indexOf("\r\n\r\n");
-  if (end < 0) {
+  if (end < 0 || end > 32768) {
     if (buffer.size() > 32768) {
       socket->setProperty("keepAlive", false);
       rawReply(socket, 400, "{}");
@@ -1938,6 +2236,12 @@ void SyncManager::processRequest(QSslSocket *socket) {
     rawReply(socket, 400, "{}");
     return;
   }
+  const auto encoding = headers.value("content-encoding").trimmed().toLower();
+  if (!encoding.isEmpty() && encoding != "identity" && encoding != "gzip") {
+    socket->setProperty("keepAlive", false);
+    rawReply(socket, 415, "{\"error\":\"Unsupported content encoding\"}");
+    return;
+  }
   bool lengthOk = true;
   const auto length =
       headers.value("content-length", "0").toLongLong(&lengthOk);
@@ -1946,23 +2250,48 @@ void SyncManager::processRequest(QSslSocket *socket) {
     rawReply(socket, 413, "{}");
     return;
   }
+  const bool pairing = first[1] == "/sync/v1/pair" && first[0] == "POST";
+  // check the peer in constant time before accepting a large upload or inflating compressed metadata
+  const auto authorization = headers.value("authorization");
+  QString peer;
+  if (!pairing && authorization.startsWith("Bearer ") && authorization.size() > 7)
+    peer = matchPeerToken(QCryptographicHash::hash(authorization.mid(7).toUtf8(), QCryptographicHash::Sha256));
+  if (pairing ? (pairToken.isEmpty() || length > 4096) : peer.isEmpty()) {
+    socket->setProperty("keepAlive", false);
+    if (!pairing) {
+      const auto now = QDateTime::currentMSecsSinceEpoch();
+      if (authAttempts.size() > 64)
+        authAttempts.removeIf([now](auto it) { return now - it.value().first > 120000; });
+      auto &attempt = authAttempts[socket->peerAddress().toString()];
+      if (now - attempt.first > 60000) attempt = {now, 0};
+      if (++attempt.second > 30) {
+        reply(socket, 429, {{"error", "Too many authentication attempts"}});
+        return;
+      }
+    }
+    reply(socket, 401, {{"error", pairing ? "Pairing expired or invalid" : "Device is not paired"}});
+    return;
+  }
+  if (!peer.isEmpty()) socket->setProperty("peerId", peer);
   const qsizetype totalSize = end + 4 + length;
   if (buffer.size() < totalSize) {
     socket->setProperty("request", buffer);
     return;
   }
-  const auto body = buffer.mid(end + 4, length);
+  QByteArray body = buffer.mid(end + 4, length);
   const auto remainder = buffer.mid(totalSize);
   const int count = socket->property("keepAliveCount").toInt();
   const bool wantKeepAlive =
-      headers.value("connection").toLower() != "close" && count < 400;
+      headers.value("connection").toLower() != "close" && count < 4000;
   socket->setProperty("keepAlive", wantKeepAlive);
+  socket->setProperty("acceptGzip",
+                      headers.value("accept-encoding").contains("gzip", Qt::CaseInsensitive));
   socket->setProperty("handled", true);
   socket->setProperty("request", remainder.isEmpty() ? QVariant() : QVariant(remainder));
   if (timeout)
     timeout->stop();
   route(socket, QString::fromLatin1(first[0]), QString::fromLatin1(first[1]),
-        headers, body);
+        headers, body, peer);
 }
 void SyncManager::finishReply(QSslSocket *socket, bool keep) {
   if (!socket || socket->state() == QAbstractSocket::UnconnectedState)
@@ -1993,69 +2322,118 @@ void SyncManager::rawReply(QSslSocket *socket, int code, const QByteArray &body,
   const bool keep = socket->property("keepAlive").toBool() && code != 400 &&
                     code != 413 && !closing;
   socket->setProperty("handled", true);
+  QByteArray payload = body;
+  QByteArray extraHeaders = headers;
+  // gzip JSON metadata replies when supported so slow wifi links cut metadata payloads by ~85-90%
+  if (socket->property("acceptGzip").toBool() &&
+      type.startsWith("application/json") && payload.size() >= 512) {
+    const QByteArray compressed = gzipCompress(payload);
+    if (!compressed.isEmpty() && compressed.size() < payload.size()) {
+      payload = compressed;
+      extraHeaders.append("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n");
+    }
+  }
   const auto reason = code >= 200 && code < 300 ? "OK"
                       : code == 503             ? "Service Unavailable"
+                      : code == 429             ? "Too Many Requests"
+                      : code == 415             ? "Unsupported Media Type"
+                      : code == 413             ? "Payload Too Large"
                       : code == 401             ? "Unauthorized"
                       : code == 404             ? "Not Found"
                       : code == 409             ? "Conflict"
                                                 : "Bad Request";
   const QByteArray connectionHeader =
-      keep ? "Connection: keep-alive\r\nKeep-Alive: timeout=45, max=400\r\n"
+      keep ? "Connection: keep-alive\r\nKeep-Alive: timeout=60, max=4000\r\n"
            : "Connection: close\r\n";
   const QByteArray head =
       "HTTP/1.1 " + QByteArray::number(code) + " " + reason +
       "\r\nContent-Type: " + type +
-      "\r\nContent-Length: " + QByteArray::number(body.size()) +
-      "\r\n" + connectionHeader + headers + "\r\n";
-  if (body.size() <= 128 * 1024) {
+      "\r\nContent-Length: " + QByteArray::number(payload.size()) +
+      "\r\nX-Sync-Caps: gzip,stream,usb\r\n" + connectionHeader + extraHeaders + "\r\n";
+  if (payload.size() <= 128 * 1024) {
     socket->write(head);
-    if (!body.isEmpty()) socket->write(body);
+    if (!payload.isEmpty()) socket->write(payload);
     finishReply(socket, keep);
     return;
   }
-  // stream large blob payloads in bounded slices so TLS encryption never blocks QML painting
-  struct StreamState {
-    QByteArray data;
-    qsizetype offset = 0;
-    bool keep = false;
-    bool finished = false;
+  auto buf = std::make_shared<QBuffer>();
+  buf->setData(payload);
+  buf->open(QIODevice::ReadOnly);
+  pumpStream(socket, head, std::move(buf), payload.size(), keep);
+}
+
+void SyncManager::pumpStream(QSslSocket *socket, const QByteArray &head,
+                             std::shared_ptr<QIODevice> source, qint64 remaining,
+                             bool keep, std::function<bool(bool)> onFinish) {
+  // stream in 256 KiB slices with a 1 MiB TLS pipe so wifi/usb stay saturated without blocking QML painting
+  struct State {
+    std::shared_ptr<QIODevice> src;
+    qint64 remaining = 0;
+    bool keep = false, done = false;
+    QMetaObject::Connection c1, c2, c3;
   };
-  auto stream = std::make_shared<StreamState>();
-  stream->data = body;
-  stream->keep = keep;
+  auto st = std::make_shared<State>();
+  st->src = std::move(source);
+  st->remaining = remaining;
+  st->keep = keep;
   QPointer<QSslSocket> conn(socket);
-  auto conn1 = std::make_shared<QMetaObject::Connection>();
-  auto conn2 = std::make_shared<QMetaObject::Connection>();
-  auto pump = [this, conn, stream, conn1, conn2]() {
-    if (stream->finished) return;
-    if (!conn || conn->state() != QAbstractSocket::ConnectedState || closing) {
-      stream->finished = true;
-      QObject::disconnect(*conn1);
-      QObject::disconnect(*conn2);
+  auto finish = [this, conn, st, onFinish](bool completed) {
+    if (st->done) return;
+    st->done = true;
+    QObject::disconnect(st->c1);
+    QObject::disconnect(st->c2);
+    QObject::disconnect(st->c3);
+    if (st->src) st->src->close();
+    const bool ok = onFinish ? onFinish(completed) : completed;
+    if (conn) {
       blobSockets.remove(conn.data());
-      return;
-    }
-    if (auto timeout = conn->findChild<QTimer *>("idleTimeout"))
-      timeout->start(45000);
-    while (stream->offset < stream->data.size() &&
-           (conn->bytesToWrite() + conn->encryptedBytesToWrite()) < 256 * 1024) {
-      const qsizetype n = qMin<qsizetype>(128 * 1024, stream->data.size() - stream->offset);
-      const qint64 written = conn->write(stream->data.constData() + stream->offset, n);
-      if (written <= 0) break;
-      stream->offset += written;
-    }
-    if (stream->offset >= stream->data.size()) {
-      stream->finished = true;
-      QObject::disconnect(*conn1);
-      QObject::disconnect(*conn2);
-      stream->data.clear();
-      finishReply(conn, stream->keep);
+      if (ok) finishReply(conn, st->keep);
+      else if (conn->state() == QAbstractSocket::ConnectedState) conn->abort();
     }
   };
-  *conn1 = connect(socket, &QIODevice::bytesWritten, this, [pump](qint64) { pump(); });
-  *conn2 = connect(socket, &QSslSocket::encryptedBytesWritten, this, [pump](qint64) { pump(); });
+  auto pump = [this, conn, st, finish]() {
+    if (st->done) return;
+    if (!conn || conn->state() != QAbstractSocket::ConnectedState || closing) { finish(false); return; }
+    if (auto *t = conn->findChild<QTimer *>("idleTimeout")) t->start(60000);
+    while (st->remaining > 0 && (conn->bytesToWrite() + conn->encryptedBytesToWrite()) < 1024 * 1024) {
+      const QByteArray chunk = st->src->read(qMin<qint64>(256 * 1024, st->remaining));
+      if (chunk.isEmpty() || conn->write(chunk) != chunk.size()) { finish(false); return; }
+      st->remaining -= chunk.size();
+    }
+    if (st->remaining <= 0) finish(true);
+  };
+  st->c1 = connect(socket, &QIODevice::bytesWritten, this, [pump](qint64) { pump(); });
+  st->c2 = connect(socket, &QSslSocket::encryptedBytesWritten, this, [pump](qint64) { pump(); });
+  st->c3 = connect(socket, &QSslSocket::disconnected, this, [finish] { finish(false); });
   socket->write(head);
   pump();
+}
+
+void SyncManager::streamFileReply(QSslSocket *socket, const QString &path,
+                                  qint64 offset, qint64 totalSize,
+                                  qint64 expectedMtime) {
+  if (!socket || socket->state() != QAbstractSocket::ConnectedState || closing) return;
+  auto file = std::make_shared<QFile>(path);
+  if (!file->open(QIODevice::ReadOnly) || !file->seek(offset)) { reply(socket, 404, {{"error", "Cannot open content"}}); return; }
+  const qint64 remaining = totalSize - offset;
+  if (remaining <= 0) { reply(socket, 416, {{"error", "Range exceeds file"}, {"size", totalSize}}); return; }
+  const bool keep = socket->property("keepAlive").toBool() && !closing;
+  socket->setProperty("handled", true);
+  blobSockets.insert(socket);
+  ++activeBlobReads;
+  noteTransferActivity({}, offset == 0);
+  const QByteArray head =
+      "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+      QByteArray::number(remaining) + "\r\nContent-Range: bytes " + QByteArray::number(offset) + "-" +
+      QByteArray::number(totalSize - 1) + "/" + QByteArray::number(totalSize) +
+      "\r\nX-Sync-Caps: gzip,stream,usb\r\n" +
+      (keep ? "Connection: keep-alive\r\nKeep-Alive: timeout=60, max=4000\r\n\r\n" : "Connection: close\r\n\r\n");
+  pumpStream(socket, head, std::move(file), remaining, keep, [this, path, totalSize, expectedMtime](bool completed) {
+    --activeBlobReads;
+    if (!completed) return false;
+    const QFileInfo after(path);
+    return after.size() == totalSize && after.lastModified().toMSecsSinceEpoch() == expectedMtime;
+  });
 }
 void SyncManager::reply(QSslSocket *socket, int status,
                         const QVariantMap &value) {
@@ -2064,12 +2442,14 @@ void SyncManager::reply(QSslSocket *socket, int status,
 void SyncManager::route(QSslSocket *socket, const QString &method,
                         const QString &target,
                         const QMap<QString, QString> &headers,
-                        const QByteArray &body) {
+                        QByteArray body, const QString &peer) {
   const QUrl url("https://localhost" + target);
   const auto path = url.path();
-  if (path == "/sync/v1/pair" && method == "POST") {
-    auto &attempt = pairingAttempts[socket->peerAddress().toString()];
+  if (peer.isEmpty()) {
     const auto now = QDateTime::currentMSecsSinceEpoch();
+    if (pairingAttempts.size() > 64)
+      pairingAttempts.removeIf([now](auto it) { return now - it.value().first > 120000; });
+    auto &attempt = pairingAttempts[socket->peerAddress().toString()];
     if (now - attempt.first > 60000)
       attempt = {now, 0};
     if (++attempt.second > 10) {
@@ -2134,6 +2514,8 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
     pairUntil = 0;
     link.clear();
     qr.clear();
+    // populate pairedKeys before replying so an immediate keep-alive request never hits 401
+    refreshPairedKeys();
     reply(socket, 200,
           {{"deviceId", s->setting("libraryIdentity")},
            {"name", QHostInfo::localHostName()},
@@ -2145,21 +2527,25 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
     emit changed();
     return;
   }
-  const auto authorization = headers.value("authorization");
-  const auto credential =
-      authorization.startsWith("Bearer ") ? authorization.mid(7) : QString();
-  const auto peer = s->rows("SELECT id FROM sync_peers WHERE token=?",
-                            {hashToken(credential)})
-                        .value(0)
-                        .toMap()["id"]
-                        .toString();
-  if (credential.isEmpty() || peer.isEmpty()) {
-    reply(socket, 401, {{"error", "Device is not paired"}});
-    return;
+  if (headers.value("content-encoding").toLower() == "gzip" && !body.isEmpty()) {
+    QByteArray inflated;
+    if (!gzipDecompress(body, &inflated, 16 * 1024 * 1024)) {
+      socket->setProperty("keepAlive", false);
+      rawReply(socket, 400, "{\"error\":\"Invalid gzip request body\"}");
+      return;
+    }
+    body = std::move(inflated);
   }
   touchPeerLastSeen(peer);
   if (maintenance() && (method == "POST" || method == "PUT")) {
     reply(socket, 503, {{"error", "Library maintenance is in progress"}, {"retry", true}}); return;
+  }
+  if (path == "/sync/v1/ping" && method == "GET") {
+    reply(socket, 200,
+          {{"ok", true},
+           {"port", int(server.serverPort())},
+           {"caps", QVariantList{"gzip", "stream", "usb"}}});
+    return;
   }
   if (path == "/sync/v1/catalog" && method == "GET") {
     reply(socket, 200, catalog());
@@ -2422,12 +2808,16 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
         reply(socket, 416, {{"error", "Range exceeds file"}, {"size", fi.size()}});
         return;
       }
-      if (activeBlobReads >= 4 || blobSockets.size() >= 4) {
+      if (activeBlobReads >= 8 || blobSockets.size() >= 8) {
         reply(socket, 503, {{"error", "Desktop transfers are busy"}, {"retry", true}});
         return;
       }
-      // slow disks must not block the Qt event loop
-      // bound both file reads and replies waiting for a slow peer, rather than buffering a library in RAM
+      if (headers.value("x-stream-blob") == "1") {
+        streamFileReply(socket, fi.filePath(), offset, fi.size(),
+                        blob["mtime"].toLongLong());
+        return;
+      }
+      // legacy clients without X-Stream-Blob keep 2 MiB range replies for backwards compatibility
       blobSockets.insert(socket);
       ++activeBlobReads;
       noteTransferActivity({}, offset == 0);
@@ -2463,10 +2853,16 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
       return;
     }
     if (method == "PUT") {
-      const auto offset = headers.value("x-offset").toLongLong();
+      bool offsetOk = false;
+      const auto offset = headers.value("x-offset", "0").toLongLong(&offsetOk);
+      constexpr qint64 kMaxBlobBytes = 2LL * 1024 * 1024 * 1024;
+      if (!offsetOk || offset < 0 || offset > kMaxBlobBytes || body.size() > kMaxBlobBytes - offset) {
+        reply(socket, offset < 0 || !offsetOk ? 400 : 413, {{"error", "Invalid upload offset or size"}});
+        return;
+      }
       const bool complete = headers.value("x-complete") == "1";
       const QString uploadKey = peer + ":" + hash;
-      if (activeUploads.contains(uploadKey) || activeBlobWrites >= 4) {
+      if (activeUploads.contains(uploadKey) || activeBlobWrites >= 8) {
         reply(socket, 503, {{"error", "Desktop upload is busy"}, {"retry", true}});
         return;
       }
@@ -2755,47 +3151,84 @@ void SyncManager::resetLocalState() {
   emit devicesChanged();
   emitStatus(true);
 }
-QByteArray SyncManager::discoveryReplyPayload(const QString &deviceId, const QString &name,
-                                              quint16 port, const QString &fp) {
-  return QJsonDocument(QJsonObject{
-                           {"service", "sillyplayer-sync"},
-                           {"v", 1},
-                           {"deviceId", deviceId},
-                           {"name", name},
-                           {"port", int(port)},
-                           {"fp", fp},
-                       })
-      .toJson(QJsonDocument::Compact);
+// both sides already have SHA-256 of the pairing credential, never broadcast an identity
+QByteArray SyncManager::discoveryReplyPayload(const QByteArray &probe, const QByteArray &key,
+                                              quint16 port, qint64 now) {
+  if (probe.size() != 60 || !probe.startsWith("SP2?") || key.size() != 32) return {};
+  const auto stamp = qFromBigEndian<qint64>(probe.constData() + 4);
+  if (stamp < now - 120 || stamp > now + 120) return {};
+  const auto mac = QMessageAuthenticationCode::hash(probe.first(28), key, QCryptographicHash::Sha256);
+  if (CRYPTO_memcmp(mac.constData(), probe.constData() + 28, 32)) return {};
+  QByteArray reply("SP2!");
+  reply.append(char(port >> 8)).append(char(port & 255));
+  return reply + QMessageAuthenticationCode::hash(reply + probe, key, QCryptographicHash::Sha256);
 }
+
+QString SyncManager::matchPeerToken(const QByteArray &digest) const {
+  if (digest.size() != 32) return {};
+  QString matched;
+  // compare every paired SHA-256 key in constant time to avoid timing leaks
+  for (auto it = pairedKeys.cbegin(); it != pairedKeys.cend(); ++it) {
+    if (it.key().size() == 32 && CRYPTO_memcmp(it.key().constData(), digest.constData(), 32) == 0)
+      matched = it.value();
+  }
+  return matched;
+}
+
+void SyncManager::refreshPairedKeys() {
+  pairedKeys.clear();
+  if (!enabled()) return;
+  for (const auto &row : s->rows("SELECT id,token FROM sync_peers")) {
+    const auto peer = row.toMap();
+    const auto key = QByteArray::fromHex(peer["token"].toByteArray());
+    if (key.size() == 32) pairedKeys.insert(key, peer["id"].toString());
+  }
+}
+
+void SyncManager::setDiscoveryEnabled(bool value) {
+  discoveryAllowed = value;
+  if (enabled() && value) startDiscovery();
+  else stopDiscovery();
+  s->setSetting("syncDiscovery", discoveryAllowed);
+  emitStatus(true);
+}
+
 void SyncManager::startDiscovery() {
-  if (discovery.state() == QAbstractSocket::BoundState)
+  if (discovery.state() == QAbstractSocket::BoundState) return;
+  if (!discovery.bind(QHostAddress::AnyIPv4, listenPort ? kDiscoveryPort : 0)) {
+    discoveryAllowed = false;
+    s->setSetting("syncDiscovery", false);
+    emit error(discovery.errorString());
     return;
-  // todo: also try mDNS/DNS-SD if a router blocks UDP broadcast
-  discovery.bind(QHostAddress::AnyIPv4, kDiscoveryPort,
-                 QAbstractSocket::ShareAddress | QAbstractSocket::ReuseAddressHint);
+  }
 }
+
 void SyncManager::stopDiscovery() {
-  if (discovery.state() != QAbstractSocket::UnconnectedState)
-    discovery.close();
+  discovery.close();
 }
+
 void SyncManager::handleDiscoveryDatagram() {
   while (discovery.hasPendingDatagrams()) {
-    QByteArray datagram;
-    datagram.resize(int(qMin<qint64>(discovery.pendingDatagramSize(), 4096)));
     QHostAddress sender;
-    quint16 senderPort = 0;
-    const qint64 read = discovery.readDatagram(datagram.data(), datagram.size(), &sender, &senderPort);
-    if (read <= 0 || !server.isListening() || fingerprint.isEmpty())
-      continue;
-    datagram.truncate(int(read));
-    const auto obj = QJsonDocument::fromJson(datagram).object();
-    if (obj.value("discover").toString() != "sillyplayer-sync" || obj.value("v").toInt() != 1)
-      continue;
-    const QString deviceId = s->setting("libraryIdentity").toString();
-    const QString name = QHostInfo::localHostName().isEmpty() ? QStringLiteral("Desktop")
-                                                              : QHostInfo::localHostName();
-    const QByteArray reply = discoveryReplyPayload(deviceId, name, server.serverPort(), fingerprint);
-    discovery.writeDatagram(reply, sender, senderPort);
+    quint16 senderPort;
+    QByteArray probe(61, 0);
+    const auto n = discovery.readDatagram(probe.data(), probe.size(), &sender, &senderPort);
+    if (n != 60 || !discoveryAllowed || !enabled() || (!sender.isLoopback() && !privateAddress(sender))) continue;
+    probe.resize(n);
+    if (recentProbes.contains(probe)) continue;
+    const auto now = QDateTime::currentSecsSinceEpoch();
+    for (auto it = pairedKeys.cbegin(); it != pairedKeys.cend(); ++it) {
+      const auto reply = discoveryReplyPayload(probe, it.key(), server.serverPort(), now);
+      if (reply.isEmpty()) continue;
+      recentProbes.removeIf([now](auto it) { return it.value() < now; });
+      if (recentProbes.size() >= 256) break;
+      if (!sender.isLoopback()) refreshAddresses();
+      if (localPeer(sender)) {
+        recentProbes.insert(probe, now + 240);
+        discovery.writeDatagram(reply, sender, senderPort);
+      }
+      break;
+    }
   }
 }
 void SyncManager::shutdown() {
@@ -2804,11 +3237,12 @@ void SyncManager::shutdown() {
   closing = true;
   prepareStop->store(true);
   stopDiscovery();
-  server.close();
+  closeListeners();
   debounce.stop();
   expiry.stop();
   appliedTimer.stop();
   transferIdleTimer.stop();
+  addressRefreshTimer.stop();
   for (auto socket : QSet<QSslSocket *>(sockets))
     socket->abort();
   worker.waitForFinished();

@@ -133,7 +133,7 @@ private fun LivePairingCamera(modifier: Modifier, onScanned: (String) -> Unit) {
     val onResult by rememberUpdatedState(onScanned)
     val previewView = remember {
         PreviewView(context).apply {
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
@@ -144,9 +144,11 @@ private fun LivePairingCamera(modifier: Modifier, onScanned: (String) -> Unit) {
     var zoomRatio by remember { mutableFloatStateOf(1f) }
     var maxZoom by remember { mutableFloatStateOf(1f) }
 
-    // periodically lock center AF/AE onto the viewfinder so bright desktop monitors expose cleanly
+    // lock center AF/AE once on startup and let continuous AF track steadily without 2s focus-hunting blur
     LaunchedEffect(camera) {
         val active = camera ?: return@LaunchedEffect
+        delay(250)
+        var first = true
         while (isActive) {
             if (previewView.width > 0 && previewView.height > 0) {
                 val center =
@@ -159,11 +161,12 @@ private fun LivePairingCamera(modifier: Modifier, onScanned: (String) -> Unit) {
                             center,
                             FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
                         )
-                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                        .setAutoCancelDuration(4, TimeUnit.SECONDS)
                         .build()
                 runCatching { active.cameraControl.startFocusAndMetering(action) }
             }
-            delay(2500)
+            delay(if (first) 6500L else 8000L)
+            first = false
         }
     }
 
@@ -173,10 +176,13 @@ private fun LivePairingCamera(modifier: Modifier, onScanned: (String) -> Unit) {
         val disposed = AtomicBoolean(false)
         val delivered = AtomicBoolean(false)
         val decoder = PairingQrDecoder()
+        // trust CameraX continuous autofocus and tap-to-focus instead of a periodic AF loop
+        // re-triggering AF every few seconds made the lens hunt right as the QR snapped sharp
         val preview =
             Preview.Builder().build().apply { surfaceProvider = previewView.surfaceProvider }
         val analysis =
             ImageAnalysis.Builder()
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
                 .setResolutionSelector(
                     ResolutionSelector.Builder()
                         .setResolutionStrategy(

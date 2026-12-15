@@ -7,7 +7,13 @@
 #include "tagcleanup.h"
 #ifdef Q_OS_WIN
 #include <QProcess>
+#ifndef NOMINMAX
+#define NOMINMAX
 #endif
+#include <windows.h>
+#include <psapi.h>
+#endif
+#include <QSysInfo>
 #include <QDesktopServices>
 #include <QClipboard>
 #include <QGuiApplication>
@@ -36,7 +42,7 @@ static QString uuid() {
 }
 App::App(Store *store, const QString &cacheDir, QObject *parent)
     : QObject(parent), library(store, cacheDir + "/art", this),
-      music(false, this), youtube(false, this), online(store, this), listening(store,&music,this), sleepTimer(this), backup(store,&library,this), recovery(store,this), libraryTools(store,&library,&music,this), sync(store,this), discord(store,this), i18n(QString(), this), hotkeys(this), s(store),
+      music(false, this), youtube(false, this), online(store, this), listening(store,&music,this), sleepTimer(this), backup(store,&library,this), recovery(store,this), libraryTools(store,&library,&music,this), sync(store,this), discord(store,this), i18n(QString(), this), fonts(store, QFileInfo(store->db().databaseName()).absolutePath(), this), autoEq(cacheDir, this), scrobbler(store, this), hotkeys(this), s(store),
       cache(cacheDir) {
   // restore and sync can reuse prepared SQL statements outside Store::exec
   // their structural notifications must also invalidate cached snapshots otherwise it gets messed up
@@ -207,12 +213,31 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   youtube.setVolume(opts["youtubeVolume"].toDouble());
   music.setSpeed(opts["speed"].toDouble(), opts["nightcore"].toBool());
   music.setEq(opts["eqEnabled"].toBool(), opts["eqGains"].toList());
+  auto toScrobble = [](const QVariantMap &t, qint64 ts) {
+    return ScrobbleTrack{t.value("title").toString(), t.value("artist").toString(),
+                         t.value("album").toString(), int(std::round(t.value("duration").toDouble())), ts};
+  };
+  music.setDsp(opts["eqAutoPreamp"].toBool(), opts["eqPreamp"].toDouble(),
+               opts["eqBass"].toDouble(), opts["eqTreble"].toDouble(), opts["monoAudio"].toBool());
+  music.setAudioDevice(opts["audioDevice"].toString());
+  connect(&autoEq, &AutoEq::profileReady, this, [this](const QString &name, const QVariantList &gains, double preampDb) {
+    if (!saveEqPreset(name, gains)["ok"].toBool()) return;
+    const auto cur = settings();
+    applyEq(true, gains, name);
+    applyDsp(cur["eqAutoPreamp"].toBool(), preampDb, cur["eqBass"].toDouble(), cur["eqTreble"].toDouble(), cur["monoAudio"].toBool());
+  });
   music.setPauseFade(opts["pauseFadeEnabled"].toBool(), opts["pauseFadeMs"].toInt());
   music.setCrossfadeMs(opts["crossfadeMs"].toInt());
   youtube.setPauseFade(opts["pauseFadeEnabled"].toBool(), opts["pauseFadeMs"].toInt());
   discord.setLookupCovers(opts["discordRpcLookupCovers"].toBool());
   discord.setUploadCovers(opts["discordRpcUploadCovers"].toBool());
-  if (opts["discordRpcEnabled"].toBool())
+  listening.setPrivateMode(opts["privateMode"].toBool());
+  connect(&listening, &Listening::playQualified, this, [this, toScrobble](const QString &trackId, qint64 playedAtMs) {
+    if (settings()["privateMode"].toBool()) return;
+    if (const auto t = library.track(trackId); !t.isEmpty()) scrobbler.enqueueScrobble(toScrobble(t, playedAtMs / 1000));
+  });
+  connect(&scrobbler, &Scrobbler::statusChanged, this, &App::settingsChanged);
+  if (opts["discordRpcEnabled"].toBool() && !opts["privateMode"].toBool())
     QTimer::singleShot(1500, this, [this] {
       if (!closing && settings()["discordRpcEnabled"].toBool()) {
         discord.setEnabled(true);
@@ -223,14 +248,23 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   connect(&discord, &DiscordRpc::coverResolved, &recovery, &DesktopRecovery::requestSave);
   recovery.inspectFolder(opts["musicDir"].toString());
   connect(this, &App::currentChanged, this, [this] { syncDiscordPresence(true); });
-  connect(&music, &Player::changed, this, [this] {
+  connect(&music, &Player::changed, this, [this, toScrobble] {
     syncDiscordPresence(false);
     const bool playing = music.loaded() && !music.paused();
+    if (playing && !settings()["privateMode"].toBool()) {
+      const auto cur = current();
+      const QString tid = cur.value("id").toString();
+      if (!tid.isEmpty() && tid != lastScrobbleNowPlayingId) {
+        lastScrobbleNowPlayingId = tid;
+        scrobbler.notifyNowPlaying(toScrobble(cur, 0));
+      }
+    } else if (!music.loaded()) lastScrobbleNowPlayingId.clear();
     if (playing) {
       if (!saver.isActive()) saver.start();
     } else if (saver.isActive()) {
       saver.stop();
       save();
+      QTimer::singleShot(1500, this, [this] { if (!closing && (music.paused() || !music.loaded())) trimMemory(false); });
     }
   });
   syncDiscordPresence(true);
@@ -267,6 +301,8 @@ QVariantMap App::settings() const {
       {"pauseFadeMs", 300},
       {"crossfadeMs", 0},
       {"smartShuffle", false},
+      {"excludedShuffleTracks", QStringList{}},
+      {"excludedShuffleArtists", QStringList{}},
       {"speed", 1.0},
       {"nightcore", false},
       {"volume", 70},
@@ -276,7 +312,15 @@ QVariantMap App::settings() const {
       {"eqPreset", "Flat"},
       {"eqCustomPresets", QVariantList{}},
       {"eqStateUpdatedAt", 0},
+      {"eqAutoPreamp", true},
+      {"eqPreamp", 0.0},
+      {"eqBass", 0.0},
+      {"eqTreble", 0.0},
+      {"monoAudio", false},
+      {"audioDevice", "auto"},
+      {"deviceEqPresets", QVariantMap{}},
       {"developerMode", false},
+      {"developerModeUnlocked", false},
       {"allowPlaylistDuplicates", false},
       {"useUploaderAsArtist", true},
       {"pinnedPlaylists", QStringList{}},
@@ -290,6 +334,15 @@ QVariantMap App::settings() const {
       {"discordRpcEnabled", true},
       {"discordRpcLookupCovers", true},
       {"discordRpcUploadCovers", false},
+      {"privateMode", false},
+      {"listenBrainzEnabled", false},
+      {"listenBrainzToken", ""},
+      {"listenBrainzUrl", "https://api.listenbrainz.org"},
+      {"lastFmEnabled", false},
+      {"lastFmApiKey", ""},
+      {"lastFmApiSecret", ""},
+      {"lastFmSessionKey", ""},
+      {"lastFmUsername", ""},
       {"updateNotifications", true},
       {"lastNotifiedUpdate", ""},
       {"musicDir",
@@ -313,118 +366,59 @@ QVariantMap App::settings() const {
   settingsSerial=s->settingsSerial();settingsTracksSerial=s->tracksSerial();settingsTrack=active;settingsSnapshot=defaults;return settingsSnapshot;
 }
 void App::setSetting(const QString &key, const QVariant &value) {
-  if (key == "pauseFadeMs" && (!std::isfinite(value.toDouble()) || value.toDouble()<50 || value.toDouble()>5000)) {
-    emit error("Pause fade must be between 0.05 and 5.00 seconds"); return;
-  }
-  if (key == "crossfadeMs") {
-    const double ms = value.toDouble();
-    if (!std::isfinite(ms) || ms < 0 || ms > 8000) {
-      emit error("Transition fade must be between 0 and 8.0 seconds"); return;
-    }
-  }
-  s->setSetting(key, value);
-  if (key == "language") {
-    i18n.setLanguage(value.toString());
-  }
-  if (key == "globalHotkeysEnabled" || key == "globalHotkeys") {
-    const auto opts = settings();
-    hotkeys.configure(opts["globalHotkeysEnabled"].toBool(), opts["globalHotkeys"].toMap());
-  }
-  if (key == "pauseFadeEnabled" || key == "pauseFadeMs") {
-    const auto opts = settings();
-    music.setPauseFade(opts["pauseFadeEnabled"].toBool(),opts["pauseFadeMs"].toInt());
-    youtube.setPauseFade(opts["pauseFadeEnabled"].toBool(),opts["pauseFadeMs"].toInt());
-  }
-  if (key == "crossfadeMs") {
-    music.setCrossfadeMs(value.toInt());
-  }
-  if (key == "smartShuffle" && m_mode == 2 && !entries.isEmpty()) {
-    rebuildShuffle();
-    emit queueChanged();
-    save();
-  }
-  if (key == "pinnedPlaylists" || key == "pinnedArtists") {
-    emit collectionsChanged();
-  }
-  if (key == "discordRpcEnabled") {
-    discord.setEnabled(value.toBool());
-    syncDiscordPresence(true);
-  }
-  if (key == "discordRpcLookupCovers") {
-    discord.setLookupCovers(value.toBool());
-  }
-  if (key == "discordRpcUploadCovers") {
-    discord.setUploadCovers(value.toBool());
-  }
-  if (key == "musicDir") {
-    // if the library is still empty and this folder already has a saved mirror, pull it back automatically
-    recovery.recoverFromFolder(value.toString());
-  }
-  if (!QStringList{"windowWidth", "windowHeight", "windowX", "windowY", "windowMaximized", "lastPage", "lastNotifiedUpdate"}.contains(key)) {
-    recovery.requestSave();
-  }
-  emit settingsChanged();
+  setSettings({{key, value}});
 }
 void App::setSettings(const QVariantMap &values) {
   if (values.isEmpty()) return;
   if (values.contains("pauseFadeMs")) {
     const double ms = values.value("pauseFadeMs").toDouble();
-    if (!std::isfinite(ms) || ms < 50 || ms > 5000) {
-      emit error("Pause fade must be between 0.05 and 5.00 seconds");
-      return;
-    }
+    if (!std::isfinite(ms) || ms < 50 || ms > 5000) { emit error("Pause fade must be between 0.05 and 5.00 seconds"); return; }
   }
   if (values.contains("crossfadeMs")) {
     const double ms = values.value("crossfadeMs").toDouble();
-    if (!std::isfinite(ms) || ms < 0 || ms > 8000) {
-      emit error("Transition fade must be between 0 and 8.0 seconds");
-      return;
-    }
+    if (!std::isfinite(ms) || ms < 0 || ms > 8000) { emit error("Transition fade must be between 0 and 8.0 seconds"); return; }
   }
   // commit multi-key updates in one SQLite transaction and one settingsChanged signal
-  const bool startedTx = s->db().transaction();
-  for (auto it = values.cbegin(); it != values.cend(); ++it)
-    s->setSetting(it.key(), it.value());
+  const bool startedTx = values.size() > 1 && s->db().transaction();
+  for (auto it = values.cbegin(); it != values.cend(); ++it) s->setSetting(it.key(), it.value());
   if (startedTx) s->db().commit();
-
-  if (values.contains("language"))
-    i18n.setLanguage(values.value("language").toString());
-  if (values.contains("globalHotkeysEnabled") || values.contains("globalHotkeys")) {
+  auto hasAny = [&](std::initializer_list<const char *> keys) {
+    return std::any_of(keys.begin(), keys.end(), [&](const char *k) { return values.contains(k); });
+  };
+  if (values.contains("language")) i18n.setLanguage(values.value("language").toString());
+  if (hasAny({"globalHotkeysEnabled", "globalHotkeys"})) {
     const auto opts = settings();
     hotkeys.configure(opts["globalHotkeysEnabled"].toBool(), opts["globalHotkeys"].toMap());
   }
-  if (values.contains("pauseFadeEnabled") || values.contains("pauseFadeMs")) {
+  if (hasAny({"pauseFadeEnabled", "pauseFadeMs"})) {
     const auto opts = settings();
     music.setPauseFade(opts["pauseFadeEnabled"].toBool(), opts["pauseFadeMs"].toInt());
     youtube.setPauseFade(opts["pauseFadeEnabled"].toBool(), opts["pauseFadeMs"].toInt());
   }
-  if (values.contains("crossfadeMs"))
-    music.setCrossfadeMs(values.value("crossfadeMs").toInt());
-  if (values.contains("smartShuffle") && m_mode == 2 && !entries.isEmpty()) {
+  if (values.contains("crossfadeMs")) music.setCrossfadeMs(values.value("crossfadeMs").toInt());
+  if (hasAny({"smartShuffle", "excludedShuffleTracks", "excludedShuffleArtists"}) && m_mode == 2 && !entries.isEmpty()) {
     rebuildShuffle();
     emit queueChanged();
     save();
   }
-  if (values.contains("pinnedPlaylists") || values.contains("pinnedArtists"))
-    emit collectionsChanged();
-  if (values.contains("discordRpcEnabled")) {
-    discord.setEnabled(values.value("discordRpcEnabled").toBool());
-    syncDiscordPresence(true);
+  if (hasAny({"pinnedPlaylists", "pinnedArtists"})) emit collectionsChanged();
+  if (hasAny({"discordRpcEnabled", "privateMode"})) {
+    const auto opts = settings();
+    const bool priv = opts["privateMode"].toBool();
+    listening.setPrivateMode(priv);
+    if (priv) { lastScrobbleNowPlayingId.clear(); discord.clearPresence(); }
+    else { discord.setEnabled(opts["discordRpcEnabled"].toBool()); syncDiscordPresence(true); }
   }
-  if (values.contains("discordRpcLookupCovers"))
-    discord.setLookupCovers(values.value("discordRpcLookupCovers").toBool());
-  if (values.contains("discordRpcUploadCovers"))
-    discord.setUploadCovers(values.value("discordRpcUploadCovers").toBool());
-  if (values.contains("musicDir"))
-    recovery.recoverFromFolder(values.value("musicDir").toString());
-
+  if (hasAny({"privateMode", "listenBrainzEnabled", "listenBrainzToken", "listenBrainzUrl",
+              "lastFmEnabled", "lastFmApiKey", "lastFmApiSecret", "lastFmSessionKey"}))
+    scrobbler.reloadSettings();
+  if (values.contains("discordRpcLookupCovers")) discord.setLookupCovers(values.value("discordRpcLookupCovers").toBool());
+  if (values.contains("discordRpcUploadCovers")) discord.setUploadCovers(values.value("discordRpcUploadCovers").toBool());
+  if (values.contains("musicDir")) recovery.recoverFromFolder(values.value("musicDir").toString());
   static const QSet<QString> uiOnlyKeys{"windowWidth", "windowHeight", "windowX", "windowY",
                                         "windowMaximized", "lastPage", "lastNotifiedUpdate"};
   for (auto it = values.cbegin(); it != values.cend(); ++it) {
-    if (!uiOnlyKeys.contains(it.key())) {
-      recovery.requestSave();
-      break;
-    }
+    if (!uiOnlyKeys.contains(it.key())) { recovery.requestSave(); break; }
   }
   emit settingsChanged();
 }
@@ -467,9 +461,13 @@ void App::checkForUpdates(bool manual) {
   req.setRawHeader("Accept", "application/vnd.github+json");
   req.setRawHeader("User-Agent", QByteArray("SillyPlayer/") + QByteArray(SILLYPLAYER_VERSION));
   req.setTransferTimeout(10000);
-  auto *reply = updateNet.get(req);
-  connect(reply, &QNetworkReply::finished, this, [this, reply, manual] {
+  auto *net = new QNetworkAccessManager(this);
+  auto *reply = net->get(req);
+  connect(reply, &QNetworkReply::finished, this, [this, net, reply, manual] {
     reply->deleteLater();
+    // drop the short-lived QNetworkAccessManager so its HTTP worker thread and CA store do not stay resident
+    net->deleteLater();
+    QTimer::singleShot(300, this, [this] { if (!closing) trimMemory(false); });
     if (closing) return;
     m_updateInfo["checking"] = false;
     if (reply->error() != QNetworkReply::NoError) {
@@ -612,12 +610,19 @@ void App::rebuildShuffle() {
     QVector<SmartShuffleItem> pool;
     pool.reserve(entries.size());
     for (int i = 0; i < entries.size(); ++i) {
-      const auto info = meta.value(entries[i].toMap().value("trackId").toString());
-      pool.append({i, info.first, info.second});
+      const QString tid = entries[i].toMap().value("trackId").toString();
+      const auto info = meta.value(tid);
+      pool.append({i, info.first, info.second, tid});
     }
-    const auto order = smartShuffleOrder(pool, currentArtist, *QRandomGenerator::global());
+    QSet<QString> excludedTracks, excludedArtists;
+    for (const auto &id : s->setting("excludedShuffleTracks", QStringList{}).toStringList())
+      if (!id.trimmed().isEmpty()) excludedTracks.insert(id.trimmed());
+    for (const auto &artist : s->setting("excludedShuffleArtists", QStringList{}).toStringList())
+      excludedArtists.unite(normalizedArtistTokens(artist));
+    const auto order = smartShuffleOrder(filterSmartShuffleExclusions(pool, excludedTracks, excludedArtists),
+                                         currentArtist, *QRandomGenerator::global());
     QVariantList reordered;
-    reordered.reserve(entries.size());
+    reordered.reserve(order.size());
     for (int pos : order) reordered << entries[pos];
     entries = reordered;
   } else {
@@ -1208,6 +1213,44 @@ void App::togglePin(const QString &kind, const QString &id) {
   emit collectionsChanged();
   emit settingsChanged();
 }
+bool App::isTrackExcludedFromShuffle(const QString &trackId) const {
+  return !trackId.trimmed().isEmpty() && settings().value("excludedShuffleTracks").toStringList().contains(trackId.trimmed());
+}
+bool App::isArtistExcludedFromShuffle(const QString &artist) const {
+  const QString p = splitArtists(artist).value(0).trimmed();
+  const auto list = settings().value("excludedShuffleArtists").toStringList();
+  return !p.isEmpty() && std::any_of(list.cbegin(), list.cend(), [&](const QString &s) { return s.compare(p, Qt::CaseInsensitive) == 0; });
+}
+void App::toggleExcludeTrackFromShuffle(const QString &trackId) {
+  const QString clean = trackId.trimmed();
+  if (clean.isEmpty()) return;
+  auto list = s->setting("excludedShuffleTracks", QStringList{}).toStringList();
+  if (list.contains(clean)) list.removeAll(clean); else list.append(clean);
+  setSetting("excludedShuffleTracks", list);
+}
+void App::toggleExcludeArtistFromShuffle(const QString &artist) {
+  const QString p = splitArtists(artist).value(0).trimmed();
+  if (p.isEmpty() || p.compare("Unknown artist", Qt::CaseInsensitive) == 0) return;
+  auto list = s->setting("excludedShuffleArtists", QStringList{}).toStringList();
+  const int before = list.size();
+  list.removeIf([&](const QString &x) { return x.compare(p, Qt::CaseInsensitive) == 0; });
+  if (list.size() == before) list.append(p);
+  setSetting("excludedShuffleArtists", list);
+}
+QVariantList App::excludedShuffleTrackDetails() const {
+  QVariantList out;
+  for (const auto &id : settings().value("excludedShuffleTracks").toStringList()) {
+    const auto t = library.track(id);
+    out << QVariantMap{{"id", id}, {"title", t.value("title", id)}, {"artist", t.value("artist", "")}};
+  }
+  return out;
+}
+void App::setShuffleBlacklist(bool artists, const QStringList &entries) {
+  setSetting(artists ? "excludedShuffleArtists" : "excludedShuffleTracks", entries);
+}
+void App::clearShuffleExclusions() {
+  setSettings({{"excludedShuffleTracks", QStringList{}}, {"excludedShuffleArtists", QStringList{}}});
+}
 QVariantMap App::folderView(const QString &path) const {
   return buildFolderView(library.tracks(), library.folders(),
                          settings().value("musicDir").toString(), path);
@@ -1578,6 +1621,10 @@ QString App::cleanTitle(const QString &title) const {
 void App::syncDiscordPresence(bool force) {
   if (!discord.enabled())
     return;
+  if (settings()["privateMode"].toBool()) {
+    discord.clearPresence();
+    return;
+  }
   const auto t = current();
   const bool playing = music.loaded() && !music.paused() && !music.pausing();
   const quint64 seekGen = music.seekGeneration();
@@ -1760,6 +1807,81 @@ void App::applyEq(bool enabled, const QVariantList &gains, const QString &preset
   recovery.requestSave();
   emit settingsChanged();
 }
+void App::applyDsp(bool autoPreamp, double preampDb, double bassDb, double trebleDb, bool mono) {
+  auto clampDb = [](double v) { return std::isfinite(v) ? std::clamp(v, -12.0, 12.0) : 0.0; };
+  const double p = clampDb(preampDb), b = clampDb(bassDb), t = clampDb(trebleDb);
+  music.setDsp(autoPreamp, p, b, t, mono);
+  setSettings({{"eqAutoPreamp", autoPreamp}, {"eqPreamp", p}, {"eqBass", b}, {"eqTreble", t}, {"monoAudio", mono}});
+}
+QVariantList App::audioDevices() { return music.audioDevices(); }
+QString App::detectedHeadphoneName() {
+  const auto devices = music.audioDevices();
+  const QString activeId = settings().value("audioDevice", "auto").toString();
+  auto cleanLabel = [](QString raw) -> QString {
+    raw = raw.trimmed();
+    // unwrap common OS labels like "Headphones (WH-1000XM4)" or "Speakers (HyperX Cloud II)"
+    static const QRegularExpression parenRe(R"(\(([^()]{3,60})\))");
+    const auto m = parenRe.match(raw);
+    if (m.hasMatch()) raw = m.captured(1).trimmed();
+    raw.remove(QRegularExpression(R"(\b(Analog Stereo|Digital Stereo|IEC958|HDMI|DisplayPort|High Definition Audio|Audio Controller|Headset|Hands-Free|AG Audio|Stereo|A2DP Sink)\b)", QRegularExpression::CaseInsensitiveOption));
+    raw = raw.simplified();
+    if (raw.size() < 3) return {};
+    const QString lower = raw.toLower();
+    for (const auto *generic : {"auto", "default", "autoselect", "built-in", "internal", "speakers", "speaker", "headphones", "line out", "realtek", "intel", "amd", "nvidia", "pipewire", "pulseaudio", "alsa", "wasapi", "null", "dummy", "monitor"}) {
+      if (lower == generic || lower.startsWith(QString(generic) + " ")) return {};
+    }
+    return raw;
+  };
+  if (activeId != "auto") {
+    for (const auto &v : devices) {
+      const auto m = v.toMap();
+      if (m["name"].toString() == activeId) {
+        const QString c = cleanLabel(m["description"].toString());
+        if (!c.isEmpty()) return c;
+      }
+    }
+  }
+  for (const auto &v : devices) {
+    const auto m = v.toMap();
+    const QString id = m["name"].toString();
+    if (id.isEmpty() || id == "auto") continue;
+    const QString desc = m["description"].toString();
+    if (desc.contains("bluetooth", Qt::CaseInsensitive) || id.contains("bluez", Qt::CaseInsensitive) ||
+        desc.contains("headphone", Qt::CaseInsensitive) || desc.contains("headset", Qt::CaseInsensitive) ||
+        desc.contains("buds", Qt::CaseInsensitive) || desc.contains("airpods", Qt::CaseInsensitive) ||
+        desc.contains("usb", Qt::CaseInsensitive)) {
+      const QString c = cleanLabel(desc);
+      if (!c.isEmpty()) return c;
+    }
+  }
+  return {};
+}
+void App::setAudioDevice(const QString &device) {
+  const QString clean = device.trimmed().isEmpty() ? QString("auto") : device.trimmed();
+  music.setAudioDevice(clean);
+  s->setSetting("audioDevice", clean);
+  if (const auto prof = s->setting("deviceEqPresets", QVariantMap{}).toMap().value(clean).toMap(); !prof.isEmpty()) {
+    applyEq(prof.value("enabled", false).toBool(), prof.value("gains", QVariantList{0,0,0,0,0,0,0,0,0,0}).toList(), prof.value("preset", "Custom").toString());
+    applyDsp(prof.value("autoPreamp", true).toBool(), prof.value("preamp", 0.0).toDouble(),
+             prof.value("bass", 0.0).toDouble(), prof.value("treble", 0.0).toDouble(), prof.value("mono", false).toBool());
+    return;
+  }
+  emit settingsChanged();
+}
+void App::saveDeviceEqPreset(const QString &device) {
+  const auto cur = settings();
+  const QString key = device.trimmed().isEmpty() ? cur.value("audioDevice", "auto").toString() : device.trimmed();
+  auto map = s->setting("deviceEqPresets", QVariantMap{}).toMap();
+  map[key] = QVariantMap{{"enabled", cur["eqEnabled"]}, {"preset", cur["eqPreset"]}, {"gains", cur["eqGains"]},
+                         {"autoPreamp", cur["eqAutoPreamp"]}, {"preamp", cur["eqPreamp"]},
+                         {"bass", cur["eqBass"]}, {"treble", cur["eqTreble"]}, {"mono", cur["monoAudio"]}};
+  setSetting("deviceEqPresets", map);
+}
+void App::clearDeviceEqPreset(const QString &device) {
+  const QString key = device.trimmed().isEmpty() ? settings().value("audioDevice", "auto").toString() : device.trimmed();
+  auto map = s->setting("deviceEqPresets", QVariantMap{}).toMap();
+  if (map.remove(key) > 0) setSetting("deviceEqPresets", map);
+}
 QVariantMap App::saveEqPreset(const QString &name, const QVariantList &gains) {
   const QString trimmed = name.trimmed();
   if (trimmed.isEmpty()) return {{"ok", false}, {"error", "Enter a preset name"}};
@@ -1873,9 +1995,116 @@ void App::trimMemory(bool deep) {
   if (!youtube.loaded() || youtube.paused()) {
     if (!online.resolving()) youtube.releaseBackend();
   }
+  if (deep) {
+    library.releaseCaches();
+    collectionSnapshot.clear();
+    collectionSnapshot.squeeze();
+    collectionSerial = quint64(-1);
+    queueSnapshot.clear();
+    queueSnapshot.squeeze();
+    queueSerial = quint64(-1);
+    autoEq.releaseMemory();
+    scrobbler.releaseNetwork();
+    discord.releaseNetwork();
+    catalogue.releaseNetwork();
+    online.releaseNetwork();
+  }
   if (s) s->shrinkMemory();
   if (trimHook) trimHook(deep);
   MemoryTrim::releaseToOs(deep);
+}
+
+QVariantMap App::diagnostics() const {
+  double privateDirtyMiB = 0.0, rssMiB = 0.0;
+#ifdef Q_OS_LINUX
+  QFile f("/proc/self/smaps_rollup");
+  if (f.open(QIODevice::ReadOnly)) {
+    for (const auto &line : f.readAll().split('\n')) {
+      if (line.startsWith("Private_Dirty:"))
+        privateDirtyMiB = QString::fromLatin1(line.mid(14)).trimmed().section(' ', 0, 0).toDouble() / 1024.0;
+      else if (line.startsWith("Rss:"))
+        rssMiB = QString::fromLatin1(line.mid(4)).trimmed().section(' ', 0, 0).toDouble() / 1024.0;
+    }
+  }
+#elif defined(Q_OS_WIN)
+  PROCESS_MEMORY_COUNTERS_EX pmc{};
+  if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc), sizeof(pmc))) {
+    privateDirtyMiB = double(pmc.PrivateUsage) / (1024.0 * 1024.0);
+    rssMiB = double(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+  }
+#endif
+  const QFileInfo dbInfo(s->db().databaseName());
+  const double dbMiB = double(dbInfo.size()) / (1024.0 * 1024.0);
+  const auto cur = settings();
+  const QByteArray requestedBackend = qgetenv("QT_QUICK_BACKEND").trimmed().toLower();
+  const QString backend = qEnvironmentVariableIsSet("SILLYPLAYER_HARDWARE_GPU")
+      ? QString("Hardware GPU")
+      : (!requestedBackend.isEmpty() && requestedBackend != "software")
+            ? QString::fromLatin1(requestedBackend)
+            : QString("Software");
+  const QString ramSummary = privateDirtyMiB > 0.0
+      ? QString("%1 MiB private · %2 MiB RSS").arg(privateDirtyMiB, 0, 'f', 1).arg(rssMiB, 0, 'f', 1)
+      : "Unavailable";
+  const QString syncSummary = sync.enabled()
+      ? QString("Listening on :%1 · %2 paired · %3 conflicts · TLS %4…")
+            .arg(sync.activePort())
+            .arg(sync.devices().size())
+            .arg(sync.conflicts().size())
+            .arg(sync.fingerprintPrefix())
+      : QString("Off · %1 paired · %2 conflicts").arg(sync.devices().size()).arg(sync.conflicts().size());
+  const QString dbSummary = QString("%1 songs · %2 playlists · %3 MiB DB")
+      .arg(library.trackCount())
+      .arg(collections().size())
+      .arg(dbMiB, 0, 'f', 2);
+  const QString audioSummary = QString("libmpv · device: %1 · EQ %2")
+      .arg(cur.value("audioDevice", "auto").toString())
+      .arg(cur.value("eqEnabled").toBool() ? cur.value("eqPreset", "On").toString() : "Off");
+  return {
+      {"version", QStringLiteral(SILLYPLAYER_VERSION)},
+      {"os", QSysInfo::prettyProductName()},
+      {"qt", QString::fromLatin1(qVersion())},
+      {"graphics", backend},
+      {"memory", ramSummary},
+      {"library", dbSummary},
+      {"scanDetail", library.detailStatus()},
+      {"audio", audioSummary},
+      {"sync", syncSummary},
+      {"scrobbleQueued", scrobbler.queuedCount()},
+      {"dataDir", dbInfo.absolutePath()},
+      {"cacheDir", cache},
+  };
+}
+
+bool App::copyDiagnostics() const {
+  const auto d = diagnostics();
+  const QStringList lines{
+      "SillyPlayer Diagnostics (tokens redacted)",
+      "Version: " + d["version"].toString(),
+      "OS: " + d["os"].toString() + " · Qt " + d["qt"].toString() + " · Renderer: " + d["graphics"].toString(),
+      "Memory: " + d["memory"].toString(),
+      "Library: " + d["library"].toString(),
+      "Last Scan: " + (d["scanDetail"].toString().isEmpty() ? QString("none") : d["scanDetail"].toString()),
+      "Audio: " + d["audio"].toString(),
+      "Sync: " + d["sync"].toString(),
+      "Pending Scrobbles: " + QString::number(d["scrobbleQueued"].toInt()),
+  };
+  if (auto *cb = QGuiApplication::clipboard()) {
+    cb->setText(lines.join("\n"));
+    return true;
+  }
+  return false;
+}
+
+void App::openDataFolder() const {
+  const QString dir = QFileInfo(s->db().databaseName()).absolutePath();
+  if (!dir.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+}
+
+void App::openCacheFolder() const {
+  if (!cache.isEmpty()) {
+    QDir().mkpath(cache);
+    QDesktopServices::openUrl(QUrl::fromLocalFile(cache));
+  }
 }
 void App::shutdown() {
   if (closing)

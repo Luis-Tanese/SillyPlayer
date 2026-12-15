@@ -336,11 +336,39 @@ Library::Library(Store *store, const QString &dir, QObject *parent)
     if (!watches.files().isEmpty()) watches.removePaths(watches.files());
     if (!toAdd.isEmpty()) watches.addPaths(toAdd);
     m_busy = false;
-    m_status = QString("Library scan · %1 refreshed, %2 unchanged · %3 unique files · %4 new, %5 updated · %6 missing, %7 storage unavailable, %8 unresolved · %9 errors")
-      .arg(result["read"].toInt()).arg(result["reused"].toInt()).arg(result["unique"].toInt())
-      .arg(result["imported"].toInt()).arg(result["updated"].toInt()).arg(result["missing"].toInt())
-      .arg(result["unavailable"].toInt()).arg(result["unresolved"].toInt()).arg(result["processingErrors"].toInt());
-    if(!result["errors"].toStringList().isEmpty()) m_status+=" · "+result["errors"].toStringList().join("; ");
+    const int readCount = result["read"].toInt();
+    const int reusedCount = result["reused"].toInt();
+    const int uniqueCount = result["unique"].toInt();
+    const int importedCount = result["imported"].toInt();
+    const int updatedCount = result["updated"].toInt();
+    const int missingCount = result["missing"].toInt();
+    const int unavailableCount = result["unavailable"].toInt();
+    const int unresolvedCount = result["unresolved"].toInt();
+    const int procErrors = result["processingErrors"].toInt();
+    const auto scanErrors = result["errors"].toStringList();
+    // keep the raw counter breakdown for developer diagnostics
+    m_detailStatus = QString("Library scan · %1 refreshed, %2 unchanged · %3 unique files · %4 new, %5 updated · %6 missing, %7 storage unavailable, %8 unresolved · %9 errors")
+      .arg(readCount).arg(reusedCount).arg(uniqueCount)
+      .arg(importedCount).arg(updatedCount).arg(missingCount)
+      .arg(unavailableCount).arg(unresolvedCount).arg(procErrors);
+    if (!scanErrors.isEmpty()) m_detailStatus += " · " + scanErrors.join("; ");
+    // show normal users a short plain-english summary without zero-count noise
+    const int totalSongs = trackCount();
+    QStringList parts;
+    if (importedCount > 0) parts << QString("Added %1 %2").arg(importedCount).arg(importedCount == 1 ? "song" : "songs");
+    if (updatedCount > 0) parts << QString("Updated %1 %2").arg(updatedCount).arg(updatedCount == 1 ? "song" : "songs");
+    if (missingCount > 0) parts << QString("%1 missing").arg(missingCount);
+    if (unavailableCount > 0) parts << QString("%1 %2 unavailable").arg(unavailableCount).arg(unavailableCount == 1 ? "folder" : "folders");
+    if (procErrors > 0) parts << QString("%1 %2 couldn't be read").arg(procErrors).arg(procErrors == 1 ? "file" : "files");
+    if (parts.isEmpty()) {
+      m_status = totalSongs > 0
+                     ? QString("%1 %2 up to date").arg(totalSongs).arg(totalSongs == 1 ? "song" : "songs")
+                     : QString("Library up to date");
+    } else {
+      if (totalSongs > 0) parts << QString("%1 total").arg(totalSongs);
+      m_status = parts.join(" · ");
+    }
+    if (!scanErrors.isEmpty()) m_status += " · " + scanErrors.first();
     // skip emitting Library::changed on no-op periodic scans so sync, recovery, and UI dont churn every 5 min
     if (s->writeSerial() != beforeWriteSerial)
       emit changed();
@@ -372,6 +400,16 @@ int Library::trackCount() const {
   cachedTrackCount = s->rows("SELECT COUNT(*) AS n FROM tracks WHERE deleted=0 AND mergedInto=''").value(0).toMap().value("n").toInt();
   trackCountSerial = s->tracksSerial();
   return cachedTrackCount;
+}
+void Library::releaseCaches() {
+  tracksValid = false;
+  foldersValid = false;
+  cachedTracks.clear();
+  cachedTracks.squeeze();
+  cachedFolders.clear();
+  cachedFolders.squeeze();
+  trackPositions.clear();
+  trackPositions.squeeze();
 }
 QVariantList Library::tracks() const {
   if(tracksValid && tracksSerial==s->tracksSerial())return cachedTracks;

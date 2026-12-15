@@ -56,6 +56,12 @@ void Catalogue::search(const QString &title, const QString &artist) {
   // MusicBrainz permits at most one request per second per application
   dispatch.start(lastRequest.isValid() ? int(qMax<qint64>(0, 1100 - lastRequest.elapsed())) : 0);
 }
+void Catalogue::releaseNetwork() {
+  if (reply || !network) return;
+  cache.clear();
+  network->deleteLater();
+  network = nullptr;
+}
 void Catalogue::send() {
   QUrl url = endpoint;
   QUrlQuery parameters;
@@ -67,7 +73,8 @@ void Catalogue::send() {
   request.setRawHeader("User-Agent", "SillyPlayer/" SILLYPLAYER_VERSION " (Qt desktop; user-initiated metadata search)");
   request.setRawHeader("Accept", "application/json");
   request.setTransferTimeout(15000);
-  reply = network.get(request);
+  if (!network) network = new QNetworkAccessManager(this);
+  reply = network->get(request);
   auto current = reply;
   auto requestedQuery = query;
   lastRequest.start();

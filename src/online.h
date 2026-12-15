@@ -68,6 +68,7 @@ public:
   Q_INVOKABLE QVariantMap repairDownloadedSongs();
   void resetJobs();
   void shutdown();
+  void releaseNetwork();
   static QString tool(const QString &name);
   static QVariantMap normalizeResult(QVariantMap result);
   static QStringList baseArgs();
@@ -110,7 +111,7 @@ private:
   quint64 detailRequest = 0, downloadRequest = 0;
   bool verifiedPlayback = true;
   QString playbackUrl;
-  QNetworkAccessManager images;
+  QNetworkAccessManager *images = nullptr;
   QNetworkReply *imageReply = nullptr;
   quint64 imageGeneration = 0;
   int artworkSavesSincePrune = 0;

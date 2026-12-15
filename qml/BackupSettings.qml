@@ -3,11 +3,11 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 ColumnLayout {
-    spacing: 16
-    Label { text: Theme.t("settings.category.backup"); color: Theme.text; font.pixelSize: 20; font.weight: Font.DemiBold }
+    spacing: Theme.pageGap
+    Label { text: Theme.t("settings.category.backup"); color: Theme.text; font.pixelSize: Theme.titleSize; font.weight: Font.DemiBold }
     Rectangle {
         Layout.fillWidth: true
-        implicitHeight: backupCard.implicitHeight + 36
+        implicitHeight: backupCard.implicitHeight + Theme.cardPadding * 2
         radius: 10
         color: Theme.surface
         border.width: 1
@@ -15,26 +15,17 @@ ColumnLayout {
         ColumnLayout {
             id: backupCard
             anchors.fill: parent
-            anchors.margins: 18
-            spacing: 14
-            Label {
-                text: Theme.t("settings.backup.zipArchive")
-                color: Theme.text
-                font.pixelSize: 15
-                font.weight: Font.Medium
-            }
-            Label {
-                text: Theme.t("settings.backup.desc")
-                color: Theme.muted
-                font.pixelSize: 12
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
+            anchors.margins: Theme.cardPadding
+            spacing: 8
+            RowLayout {
+                Label { text: Theme.t("settings.backup.zipArchive"); color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
+                HelpButton { explanation: Theme.t("settings.backup.desc") }
             }
             Flow {
                 Layout.fillWidth: true
                 spacing: 10
-                FlatButton { text: Theme.t("settings.backup.backupLibrary"); glyph: "download"; outlined: true; enabled: !app.backup.busy; onClicked: app.backup.chooseBackup() }
-                FlatButton { text: Theme.t("settings.backup.restoreLibrary"); glyph: "folder"; outlined: true; enabled: !app.backup.busy; onClicked: app.backup.chooseRestore(app.settings.musicDir) }
+                FlatButton { text: Theme.t("settings.backup.backupLibrary"); glyph: "archive"; outlined: true; enabled: !app.backup.busy; onClicked: app.backup.chooseBackup() }
+                FlatButton { text: Theme.t("settings.backup.restoreLibrary"); glyph: "archive-restore"; outlined: true; enabled: !app.backup.busy; onClicked: app.backup.chooseRestore(app.settings.musicDir) }
             }
             Label {
                 visible: app.backup.state !== "Idle"

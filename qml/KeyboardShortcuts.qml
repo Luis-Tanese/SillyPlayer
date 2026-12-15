@@ -4,20 +4,20 @@ import QtQuick.Layouts
 
 ColumnLayout {
     id: root
-    spacing: 16
+    spacing: Theme.pageGap
     property string recordingAction: ""
     readonly property bool recording: recordingAction.length > 0
 
     Label {
         text: Theme.t("shortcuts.title")
         color: Theme.text
-        font.pixelSize: 20
+        font.pixelSize: Theme.titleSize
         font.weight: Font.DemiBold
     }
 
     Rectangle {
         Layout.fillWidth: true
-        implicitHeight: globalCard.implicitHeight + 36
+        implicitHeight: globalCard.implicitHeight + Theme.cardPadding * 2
         radius: 10
         color: Theme.surface
         border.width: 1
@@ -25,8 +25,8 @@ ColumnLayout {
         ColumnLayout {
             id: globalCard
             anchors.fill: parent
-            anchors.margins: 18
-            spacing: 12
+            anchors.margins: Theme.cardPadding
+            spacing: 8
 
             RowLayout {
                 Layout.fillWidth: true
@@ -36,8 +36,9 @@ ColumnLayout {
                     color: Theme.text
                     font.pixelSize: 15
                     font.weight: Font.Medium
-                    Layout.fillWidth: true
                 }
+                HelpButton { explanation: Theme.t("shortcuts.global.desc") }
+                Item { Layout.fillWidth: true }
                 Label {
                     text: app.hotkeys.status
                     color: app.hotkeys.enabled && app.hotkeys.supported ? Theme.accent : Theme.muted
@@ -46,9 +47,8 @@ ColumnLayout {
             }
 
             Label {
-                text: (!app.hotkeys.supported && app.hotkeys.backend === "Wayland")
-                    ? Theme.t("shortcuts.global.wayland")
-                    : Theme.t("shortcuts.global.desc")
+                visible: !app.hotkeys.supported && app.hotkeys.backend === "Wayland"
+                text: Theme.t("shortcuts.global.wayland")
                 color: Theme.muted
                 font.pixelSize: 12
                 wrapMode: Text.WordWrap
@@ -159,7 +159,7 @@ ColumnLayout {
 
     Rectangle {
         Layout.fillWidth: true
-        implicitHeight: shortcutsCard.implicitHeight + 36
+        implicitHeight: shortcutsCard.implicitHeight + Theme.cardPadding * 2
         radius: 10
         color: Theme.surface
         border.width: 1
@@ -167,20 +167,11 @@ ColumnLayout {
         ColumnLayout {
             id: shortcutsCard
             anchors.fill: parent
-            anchors.margins: 18
-            spacing: 12
-            Label {
-                text: Theme.t("shortcuts.inApp.title")
-                color: Theme.text
-                font.pixelSize: 15
-                font.weight: Font.Medium
-            }
-            Label {
-                text: Theme.t("shortcuts.inApp.desc")
-                color: Theme.muted
-                font.pixelSize: 12
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
+            anchors.margins: Theme.cardPadding
+            spacing: 8
+            RowLayout {
+                Label { text: Theme.t("shortcuts.inApp.title"); color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
+                HelpButton { explanation: Theme.t("shortcuts.inApp.desc") + " " + Theme.t("shortcuts.inApp.footer") }
             }
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.separator }
             Repeater {
@@ -196,7 +187,8 @@ ColumnLayout {
                     { keys: "Ctrl + Click", action: Theme.t("shortcuts.inApp.toggleSelect") },
                     { keys: "Shift + Click", action: Theme.t("shortcuts.inApp.selectRange") },
                     { keys: "Ctrl + Shift + Click", action: Theme.t("shortcuts.inApp.addRange") },
-                    { keys: "Ctrl + A", action: Theme.t("shortcuts.inApp.selectAll") }
+                    { keys: "Ctrl + A", action: Theme.t("shortcuts.inApp.selectAll") },
+                    { keys: "Ctrl + Alt + P", action: Theme.t("shortcuts.inApp.privateMode") }
                 ]
                 delegate: RowLayout {
                     required property var modelData
@@ -234,14 +226,6 @@ ColumnLayout {
                         Layout.alignment: Qt.AlignVCenter
                     }
                 }
-            }
-            Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.separator }
-            Label {
-                text: Theme.t("shortcuts.inApp.footer")
-                color: Theme.muted
-                font.pixelSize: 12
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
             }
         }
     }
