@@ -43,6 +43,7 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                 "youtube" to "YouTube",
                 "soundcloud" to "SoundCloud",
                 "direct" to tr("browse.directLink"),
+                "spotify" to tr("online.spotify.title"),
             ),
         ) { provider = it }
         holder.SaveableStateProvider(provider) {
@@ -52,7 +53,8 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
             val keyboard = LocalSoftwareKeyboardController.current
             val submitSearch = {
                 if (query.isNotBlank()) {
-                    g.online.search(provider, query.trim())
+                    if (provider == "spotify") g.online.loadCollection(query.trim())
+                    else g.online.search(provider, query.trim())
                     keyboard?.hide()
                 }
             }
@@ -66,7 +68,8 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                         value = query,
                         onChange = { query = it },
                         placeholder =
-                            if (provider == "direct") tr("browse.directPlaceholder")
+                            if (provider == "spotify") tr("online.spotify.placeholder")
+                            else if (provider == "direct") tr("browse.directPlaceholder")
                             else tr("browse.searchGenericPlaceholder"),
                         modifier = Modifier.weight(1f),
                         trailing = {
@@ -90,7 +93,15 @@ fun BrowseScreen(g: Graph, pickers: Pickers) {
                         IconAction("list-music", tr("browse.playlistMix")) { collectionInput = true }
                     }
                 }
-                if (opened != null && opened?.provider == provider) {
+                if (provider == "spotify") {
+                    ModalPrimaryButton(
+                        tr("online.spotify.import"),
+                        "download",
+                        enabled = query.isNotBlank(),
+                        modifier = Modifier.padding(horizontal = 12.dp).heightIn(min = 48.dp),
+                        onClick = submitSearch,
+                    )
+                } else if (opened != null && opened?.provider == provider) {
                     val source = opened!!
                     // collect engine playback state only while the online player view is open
                     val engine by g.engine.collectAsStateWithLifecycle()
@@ -401,13 +412,15 @@ fun DownloadDialog(g: Graph, pickers: Pickers, source: Source, onDismiss: () -> 
 private fun CollectionDownloadDialog(g: Graph, pickers: Pickers) {
     val collection by g.online.collection.collectAsStateWithLifecycle()
     val c = collection ?: return
+    val spotify = remember(c.url) { provider(c.url) == "spotify" }
+    var replacing by remember(c.url) { mutableStateOf<Int?>(null) }
     var kind by remember { mutableStateOf("Original") }
     var create by remember { mutableStateOf(false) }
     var name by remember { mutableStateOf("") }
     var again by remember { mutableStateOf(false) }
     val prefs by g.prefs.state.collectAsStateWithLifecycle()
     LaunchedEffect(c.title) { if (name.isBlank()) name = c.title }
-    val all = c.rows.indices.filter { c.rows[it].playable }.toSet()
+    val all = remember(c.rows) { c.rows.indices.filter { c.rows[it].playable }.toSet() }
     val originalAudioLabel = tr("browse.format.original")
     AppModalSheet(onDismissRequest = { g.online.dismissCollection() }) {
         Column(
@@ -419,9 +432,10 @@ private fun CollectionDownloadDialog(g: Graph, pickers: Pickers) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (spotify && c.rows.isNotEmpty()) Artwork(c.rows.first().thumbnail, 40)
                 Column(Modifier.weight(1f)) {
                     Text(
-                        c.title.ifBlank { tr("browse.playlist.title") },
+                        c.title.ifBlank { tr(if (spotify) "online.spotify.import" else "browse.playlist.title") },
                         fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 2,
@@ -441,6 +455,7 @@ private fun CollectionDownloadDialog(g: Graph, pickers: Pickers) {
                     g.online.selectAll()
                 }
             }
+            if (c.message.isNotBlank()) Hint(c.message)
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 itemsIndexed(c.rows, key = { i, s -> "$i:${s.id}" }) { i, source ->
                     val checked = i in c.selected
@@ -451,21 +466,36 @@ private fun CollectionDownloadDialog(g: Graph, pickers: Pickers) {
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 7.dp),
+                            Modifier.fillMaxWidth().libraryRowPadding(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Checkbox(checked, { g.online.select(i) }, enabled = source.playable)
-                            Artwork(source.thumbnail, 40, youtubeId = source.id)
+                            Artwork(source.thumbnail, 40, youtubeId = if (spotify) "" else source.id)
                             Spacer(Modifier.width(10.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(
                                     "${i+1}. ${source.title}",
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
-                                    fontSize = 13.sp,
+                                    fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium,
                                 )
-                                Hint(source.reason.ifBlank { source.uploader })
+                                Text(
+                                    source.reason.ifBlank { source.uploader },
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (source.duration > 0) Text(time((source.duration * 1000).toLong()), fontSize = 12.sp)
+                            if (spotify) {
+                                IconAction(
+                                    "pencil",
+                                    tr("online.spotify.replaceSource"),
+                                    enabled = source.playable,
+                                    tint = if (source.overrideUrl.isBlank()) LocalContentColor.current else MaterialTheme.colorScheme.primary,
+                                ) { replacing = i }
                             }
                         }
                     }
@@ -482,14 +512,9 @@ private fun CollectionDownloadDialog(g: Graph, pickers: Pickers) {
                                 g.online.cancelCollectionLoading()
                             }
                     }
-                    if (c.message.isNotBlank()) {
-                        ModalSectionCard {
-                            Text(c.message, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
                 }
             }
-            ModalSectionCard {
+            ModalSectionCard(Modifier.heightIn(max = 290.dp).verticalScroll(rememberScrollState())) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PickMenu(kind, listOf("Original", "MP3"), label = { if (it == "Original") originalAudioLabel else it }) { kind = it }
                     Text(tr("browse.format.bestSource"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
@@ -519,6 +544,28 @@ private fun CollectionDownloadDialog(g: Graph, pickers: Pickers) {
             }
             if (prefs.musicDir.isBlank()) Hint(tr("browse.chooseFolderFirst"))
             Spacer(Modifier.height(8.dp))
+        }
+    }
+    replacing?.let { index ->
+        val row = c.rows.getOrNull(index) ?: return@let
+        var url by remember(index) { mutableStateOf(row.overrideUrl) }
+        AppModalDialog(
+            onDismissRequest = { replacing = null },
+            title = tr("online.spotify.replaceSource"),
+            subtitle = row.title,
+            actions = {
+                ModalTonalButton(tr("common.cancel")) { replacing = null }
+                ModalPrimaryButton(
+                    tr("common.save"),
+                    enabled = url.isBlank() || provider(url) in listOf("youtube", "soundcloud", "direct"),
+                ) {
+                    g.online.overrideCollectionUrl(index, url)
+                    replacing = null
+                }
+            },
+        ) {
+            Hint(tr("online.spotify.sourceHint"))
+            Input(url, { url = it }, tr("browse.directPlaceholder"))
         }
     }
 }

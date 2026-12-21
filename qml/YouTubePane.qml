@@ -9,6 +9,8 @@ FocusScope {
     required property var shell
     focus: shell.page === "Browse"
     property string shownProvider: "youtube"
+    readonly property bool spotifyTab: online.activeProvider === "spotify"
+    Component.onCompleted: shownProvider = online.activeProvider
     property var sourceViews: ({})
     Connections {
         target: online
@@ -35,23 +37,21 @@ FocusScope {
         anchors.fill: parent
         anchors.margins: Theme.pageMargin(pane.width)
         spacing: Theme.pageGap
-        RowLayout {
+        Flow {
             Layout.fillWidth: true
             spacing: 2
             Repeater {
-                model: [{id: "youtube", name: "YouTube"}, {id: "soundcloud", name: "SoundCloud"}, {id: "direct", name: Theme.t("browse.directLink")}]
+                model: [{id: "youtube", name: "YouTube"}, {id: "soundcloud", name: "SoundCloud"}, {id: "direct", name: Theme.t("browse.directLink")}, {id: "spotify", name: Theme.t("online.spotify.title")}]
                 FlatButton {
                     required property var modelData
                     objectName: "provider_" + modelData.id
                     text: modelData.name
                     leftPadding: pane.width < 420 ? 6 : 12
                     rightPadding: leftPadding
-                    Layout.minimumWidth: implicitWidth
                     checked: online.activeProvider === modelData.id
                     onClicked: online.setActiveProvider(modelData.id)
                 }
             }
-            Item { Layout.fillWidth: true }
         }
         RowLayout {
             Layout.fillWidth: true
@@ -67,8 +67,17 @@ FocusScope {
                 objectName: "youtubeSearch"
                 Layout.fillWidth: true
                 search: true
-                placeholderText: online.activeProvider === "direct" ? Theme.t("browse.directPlaceholder") : Theme.t("browse.searchPlaceholder", {provider: online.providerName})
+                placeholderText: pane.spotifyTab ? Theme.t("online.spotify.placeholder") : online.activeProvider === "direct" ? Theme.t("browse.directPlaceholder") : Theme.t("browse.searchPlaceholder", {provider: online.providerName})
                 onAccepted: pane.submitSearch()
+            }
+            FlatButton {
+                objectName: "importSpotify"
+                visible: pane.spotifyTab
+                text: pane.width > 650 ? hint : ""
+                hint: Theme.t("online.spotify.import")
+                glyph: "download"
+                primary: true
+                onClicked: online.spotify.show(query.text.trim())
             }
             HelpButton {
                 visible: online.activeProvider === "direct"
@@ -98,7 +107,7 @@ FocusScope {
             }
         }
         ColumnLayout {
-            visible: online.activeProvider !== "direct" && !shell.videoOpen && !online.results.length && !online.busy
+            visible: !pane.spotifyTab && online.activeProvider !== "direct" && !shell.videoOpen && !online.results.length && !online.busy
             Layout.fillWidth: true
             spacing: 6
             Label {
@@ -135,11 +144,11 @@ FocusScope {
                 onClicked: online.clearHistory()
             }
         }
-        Item { visible: online.activeProvider === "direct"; Layout.fillHeight: true }
+        Item { visible: pane.spotifyTab || online.activeProvider === "direct"; Layout.fillHeight: true }
         ListView {
             id: results
             objectName: "youtubeResults"
-            visible: !shell.videoOpen && online.activeProvider !== "direct"
+            visible: !pane.spotifyTab && !shell.videoOpen && online.activeProvider !== "direct"
             Layout.fillWidth: true
             Layout.fillHeight: true
             Component.onCompleted: Theme.tuneScroll(this)

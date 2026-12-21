@@ -211,9 +211,17 @@ class MainActivity : ComponentActivity() {
     private fun handle(intent: Intent?) {
         if (intent?.action == dev.sillyplayer.widget.PlayerWidget.OPEN_PLAYER)
             graph.openPlayer.value = true
-        val link = intent?.dataString ?: intent?.getStringExtra(Intent.EXTRA_TEXT) ?: return
-        if (link.startsWith("sillyplayer://pair")) graph.sync.pendingLink.value = link
-        else if (link.startsWith("http")) graph.online.search("youtube", link)
+        val raw = intent?.dataString ?: intent?.getStringExtra(Intent.EXTRA_TEXT) ?: return
+        if (raw.startsWith("sillyplayer://pair")) {
+            graph.sync.pendingLink.value = raw
+            return
+        }
+        // spotify share intents often prepend text before the url, so extract the first link
+        val extracted =
+            Regex("""(?:https?://\S+|spotify:(?:playlist|album|track):[A-Za-z0-9]{22})""", RegexOption.IGNORE_CASE)
+                .find(raw)?.value?.trimEnd('.', ',', ';', ')') ?: return
+        val prov = dev.sillyplayer.online.provider(extracted)
+        if (prov != "invalid") graph.online.search(if (prov == "spotify") "spotify" else "youtube", extracted)
     }
 
     override fun onStart() {

@@ -41,6 +41,10 @@ const QStringList kPortableSettings = {
     "discordRpcLookupCovers",
     "discordRpcUploadCovers",
     "updateNotifications",
+    "replayGainMode",
+    "autoFetchLyrics",
+    "saveLyricsSidecar",
+    "embedLyricsInTags",
 };
 
 QString tempDbPath() {

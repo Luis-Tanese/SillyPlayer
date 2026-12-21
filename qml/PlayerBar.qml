@@ -26,6 +26,15 @@ FocusScope {
     Rectangle {
         anchors.fill: parent
         color: Theme.base
+        radius: bar.shell ? bar.shell.cornerRadius : 0
+        // keep top corners square while letting bottom corners follow the rounded window frame (qt 6.4 has no per-corner radius)
+        Rectangle {
+            visible: bar.shell && bar.shell.cornerRadius > 0
+            anchors.top: parent.top
+            width: parent.width
+            height: Math.min(parent.height / 2, bar.shell.cornerRadius)
+            color: Theme.base
+        }
         Rectangle {
             width: parent.width
             height: 1
@@ -140,6 +149,13 @@ FocusScope {
                 hint: app.currentLiked ? Theme.t("player.likeRemove") : Theme.t("player.likeAdd")
                 checked: app.currentLiked
                 onClicked: app.like(app.current.id)
+            }
+            FlatButton {
+                objectName: "openLyrics"
+                glyph: "mic-vocal"
+                hint: Theme.t("player.lyrics.title")
+                enabled: !!app.current.id
+                onClicked: shell.expand(true)
             }
             FlatButton {
                 glyph: "list-music"

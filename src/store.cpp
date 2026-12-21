@@ -26,7 +26,7 @@ Store::Store(const QString &path) {
                           .toMap()
                           .value("user_version")
                           .toInt();
-  if (version > 11)
+  if (version > 12)
     throw std::runtime_error(
         "Database was created by a newer SillyPlayer version");
   if (!version) {
@@ -220,6 +220,34 @@ Store::Store(const QString &path) {
       exec("PRAGMA user_version=11");
     if(!ok || !m_db.commit()){m_db.rollback();throw std::runtime_error(m_error.toStdString());}
   }
+  if(version<12) {
+    if(version) {
+      QString backup=path+".before-v12.sqlite3";
+      if(QFile::exists(backup))backup+="."+QUuid::createUuid().toString(QUuid::WithoutBraces);
+      if(!exec("VACUUM INTO ?",{backup}))throw std::runtime_error(m_error.toStdString());
+    }
+    if(!m_db.transaction())throw std::runtime_error("Cannot begin lyrics migration");
+    // keep lyrics in their own table so tracks cache stays lean and sync never hits track field caps
+    bool ok=exec("CREATE TABLE IF NOT EXISTS track_lyrics("
+                 "track TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,"
+                 "lyrics TEXT NOT NULL DEFAULT '',"
+                 "isSynced INTEGER NOT NULL DEFAULT 0,"
+                 "source TEXT NOT NULL DEFAULT '',"
+                 "offsetMs INTEGER NOT NULL DEFAULT 0,"
+                 "picked INTEGER NOT NULL DEFAULT 0,"
+                 "suppressed INTEGER NOT NULL DEFAULT 0,"
+                 "fetchedAt INTEGER NOT NULL DEFAULT 0,"
+                 "updatedAt INTEGER NOT NULL DEFAULT 0)");
+    for(const auto &action:QStringList{"INSERT","UPDATE","DELETE"}) {
+      const QString ref = action=="DELETE" ? QString("OLD") : QString("NEW");
+      if(ok) ok=exec("CREATE TRIGGER IF NOT EXISTS sync_track_lyrics_"+action+" AFTER "+action+
+                     " ON track_lyrics WHEN (SELECT applying FROM sync_control WHERE id=1)=0 BEGIN "
+                     "INSERT INTO sync_dirty(entity,key,generation) VALUES('lyrics',"+ref+".track,1) "
+                     "ON CONFLICT(entity,key) DO UPDATE SET generation=generation+1; END");
+    }
+    if(ok) ok=exec("PRAGMA user_version=12");
+    if(!ok || !m_db.commit()){m_db.rollback();throw std::runtime_error(m_error.toStdString());}
+  }
   if(!m_db.transaction())throw std::runtime_error("Cannot register collection order journal");
   bool orderOk=true;
   for(const auto &event:QStringList{"INSERT","UPDATE","DELETE"}) {
@@ -291,6 +319,7 @@ bool Store::exec(const QString &sql, const QVariantList &args) {
     // keep per-table serials so 5s listening flushes and 15s position saves dont blow away track/settings caches
     const bool touchesTracks = sql.contains("tracks",Qt::CaseInsensitive) || sql.contains("likes",Qt::CaseInsensitive);
     if (touchesTracks) ++tracksRev;
+    if (sql.contains("track_lyrics",Qt::CaseInsensitive)) ++lyricsRev;
     if (sql.contains("roots",Qt::CaseInsensitive) && !sql.contains("track_roots",Qt::CaseInsensitive)) ++rootsRev;
     if (sql.contains("settings",Qt::CaseInsensitive)) {
       const QString key = args.isEmpty() ? QString() : args.first().toString();

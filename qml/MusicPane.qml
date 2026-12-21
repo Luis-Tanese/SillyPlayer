@@ -916,6 +916,8 @@ Item {
             }
         }
     }
+    readonly property bool lyricsVisible: !!expandedPlayerLoader.item && expandedPlayerLoader.item.lyricsVisible
+    readonly property bool lyricsModal: !!expandedPlayerLoader.item && expandedPlayerLoader.item.lyricsModal
     Loader {
         id: expandedPlayerLoader
         anchors.fill: parent

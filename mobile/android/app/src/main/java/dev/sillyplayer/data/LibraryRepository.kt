@@ -943,7 +943,7 @@ class LibraryRepository(private val g: Graph) {
         check(clearingFolder.compareAndSet(false, true)) { "Folder clearing is already running" }
         clearFolderStatus.value = "Preparing to clear audio folder…"
         try {
-            g.downloadMutex.withLock {
+            g.withExclusiveDownloads {
                 g.syncGate.withLock {
                     g.fileGate.withLock {
                         check(!g.resetting.value) { "Library reset is in progress" }
@@ -1057,6 +1057,7 @@ class LibraryRepository(private val g: Graph) {
                                 for (chunk in affectedTrackIds.chunked(400)) {
                                     g.dao.deleteMembersByTrackIds(chunk)
                                     g.dao.deleteLikesByTrackIds(chunk)
+                                    g.dao.deleteLyricsByTrackIds(chunk)
                                     g.dao.deleteTrashByTrackIds(chunk)
                                     g.dao.deleteOutboxForKeys(chunk)
                                     g.dao.deleteReplicasForKeys(chunk)
@@ -1081,7 +1082,7 @@ class LibraryRepository(private val g: Graph) {
     suspend fun copyAppStoredMusic() {
         check(copyingMusic.compareAndSet(false, true)) { "Music copy is already running" }
         try {
-            g.downloadMutex.withLock {
+            g.withExclusiveDownloads {
                 g.syncGate.withLock {
                     g.fileGate.withLock {
                         check(!g.resetting.value) { "Library reset is in progress" }

@@ -13,6 +13,7 @@
   <file>assets/icons/chevron-down.svg</file>
   <file>assets/icons/chevron-right.svg</file>
   <file>assets/icons/chevron-up.svg</file>
+  <file>assets/icons/circle-help.svg</file>
   <file>assets/icons/clock.svg</file>
   <file>assets/icons/copy.svg</file>
   <file>assets/icons/download.svg</file>
@@ -21,6 +22,7 @@
   <file>assets/icons/fast-forward.svg</file>
   <file>assets/icons/file-input.svg</file>
   <file>assets/icons/file-output.svg</file>
+  <file>assets/icons/file-text.svg</file>
   <file>assets/icons/files.svg</file>
   <file>assets/icons/folder.svg</file>
   <file>assets/icons/folder-search.svg</file>
@@ -42,6 +44,7 @@
   <file>assets/icons/list-start.svg</file>
   <file>assets/icons/list-x.svg</file>
   <file>assets/icons/maximize.svg</file>
+  <file>assets/icons/mic-vocal.svg</file>
   <file>assets/icons/minimize.svg</file>
   <file>assets/icons/moon.svg</file>
   <file>assets/icons/music-2.svg</file>

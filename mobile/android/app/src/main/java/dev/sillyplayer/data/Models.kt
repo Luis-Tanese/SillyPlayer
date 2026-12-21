@@ -73,6 +73,20 @@ data class Member(
 @Serializable @Entity(tableName = "likes") data class Like(@PrimaryKey val track: String)
 
 @Serializable
+@Entity(tableName = "track_lyrics")
+data class TrackLyrics(
+    @PrimaryKey val track: String,
+    val lyrics: String = "",
+    val isSynced: Boolean = false,
+    val source: String = "",
+    val offsetMs: Int = 0,
+    val picked: Boolean = false,
+    val suppressed: Boolean = false,
+    val fetchedAt: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+@Serializable
 @Entity(tableName = "roots")
 data class Root(
     @PrimaryKey val id: String = uuid(),
@@ -91,6 +105,10 @@ data class DownloadJob(
     val title: String,
     val uploader: String = "",
     val artist: String = "Unknown artist",
+    val album: String = "",
+    val year: Int = 0,
+    val trackNumber: Int = 0,
+    val overrideUrl: String = "",
     val art: String = "",
     val kind: String = "Original",
     val destination: String,
@@ -288,6 +306,9 @@ data class Preferences(
     val stereoBalance: Float = 0f,
     val monoAudio: Boolean = false,
     val crossfeed: Boolean = false,
+    val replayGainMode: String = "off",
+    val autoFetchLyrics: Boolean = true,
+    val embedLyricsInTags: Boolean = false,
     val deviceEqProfiles: Map<String, DeviceEqProfile> = emptyMap(),
     val pauseFade: Boolean = false,
     val fadeMs: Int = 300,
@@ -323,6 +344,11 @@ data class Source(
     val title: String = "",
     val uploader: String = "",
     val artist: String = "Unknown artist",
+    val album: String = "",
+    val albumArtist: String = "",
+    val year: Int = 0,
+    val trackNumber: Int = 0,
+    val overrideUrl: String = "",
     val url: String = "",
     val thumbnail: String = "",
     val duration: Double = 0.0,

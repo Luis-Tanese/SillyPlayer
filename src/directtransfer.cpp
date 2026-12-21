@@ -40,7 +40,7 @@ void DirectTransfer::request(bool resume) {
   }
   if (!network) network = new QNetworkAccessManager(this);
   reply=network->get(req);
-  reply->setReadBufferSize(256*1024);
+  reply->setReadBufferSize(512*1024);
   auto current=reply;
   connect(current,&QNetworkReply::readyRead,this,&DirectTransfer::drain);
   connect(current,&QNetworkReply::finished,this,[this,current] {
@@ -103,7 +103,7 @@ bool DirectTransfer::acceptHeaders() {
 void DirectTransfer::drain() {
   if (done || !reply || restartPending || !failure.isEmpty() || !acceptHeaders()) return;
   while (reply->bytesAvailable()>0) {
-    const auto bytes=reply->read(64*1024);
+    const auto bytes=reply->read(128*1024);
     if (bytes.isEmpty()) break;
     if (file.write(bytes)!=bytes.size()) { failure="Cannot write audio: "+file.errorString(); reply->abort(); return; }
   }

@@ -10,6 +10,7 @@ val LibraryResetStatements =
         "DELETE FROM jobs",
         "DELETE FROM members",
         "DELETE FROM likes",
+        "DELETE FROM track_lyrics",
         "DELETE FROM collections",
         "DELETE FROM plays",
         "DELETE FROM counters",

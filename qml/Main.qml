@@ -11,8 +11,28 @@ ApplicationWindow {
     minimumWidth: 620
     minimumHeight: 540
     visible: true
+    flags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinimizeButtonHint | Qt.WindowMaximizeButtonHint | Qt.WindowSystemMenuHint
     title: "SillyPlayer"
-    color: Theme.bg
+    readonly property bool useQmlRoundedCorners: Qt.platform.os !== "windows"
+    readonly property bool windowMaximizedState: visibility === Window.Maximized || visibility === Window.FullScreen
+    readonly property int cornerRadius: useQmlRoundedCorners && !windowMaximizedState ? 8 : 0
+    color: useQmlRoundedCorners ? "transparent" : Theme.bg
+    background: Rectangle {
+        color: Theme.bg
+        radius: root.cornerRadius
+    }
+    function toggleMaximize() {
+        if (visibility === Window.Maximized || visibility === Window.FullScreen)
+            showNormal();
+        else
+            showMaximized();
+    }
+    function toggleFullscreen() {
+        if (visibility === Window.FullScreen)
+            showNormal();
+        else
+            showFullScreen();
+    }
     property string page: "Music"
     property bool geometryReady: false
     Component.onCompleted: {
@@ -69,6 +89,12 @@ ApplicationWindow {
     onXChanged: if (geometryReady && visibility === Window.Windowed) windowStateSaver.restart()
     onYChanged: if (geometryReady && visibility === Window.Windowed) windowStateSaver.restart()
     onVisibilityChanged: if (geometryReady && (visibility === Window.Windowed || visibility === Window.Maximized)) windowStateSaver.restart()
+    property bool showLyrics: false
+    Binding {
+        target: app.lyrics
+        property: "panelActive"
+        value: root.visible && root.visibility !== Window.Minimized && root.expanded && musicPane.lyricsVisible
+    }
     property bool expanded: false
     onExpandedChanged: if (!expanded) pageTrimTimer.restart()
     property bool updateBannerDismissed: false
@@ -87,7 +113,7 @@ ApplicationWindow {
     property bool videoVisible: videoOpen && !expanded && (page === "Browse" || (page === "Split" && (width >= 960 || narrowPane.currentIndex === 1)))
     property bool playerKeyboard: expanded || compactPlayer.activeFocus || videoKeyboard
     // track settingsPane and lazy dialog modals too so global shortcuts stay paused when dialogs are open
-    property bool modalActive: !!(libraryToolsLoader.item && libraryToolsLoader.item.opened) || !!(playlistDownloadLoader.item && playlistDownloadLoader.item.opened) || !!(sleepDialogLoader.item && sleepDialogLoader.item.opened) || musicPane.bulkModalActive || musicPane.menuOpen || !!(settingsPaneLoader.item && settingsPaneLoader.item.modalActive) || errorDialog.opened || nameDialog.opened || deleteDialog.opened || removeDuplicatesDialog.opened || !!(addDialogLoader.item && addDialogLoader.item.opened) || !!(metadataDialogsLoader.item && metadataDialogsLoader.item.modalActive) || !!(infoDialogLoader.item && infoDialogLoader.item.opened) || !!(speedDialogLoader.item && speedDialogLoader.item.opened) || !!(songVolumeLoader.item && songVolumeLoader.item.opened) || !!(eqDialogLoader.item && eqDialogLoader.item.opened) || !!(downloadDialogsLoader.item && downloadDialogsLoader.item.modalActive) || !!(addSongsLoader.item && addSongsLoader.item.opened) || detailsDialog.opened || trashDialog.opened || linkDialog.opened || songMenu.opened || expandedMenu.opened || collectionActions.opened
+    property bool modalActive: musicPane.lyricsModal || !!(spotifyImportLoader.item && spotifyImportLoader.item.opened) || !!(libraryToolsLoader.item && libraryToolsLoader.item.opened) || !!(playlistDownloadLoader.item && playlistDownloadLoader.item.opened) || !!(sleepDialogLoader.item && sleepDialogLoader.item.opened) || musicPane.bulkModalActive || musicPane.menuOpen || !!(settingsPaneLoader.item && settingsPaneLoader.item.modalActive) || errorDialog.opened || nameDialog.opened || deleteDialog.opened || removeDuplicatesDialog.opened || !!(addDialogLoader.item && addDialogLoader.item.opened) || !!(metadataDialogsLoader.item && metadataDialogsLoader.item.modalActive) || !!(infoDialogLoader.item && infoDialogLoader.item.opened) || !!(speedDialogLoader.item && speedDialogLoader.item.opened) || !!(songVolumeLoader.item && songVolumeLoader.item.opened) || !!(eqDialogLoader.item && eqDialogLoader.item.opened) || !!(downloadDialogsLoader.item && downloadDialogsLoader.item.modalActive) || !!(addSongsLoader.item && addSongsLoader.item.opened) || detailsDialog.opened || trashDialog.opened || linkDialog.opened || songMenu.opened || expandedMenu.opened || collectionActions.opened
     Timer {
         id: pageTrimTimer
         interval: 250
@@ -163,9 +189,10 @@ ApplicationWindow {
         if (page !== target) { musicPane.clearSelection(); musicPane.cancelReorder(); }
         page = target;
     }
-    function expand() {
+    function expand(withLyrics) {
         if (!app.current.id)
             return;
+        showLyrics = !!withLyrics;
         returnPage = page;
         page = "Music";
         expanded = true;
@@ -307,6 +334,20 @@ ApplicationWindow {
         }
     }
     Connections {
+        target: online.spotify
+        function onOpened() {
+            const item = root.openLazy(spotifyImportLoader, "qrc:/qml/SpotifyImportDialog.qml");
+            if (item) item.openWithState();
+        }
+    }
+    Loader {
+        id: spotifyImportLoader
+        Connections {
+            target: spotifyImportLoader.item
+            function onClosed() { root.scheduleUnload(spotifyImportLoader); }
+        }
+    }
+    Connections {
         target: online.playlist
         function onOpened() {
             const item = root.openLazy(playlistDownloadLoader, "qrc:/qml/PlaylistDownloadDialog.qml");
@@ -432,6 +473,11 @@ ApplicationWindow {
         onActivated: musicPane.selectAll()
     }
     Shortcut {
+        sequence: "F11"
+        context: Qt.ApplicationShortcut
+        onActivated: root.toggleFullscreen()
+    }
+    Shortcut {
         sequence: "Escape"
         enabled: !root.modalActive
         onActivated: {
@@ -455,6 +501,27 @@ ApplicationWindow {
 
     header: Item {
         height: 56
+        // drag empty bar space to move window and double-click to toggle maximize across x11, wayland, and windows
+        MouseArea {
+            id: titleDragArea
+            anchors.fill: parent
+            property real pressX: 0
+            property real pressY: 0
+            property bool moveStarted: false
+            onPressed: function(mouse) {
+                pressX = mouse.x;
+                pressY = mouse.y;
+                moveStarted = false;
+            }
+            onPositionChanged: function(mouse) {
+                if (!pressed || moveStarted) return;
+                if (Math.abs(mouse.x - pressX) > 4 || Math.abs(mouse.y - pressY) > 4) {
+                    moveStarted = true;
+                    root.startSystemMove();
+                }
+            }
+            onDoubleClicked: root.toggleMaximize()
+        }
         Rectangle {
             anchors.bottom: parent.bottom
             height: 1
@@ -464,7 +531,7 @@ ApplicationWindow {
         RowLayout {
             anchors.fill: parent
             anchors.leftMargin: Theme.pageMargin(root.width)
-            anchors.rightMargin: Theme.pageMargin(root.width)
+            anchors.rightMargin: 10
             spacing: 5
             Image {
                 source: "qrc:/assets/brand/silly-cat.png"
@@ -509,6 +576,179 @@ ApplicationWindow {
                 checked: root.page === "Settings"
                 onClicked: root.navigate("Settings")
             }
+            Rectangle {
+                Layout.preferredWidth: 1
+                Layout.preferredHeight: 20
+                Layout.leftMargin: 6
+                Layout.rightMargin: 4
+                color: Theme.separator
+            }
+            ToolButton {
+                id: winMinBtn
+                objectName: "windowMinimizeButton"
+                implicitWidth: 36
+                implicitHeight: 32
+                padding: 0
+                onClicked: root.showMinimized()
+                ToolTip.visible: hovered
+                ToolTip.text: Theme.t("window.minimize")
+                Accessible.name: Theme.t("window.minimize")
+                contentItem: Item {
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 11
+                        height: 1.5
+                        radius: 0.75
+                        color: winMinBtn.hovered ? Theme.text : Theme.muted
+                    }
+                }
+                background: Rectangle {
+                    radius: Theme.controlRadius
+                    color: winMinBtn.down ? Theme.hover : winMinBtn.hovered ? Qt.alpha(Theme.hover, 0.7) : "transparent"
+                }
+            }
+            ToolButton {
+                id: winMaxBtn
+                objectName: "windowMaximizeButton"
+                implicitWidth: 36
+                implicitHeight: 32
+                padding: 0
+                onClicked: root.toggleMaximize()
+                ToolTip.visible: hovered
+                ToolTip.text: root.windowMaximizedState ? Theme.t("window.restore") : Theme.t("window.maximize")
+                Accessible.name: root.windowMaximizedState ? Theme.t("window.restore") : Theme.t("window.maximize")
+                contentItem: Item {
+                    // single square when windowed, layered restore squares when maximized or fullscreen
+                    Rectangle {
+                        visible: !root.windowMaximizedState
+                        anchors.centerIn: parent
+                        width: 10
+                        height: 10
+                        radius: 1.5
+                        color: "transparent"
+                        border.width: 1.5
+                        border.color: winMaxBtn.hovered ? Theme.text : Theme.muted
+                    }
+                    Item {
+                        visible: root.windowMaximizedState
+                        anchors.centerIn: parent
+                        width: 11
+                        height: 11
+                        Rectangle {
+                            x: 3
+                            y: 0
+                            width: 8
+                            height: 8
+                            radius: 1.2
+                            color: "transparent"
+                            border.width: 1.3
+                            border.color: winMaxBtn.hovered ? Theme.text : Theme.muted
+                        }
+                        Rectangle {
+                            x: 0
+                            y: 3
+                            width: 8
+                            height: 8
+                            radius: 1.2
+                            color: winMaxBtn.hovered ? Theme.hover : Theme.bg
+                            border.width: 1.3
+                            border.color: winMaxBtn.hovered ? Theme.text : Theme.muted
+                        }
+                    }
+                }
+                background: Rectangle {
+                    radius: Theme.controlRadius
+                    color: winMaxBtn.down ? Theme.hover : winMaxBtn.hovered ? Qt.alpha(Theme.hover, 0.7) : "transparent"
+                }
+            }
+            ToolButton {
+                id: winCloseBtn
+                objectName: "windowCloseButton"
+                implicitWidth: 36
+                implicitHeight: 32
+                padding: 0
+                onClicked: root.close()
+                ToolTip.visible: hovered
+                ToolTip.text: Theme.t("window.close")
+                Accessible.name: Theme.t("window.close")
+                contentItem: Item {
+                    AppIcon {
+                        anchors.centerIn: parent
+                        glyph: "x"
+                        width: 15
+                        height: 15
+                        color: winCloseBtn.hovered || winCloseBtn.down ? "#ffffff" : Theme.muted
+                    }
+                }
+                background: Rectangle {
+                    radius: Theme.controlRadius
+                    color: winCloseBtn.down ? Qt.darker(Theme.danger, 1.15) : winCloseBtn.hovered ? Theme.danger : "transparent"
+                }
+            }
+        }
+    }
+    // frameless resize edges and corners for linux x11, wayland, and windows fallback when windowed
+    Item {
+        parent: Overlay.overlay
+        anchors.fill: parent
+        z: 9999
+        visible: root.visibility === Window.Windowed
+        readonly property int edge: 6
+        readonly property int corner: 10
+        Rectangle {
+            anchors.fill: parent
+            color: "transparent"
+            radius: root.cornerRadius
+            border.width: 1
+            border.color: Theme.separator
+        }
+        MouseArea {
+            anchors { top: parent.top; left: parent.left; right: parent.right; leftMargin: parent.corner; rightMargin: parent.corner }
+            height: parent.edge
+            cursorShape: Qt.SizeVerCursor
+            onPressed: root.startSystemResize(Qt.TopEdge)
+        }
+        MouseArea {
+            anchors { bottom: parent.bottom; left: parent.left; right: parent.right; leftMargin: parent.corner; rightMargin: parent.corner }
+            height: parent.edge
+            cursorShape: Qt.SizeVerCursor
+            onPressed: root.startSystemResize(Qt.BottomEdge)
+        }
+        MouseArea {
+            anchors { left: parent.left; top: parent.top; bottom: parent.bottom; topMargin: parent.corner; bottomMargin: parent.corner }
+            width: parent.edge
+            cursorShape: Qt.SizeHorCursor
+            onPressed: root.startSystemResize(Qt.LeftEdge)
+        }
+        MouseArea {
+            anchors { right: parent.right; top: parent.top; bottom: parent.bottom; topMargin: parent.corner; bottomMargin: parent.corner }
+            width: parent.edge
+            cursorShape: Qt.SizeHorCursor
+            onPressed: root.startSystemResize(Qt.RightEdge)
+        }
+        MouseArea {
+            anchors { top: parent.top; left: parent.left }
+            width: parent.corner; height: parent.corner
+            cursorShape: Qt.SizeFDiagCursor
+            onPressed: root.startSystemResize(Qt.TopEdge | Qt.LeftEdge)
+        }
+        MouseArea {
+            anchors { top: parent.top; right: parent.right }
+            width: parent.corner; height: parent.corner
+            cursorShape: Qt.SizeBDiagCursor
+            onPressed: root.startSystemResize(Qt.TopEdge | Qt.RightEdge)
+        }
+        MouseArea {
+            anchors { bottom: parent.bottom; left: parent.left }
+            width: parent.corner; height: parent.corner
+            cursorShape: Qt.SizeBDiagCursor
+            onPressed: root.startSystemResize(Qt.BottomEdge | Qt.LeftEdge)
+        }
+        MouseArea {
+            anchors { bottom: parent.bottom; right: parent.right }
+            width: parent.corner; height: parent.corner
+            cursorShape: Qt.SizeFDiagCursor
+            onPressed: root.startSystemResize(Qt.BottomEdge | Qt.RightEdge)
         }
     }
     ColumnLayout {
@@ -662,6 +902,15 @@ ApplicationWindow {
         onClosed: pageTrimTimer.restart()
         background: Rectangle {
             color: Theme.base
+            radius: root.cornerRadius
+            Rectangle {
+                visible: root.cornerRadius > 0
+                anchors.left: parent.left
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                width: Math.min(parent.width / 2, root.cornerRadius)
+                color: Theme.base
+            }
         }
         Loader {
             id: queueDrawerLoader

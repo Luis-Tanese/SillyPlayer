@@ -17,6 +17,8 @@
 #include "fontmanager.h"
 #include "autoeq.h"
 #include "scrobbler.h"
+#include "lyrics.h"
+#include "spotify.h"
 #include <QBuffer>
 #include <QDateTime>
 #include <QJsonDocument>
@@ -1671,6 +1673,108 @@ int main(int argc, char **argv) {
       CHECK(qualifiedCount == 1 && app.scrobbler.queuedCount() == qBefore + 1); QObject::disconnect(qConn);
       app.scrobbler.enqueueScrobble(st); CHECK(app.scrobbler.queuedCount() == qBefore + 2);
       app.setSettings({{"listenBrainzEnabled", false}, {"listenBrainzToken", ""}, {"listenBrainzUrl", "https://api.listenbrainz.org"}});
+    }
+    // lyrics parser, plausibility checks, and timeline scaling
+    {
+      CHECK(!LyricsManager::looksSynced("[Verse 1]\nHello world\n[Chorus]\nSing along"));
+      CHECK(LyricsManager::looksSynced("[00:10.00]First line\n[00:15.50]Second line"));
+      const QString lrc =
+          "[offset:+250]\n"
+          "[length:03:20.00]\n"
+          "[00:10.00][00:40.00]Chorus line\n"
+          "[00:20.00]Verse line\n"
+          "[00:25.00]Synced by Someone\n"
+          "[03:10.00]Outro line\n";
+      const auto parsed = LyricsManager::parse(lrc, 160.0);
+      CHECK(parsed.synced && parsed.tagOffsetMs == 250 && parsed.lengthMs == 200000);
+      // 4 lines after stripping credit line and expanding multi-timestamp chorus
+      CHECK(parsed.lines.size() == 4);
+      // timestamps scaled by 160 / 200 = 0.8 for nightcore/sped-up playback
+      CHECK(parsed.lines[0].timeMs == 8000 && parsed.lines[0].text == "Chorus line");
+      CHECK(parsed.lines[1].timeMs == 16000 && parsed.lines[1].text == "Verse line");
+      CHECK(parsed.lines[2].timeMs == 32000 && parsed.lines[2].text == "Chorus line");
+      CHECK(parsed.lines[3].timeMs == 152000 && parsed.lines[3].text == "Outro line");
+      CHECK(LyricsManager::isPlausible(parsed, 160.0));
+      CHECK(LyricsManager::timelineMisfit(parsed, 160.0) < 0.1);
+      const auto tooShort = LyricsManager::parse("[00:10.00]A\n[00:30.00]B\n");
+      CHECK(!LyricsManager::isPlausible(tooShort, 180.0));
+      CHECK(LyricsManager::timelineMisfit(tooShort, 180.0) > 0.5);
+    }
+    // spotify url parsing and candidate matching
+    {
+      const QString id = "37i9dQZF1DXcBWIGoYBM5M";
+      const auto pl = SpotifyImporter::parseUrl("https://open.spotify.com/playlist/" + id + "?si=abc");
+      CHECK(pl["kind"].toString() == "playlist" && pl["id"].toString() == id);
+      const auto al = SpotifyImporter::parseUrl("https://open.spotify.com/album/" + id);
+      CHECK(al["kind"].toString() == "album" && al["id"].toString() == id);
+      const auto tr = SpotifyImporter::parseUrl("https://open.spotify.com/track/" + id);
+      CHECK(tr["kind"].toString() == "track" && tr["id"].toString() == id);
+      const auto intl = SpotifyImporter::parseUrl("https://open.spotify.com/intl-de/playlist/" + id);
+      CHECK(intl["kind"].toString() == "playlist" && intl["id"].toString() == id);
+      const auto uri = SpotifyImporter::parseUrl("spotify:track:" + id);
+      CHECK(uri["kind"].toString() == "track" && uri["id"].toString() == id && uri["url"].toString() == "https://open.spotify.com/track/" + id);
+      const auto shortLink = SpotifyImporter::parseUrl("https://spotify.link/abc123");
+      CHECK(shortLink["kind"].toString() == "short");
+      CHECK(SpotifyImporter::parseUrl("https://example.com/playlist/" + id).isEmpty());
+      CHECK(SpotifyImporter::parseUrl("not a url").isEmpty());
+
+      SpotifyMatcher::Target tgt;
+      tgt.title = "Midnight City";
+      tgt.artist = "M83";
+      tgt.artists = {"M83"};
+      tgt.durationSec = 243.0;
+      const QVector<SpotifyMatcher::Candidate> cands{
+          {"c0", "Midnight City (Live Remix)", "Fan Channel", "https://youtube.com/watch?v=0", 243.0, 500000, false, -1},
+          {"c1", "Midnight City", "M83 - Topic", "https://youtube.com/watch?v=1", 243.0, 100000, true, -1},
+          {"c2", "Midnight City", "M83 - Topic", "https://youtube.com/watch?v=2", 420.0, 900000, true, -1},
+      };
+      CHECK(SpotifyMatcher::scoreCandidate(tgt, cands[1]) > SpotifyMatcher::scoreCandidate(tgt, cands[0]));
+      CHECK(SpotifyMatcher::scoreCandidate(tgt, cands[2]) < 0.0);
+      CHECK(SpotifyMatcher::pickBest(tgt, cands) == 1);
+    }
+    // sync round-trip for lyrics keeps manual picks over auto-fetched and syncs offsetMs
+    {
+      const QString tid = "fa1";
+      store.exec("DELETE FROM track_lyrics WHERE track=?", {tid});
+      const auto autoRes = app.sync.exchange(
+          "peer-lyrics",
+          QVariantList{QVariantMap{
+              {"opId", "lyr-op-1"},
+              {"entity", "lyrics"},
+              {"key", tid},
+              {"base", 0},
+              {"payload", QVariantMap{{"track", tid}, {"lyrics", "[00:05.00]Auto"}, {"isSynced", true}, {"source", "lrclib"}, {"offsetMs", 150}, {"picked", false}, {"suppressed", false}, {"fetchedAt", 100}, {"updatedAt", 100}}},
+          }},
+          true);
+      CHECK(!autoRes.contains("error") && autoRes["results"].toList().first().toMap()["status"].toString() == "applied");
+      const auto manualRes = app.sync.exchange(
+          "peer-lyrics",
+          QVariantList{QVariantMap{
+              {"opId", "lyr-op-2"},
+              {"entity", "lyrics"},
+              {"key", tid},
+              {"base", 1},
+              {"payload", QVariantMap{{"track", tid}, {"lyrics", "[00:05.00]Manual"}, {"isSynced", true}, {"source", "manual"}, {"offsetMs", -300}, {"picked", true}, {"suppressed", false}, {"fetchedAt", 50}, {"updatedAt", 50}}},
+          }},
+          true);
+      CHECK(!manualRes.contains("error") && manualRes["results"].toList().first().toMap()["status"].toString() == "applied");
+      const auto staleAuto = app.sync.exchange(
+          "peer-lyrics",
+          QVariantList{QVariantMap{
+              {"opId", "lyr-op-3"},
+              {"entity", "lyrics"},
+              {"key", tid},
+              {"base", 2},
+              {"payload", QVariantMap{{"track", tid}, {"lyrics", "[00:05.00]Newer Auto"}, {"isSynced", true}, {"source", "lrclib"}, {"offsetMs", 900}, {"picked", false}, {"suppressed", false}, {"fetchedAt", 999}, {"updatedAt", 999}}},
+          }},
+          true);
+      CHECK(!staleAuto.contains("error"));
+      const auto row = store.rows("SELECT lyrics,source,offsetMs,picked FROM track_lyrics WHERE track=?", {tid}).value(0).toMap();
+      CHECK(row["lyrics"].toString() == "[00:05.00]Manual");
+      CHECK(row["source"].toString() == "manual");
+      CHECK(row["offsetMs"].toInt() == -300);
+      CHECK(row["picked"].toInt() == 1);
+      store.exec("DELETE FROM track_lyrics WHERE track=?", {tid});
     }
 
     const auto resetRes = app.resetDesktopLibrary(false);

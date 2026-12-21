@@ -798,6 +798,18 @@ void Player::applyAudioOutputProps() {
   if (!m) return;
   const QByteArray dev = selectedAudioDevice.trimmed().isEmpty() ? QByteArray("auto") : selectedAudioDevice.toUtf8();
   mpv_set_property_string(m, "audio-device", dev.constData());
+  const QByteArray rg = replayGain.toUtf8();
+  mpv_set_property_string(m, "replaygain", rg.constData());
+}
+
+void Player::setReplayGainMode(const QString &mode) {
+  const QString normalized = (mode == "track" || mode == "album") ? mode : QStringLiteral("no");
+  if (replayGain == normalized) return;
+  replayGain = normalized;
+  if (m) {
+    const QByteArray rg = replayGain.toUtf8();
+    mpv_set_property_string(m, "replaygain", rg.constData());
+  }
 }
 
 void Player::rebuildEqFilter() {

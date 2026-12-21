@@ -29,11 +29,18 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 
 @Composable
-fun PlaybackPosition(g: Graph, online: Boolean = false, content: @Composable (Long) -> Unit) {
+internal fun PlaybackPosition(g: Graph, online: Boolean): State<Long> {
     val engine by g.engine.collectAsStateWithLifecycle()
     val fallback = remember { MutableStateFlow(PlaybackProgress()) }
-    val progress by (engine?.progress ?: fallback).collectAsStateWithLifecycle()
-    content(if (online) progress.onlinePosition else progress.musicPosition)
+    val progress = (engine?.progress ?: fallback).collectAsStateWithLifecycle()
+    return remember(progress, online) {
+        derivedStateOf { if (online) progress.value.onlinePosition else progress.value.musicPosition }
+    }
+}
+
+@Composable
+fun PlaybackPosition(g: Graph, online: Boolean = false, content: @Composable (Long) -> Unit) {
+    content(PlaybackPosition(g, online).value)
 }
 
 @Composable
@@ -270,117 +277,140 @@ fun ExpandedPlayer(
 ) {
     val engine by g.engine.collectAsStateWithLifecycle()
     var menu by remember { mutableStateOf(false) }
+    var lyricsOpen by remember { mutableStateOf(false) }
     var sleep by remember { mutableStateOf(false) }
     val duration =
         if (state.owner == "music") state.duration else ((track?.duration ?: 0.0) * 1000).toLong()
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            IconAction("arrow-left", tr("common.back")) { onBack() }
-            Spacer(Modifier.weight(1f))
-            IconAction("list-music", tr("player.queue")) { onQueue() }
-            Box {
-                IconAction("ellipsis", tr("player.options")) { menu = true }
-                DropdownMenu(menu, { menu = false }) {
-                    fun runAction(action: String) {
-                        menu = false
-                        track?.let { onAction(it, action) }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val lyricsHeight = (maxHeight - 260.dp).coerceAtLeast(220.dp)
+        Column(
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                IconAction("arrow-left", tr("common.back")) { onBack() }
+                Spacer(Modifier.weight(1f))
+                IconAction(
+                    "mic-vocal",
+                    tr("player.lyrics.title"),
+                    enabled = track != null || lyricsOpen,
+                    tint = if (lyricsOpen) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+                ) { lyricsOpen = !lyricsOpen }
+                IconAction("list-music", tr("player.queue")) { onQueue() }
+                Box {
+                    IconAction("ellipsis", tr("player.options")) { menu = true }
+                    DropdownMenu(menu, { menu = false }) {
+                        fun runAction(action: String) {
+                            menu = false
+                            track?.let { onAction(it, action) }
+                        }
+                        ActionMenuItem("player.sleepTimer") {
+                            sleep = true
+                            menu = false
+                        }
+                        ActionMenuItem("player.speed") { runAction("speed") }
+                        ActionMenuItem("player.songVolume") { runAction("volume") }
+                        ActionMenuItem("player.eq") { runAction("eq") }
+                        ActionMenuItem("music.bulk.addToPlaylist") { runAction("add") }
+                        ActionMenuItem("player.metadata.title") { runAction("metadata") }
+                        ActionMenuItem("player.songInfo") { runAction("info") }
+                        ActionMenuItem("player.sourceLink") { runAction("link") }
                     }
-                    ActionMenuItem("player.sleepTimer") {
-                        sleep = true
-                        menu = false
-                    }
-                    ActionMenuItem("player.speed") { runAction("speed") }
-                    ActionMenuItem("player.songVolume") { runAction("volume") }
-                    ActionMenuItem("player.eq") { runAction("eq") }
-                    ActionMenuItem("music.bulk.addToPlaylist") { runAction("add") }
-                    ActionMenuItem("player.metadata.title") { runAction("metadata") }
-                    ActionMenuItem("player.songInfo") { runAction("info") }
-                    ActionMenuItem("player.sourceLink") { runAction("link") }
                 }
             }
-        }
-        Spacer(Modifier.height(14.dp))
-        Box(
-            Modifier.fillMaxWidth(.82f).heightIn(max = 320.dp).aspectRatio(1f),
-            contentAlignment = Alignment.Center,
-        ) {
-            Artwork(track?.art ?: "", 320, Modifier.fillMaxSize())
-        }
-        Spacer(Modifier.height(22.dp))
-        Text(
-            track?.title ?: tr("player.chooseSong"),
-            fontSize = 22.sp,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            track?.artist ?: "",
-            fontSize = 14.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        track?.let { Hint(modifierLabel(it)) }
-        Spacer(Modifier.height(20.dp))
-        PlaybackPosition(g) { position ->
-            SeekLine(position, duration, track?.id ?: "") { engine?.seek(it) }
-            Row(Modifier.fillMaxWidth()) {
-                Text(time(position), fontSize = 12.sp)
-                Spacer(Modifier.weight(1f))
-                Text(
-                    if (duration > 0) time(duration) else tr("common.unknownDuration"),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            if (lyricsOpen) {
+                LyricsPanel(g, track, Modifier.fillMaxWidth().height(lyricsHeight))
+            } else {
+                Spacer(Modifier.height(14.dp))
+                Box(
+                    Modifier.fillMaxWidth(.82f).heightIn(max = 320.dp).aspectRatio(1f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Artwork(track?.art ?: "", 320, Modifier.fillMaxSize())
+                }
+                Spacer(Modifier.height(22.dp))
             }
-        }
-        Row(
-            Modifier.fillMaxWidth().padding(vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceEvenly,
-        ) {
-            IconAction(
-                when (state.mode) {
-                    1 -> "repeat-1"
-                    2 -> "shuffle"
-                    else -> "repeat"
-                },
+            Text(
+                track?.title ?: tr("player.chooseSong"),
+                fontSize = if (lyricsOpen) 16.sp else 22.sp,
+                maxLines = if (lyricsOpen) 1 else 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                track?.artist ?: "",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                fontSize = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            track?.let { Hint(modifierLabel(it)) }
+            Spacer(Modifier.height(if (lyricsOpen) 4.dp else 20.dp))
+            PlaybackPosition(g) { position ->
+                SeekLine(position, duration, track?.id ?: "") { engine?.seek(it) }
+                Row(Modifier.fillMaxWidth()) {
+                    Text(time(position), fontSize = 12.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        if (duration > 0) time(duration) else tr("common.unknownDuration"),
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                IconAction(
+                    when (state.mode) {
+                        1 -> "repeat-1"
+                        2 -> "shuffle"
+                        else -> "repeat"
+                    },
+                    when (state.mode) {
+                        1 -> tr("player.repeatOne")
+                        2 -> tr("player.shuffle")
+                        else -> tr("player.repeatQueue")
+                    },
+                    tint = if (state.mode != 0) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+                ) {
+                    engine?.cycleMode()
+                }
+                IconAction("skip-back", tr("player.previous"), track != null) { engine?.previous() }
+                IconButton({ engine?.toggleMusic() }, Modifier.size(64.dp), enabled = track != null) {
+                    Glyph(
+                        if (state.owner == "music" && state.playing) "pause" else "play",
+                        tr("player.playPause"),
+                        Modifier.size(40.dp),
+                    )
+                }
+                IconAction("skip-forward", tr("player.next"), track != null) { engine?.next() }
+                SongLikeButton(g,track?.id)
+            }
+            Hint(
                 when (state.mode) {
                     1 -> tr("player.repeatOne")
                     2 -> tr("player.shuffle")
                     else -> tr("player.repeatQueue")
-                },
-                tint = if (state.mode != 0) MaterialTheme.colorScheme.primary else LocalContentColor.current,
-            ) {
-                engine?.cycleMode()
-            }
-            IconAction("skip-back", tr("player.previous"), track != null) { engine?.previous() }
-            IconButton({ engine?.toggleMusic() }, Modifier.size(64.dp), enabled = track != null) {
-                Glyph(
-                    if (state.owner == "music" && state.playing) "pause" else "play",
-                    tr("player.playPause"),
-                    Modifier.size(40.dp),
+                }
+            )
+            MasterVolume(g, false)
+            if (state.owner == "online") Hint(tr("player.pausedForBrowseMobile"))
+            if (state.error.isNotBlank())
+                Text(
+                    state.error,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
                 )
-            }
-            IconAction("skip-forward", tr("player.next"), track != null) { engine?.next() }
-            SongLikeButton(g,track?.id)
+            if (state.sleepEnd > 0)
+                SleepTimerAction(state.sleepEnd) {
+                    sleep = true
+                }
+            Spacer(Modifier.height(15.dp))
         }
-        Hint(
-            when (state.mode) {
-                1 -> tr("player.repeatOne")
-                2 -> tr("player.shuffle")
-                else -> tr("player.repeatQueue")
-            }
-        )
-        MasterVolume(g, false)
-        if (state.owner == "online") Hint(tr("player.pausedForBrowseMobile"))
-        if (state.error.isNotBlank()) Hint(state.error)
-        if (state.sleepEnd > 0)
-            SleepTimerAction(state.sleepEnd) {
-                sleep = true
-            }
-        Spacer(Modifier.height(15.dp))
     }
     if (sleep) SleepDialog(g) { sleep = false }
 }

@@ -15,6 +15,7 @@
 #include "autoeq.h"
 #include "scrobbler.h"
 #include "globalhotkeys.h"
+#include "lyrics.h"
 #include <QNetworkAccessManager>
 #include <QVariantList>
 #include <functional>
@@ -43,6 +44,7 @@ class App : public QObject {
   Q_PROPERTY(QObject *autoEq READ autoEqObject CONSTANT)
   Q_PROPERTY(QObject *scrobbler READ scrobblerObject CONSTANT)
   Q_PROPERTY(QObject *hotkeys READ hotkeysObject CONSTANT)
+  Q_PROPERTY(QObject *lyrics READ lyricsObject CONSTANT)
   Q_PROPERTY(int mode READ mode NOTIFY settingsChanged)
   Q_PROPERTY(QVariantMap sourceContext READ sourceContext NOTIFY queueChanged)
   Q_PROPERTY(QString context READ context NOTIFY queueChanged)
@@ -66,12 +68,14 @@ public:
   AutoEq autoEq;
   Scrobbler scrobbler;
   GlobalHotkeys hotkeys;
+  LyricsManager lyrics;
   QObject *discordObject() { return &discord; }
   QObject *i18nObject() { return &i18n; }
   QObject *fontsObject() { return &fonts; }
   QObject *autoEqObject() { return &autoEq; }
   QObject *scrobblerObject() { return &scrobbler; }
   QObject *hotkeysObject() { return &hotkeys; }
+  QObject *lyricsObject() { return &lyrics; }
   QObject *syncObject(){return &sync;}
   QObject *toolsObject() { return &libraryTools; }
   QObject *timerObject() { return &sleepTimer; }

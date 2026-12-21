@@ -28,6 +28,8 @@
   <file>qml/DownloadsPane.qml</file>
   <file>qml/EqDialog.qml</file>
   <file>qml/ExpandedPlayer.qml</file>
+  <file>qml/LyricsView.qml</file>
+  <file>qml/SpotifyImportDialog.qml</file>
   <file>qml/MetadataDialogs.qml</file>
   <file>qml/QueueDrawerContent.qml</file>
   <file>qml/SongInfoDialog.qml</file>

@@ -15,6 +15,8 @@
 #include <taglib/mpegfile.h>
 #include <taglib/id3v2tag.h>
 #include <taglib/attachedpictureframe.h>
+#include <taglib/synchronizedlyricsframe.h>
+#include <taglib/unsynchronizedlyricsframe.h>
 #include <taglib/flacfile.h>
 #include <taglib/flacpicture.h>
 #include <taglib/mp4file.h>
@@ -65,9 +67,43 @@ static TagLib::ByteVector cover(TagLib::File*f){
  if(auto mp4=dynamic_cast<TagLib::MP4::File*>(f)){auto items=mp4->tag()->itemMap();if(items.contains("covr")){auto list=items["covr"].toCoverArtList();if(!list.isEmpty())return list.front().data();}}
  return {};
 }
+static std::string readEmbeddedLyrics(const TagLib::FileRef& ref){
+ if(auto m=dynamic_cast<TagLib::MPEG::File*>(ref.file())){
+  if(auto tag=m->ID3v2Tag()){
+   auto syltFrames=tag->frameList("SYLT");
+   if(!syltFrames.isEmpty()){
+    if(auto sylt=dynamic_cast<TagLib::ID3v2::SynchronizedLyricsFrame*>(syltFrames.front())){
+     if(sylt->timestampFormat()==TagLib::ID3v2::SynchronizedLyricsFrame::AbsoluteMilliseconds){
+      std::string out;
+      for(const auto& item:sylt->synchedText()){
+       int ms=std::max(0,static_cast<int>(item.time));
+       char buf[32];
+       snprintf(buf,sizeof(buf),"[%02d:%02d.%02d]",ms/60000,(ms%60000)/1000,(ms%1000)/10);
+       out+=buf;out+=item.text.to8Bit(true);out+="\n";
+      }
+      if(!out.empty())return out;
+     }
+    }
+   }
+   auto usltFrames=tag->frameList("USLT");
+   if(!usltFrames.isEmpty())if(auto uslt=dynamic_cast<TagLib::ID3v2::UnsynchronizedLyricsFrame*>(usltFrames.front())){auto s=uslt->text().to8Bit(true);if(!s.empty())return s;}
+  }
+ }
+ auto p=ref.file()->properties();
+ auto lyr=field(p,"LYRICS");
+ if(lyr.empty())lyr=field(p,"UNSYNCEDLYRICS");
+ return lyr;
+}
+static double parseRgDb(const TagLib::PropertyMap& p, const char* rgKey, const char* r128Key){
+ auto raw=field(p,rgKey);
+ if(!raw.empty()){try{return std::stod(raw);}catch(...){}}
+ auto r128=field(p,r128Key);
+ if(!r128.empty()){try{return std::stod(r128)/256.0;}catch(...){}}
+ return 0.0;
+}
 static json buildTagsJson(const TagLib::FileRef& ref){
  auto p=ref.file()->properties();auto tag=ref.tag();auto comment=tag?tag->comment().to8Bit(true):std::string();if(comment.empty())comment=field(p,"COMMENT");auto purl=field(p,"PURL");if(purl.empty())purl=field(p,"URL");if(purl.empty())purl=field(p,"WOAS");
- return {{"title",tag?tag->title().to8Bit(true):""},{"artist",tag?tag->artist().to8Bit(true):""},{"album",tag?tag->album().to8Bit(true):""},{"albumArtist",field(p,"ALBUMARTIST")},{"genre",tag?tag->genre().to8Bit(true):""},{"comment",comment},{"purl",purl},{"year",tag?tag->year():0},{"number",tag?tag->track():0},{"duration",ref.audioProperties()?ref.audioProperties()->lengthInMilliseconds()/1000.0:0.0}};
+ return {{"title",tag?tag->title().to8Bit(true):""},{"artist",tag?tag->artist().to8Bit(true):""},{"album",tag?tag->album().to8Bit(true):""},{"albumArtist",field(p,"ALBUMARTIST")},{"genre",tag?tag->genre().to8Bit(true):""},{"comment",comment},{"purl",purl},{"lyrics",readEmbeddedLyrics(ref)},{"rgTrackDb",parseRgDb(p,"REPLAYGAIN_TRACK_GAIN","R128_TRACK_GAIN")},{"rgAlbumDb",parseRgDb(p,"REPLAYGAIN_ALBUM_GAIN","R128_ALBUM_GAIN")},{"year",tag?tag->year():0},{"number",tag?tag->track():0},{"duration",ref.audioProperties()?ref.audioProperties()->lengthInMilliseconds()/1000.0:0.0}};
 }
 extern "C" JNIEXPORT jstring JNICALL Java_dev_sillyplayer_media_NativeMedia_tags(JNIEnv*e,jobject,jint fd,jstring name){
  try{Descriptor stream(fd,str(e,name));TagLib::FileRef ref(&stream,true,TagLib::AudioProperties::Fast);if(ref.isNull())return jstr(e,"{}");return jstr(e,buildTagsJson(ref).dump());}catch(const std::exception&x){fail(e,x.what());return nullptr;}}
@@ -75,7 +111,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_sillyplayer_media_NativeMedia_tags
 extern "C" JNIEXPORT jstring JNICALL Java_dev_sillyplayer_media_NativeMedia_inspect(JNIEnv*e,jobject,jint fd,jstring name,jobjectArray outArt){
  try{Descriptor stream(fd,str(e,name));TagLib::FileRef ref(&stream,true,TagLib::AudioProperties::Fast);if(ref.isNull())return jstr(e,"{}");if(outArt && e->GetArrayLength(outArt)>0){auto data=cover(ref.file());if(!data.isEmpty() && data.size()<=8*1024*1024){auto bytes=e->NewByteArray(data.size());e->SetByteArrayRegion(bytes,0,data.size(),reinterpret_cast<const jbyte*>(data.data()));e->SetObjectArrayElement(outArt,0,bytes);e->DeleteLocalRef(bytes);}}return jstr(e,buildTagsJson(ref).dump());}catch(const std::exception&x){fail(e,x.what());return nullptr;}}
 extern "C" JNIEXPORT jbyteArray JNICALL Java_dev_sillyplayer_media_NativeMedia_artwork(JNIEnv*e,jobject,jint fd,jstring name){try{Descriptor stream(fd,str(e,name));TagLib::FileRef ref(&stream,false);if(ref.isNull())return nullptr;auto data=cover(ref.file());if(data.isEmpty()||data.size()>8*1024*1024)return nullptr;auto result=e->NewByteArray(data.size());e->SetByteArrayRegion(result,0,data.size(),reinterpret_cast<const jbyte*>(data.data()));return result;}catch(...){return nullptr;}}
-extern "C" JNIEXPORT jboolean JNICALL Java_dev_sillyplayer_media_NativeMedia_edit(JNIEnv*e,jobject,jstring path,jstring tags,jstring artwork){try{auto p=str(e,path);TagLib::FileRef ref(p.c_str());if(ref.isNull()||ref.file()->readOnly())return false;auto values=json::parse(str(e,tags));auto properties=ref.file()->properties();for(auto name:{"title","artist","album","albumArtist","genre","comment"})if(values.contains(name)){auto key=std::string(name);if(key=="albumArtist")key="ALBUMARTIST";else std::transform(key.begin(),key.end(),key.begin(),::toupper);auto value=values[name].get<std::string>();if(value.empty())properties.erase(key.c_str());else properties.replace(key.c_str(),TagLib::StringList(TagLib::String(value,TagLib::String::UTF8)));}ref.file()->setProperties(properties);auto imagePath=str(e,artwork);if(!imagePath.empty()){FILE*f=fopen(imagePath.c_str(),"rb");if(!f)return false;std::vector<char> bytes;char block[65536];size_t n;while((n=fread(block,1,sizeof block,f))>0 && bytes.size()<=8*1024*1024)bytes.insert(bytes.end(),block,block+n);fclose(f);if(bytes.empty()||bytes.size()>8*1024*1024)return false;TagLib::ByteVector data(bytes.data(),bytes.size());bool png=bytes.size()>4&&static_cast<unsigned char>(bytes[0])==137;
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_sillyplayer_media_NativeMedia_edit(JNIEnv*e,jobject,jstring path,jstring tags,jstring artwork){try{auto p=str(e,path);TagLib::FileRef ref(p.c_str());if(ref.isNull()||ref.file()->readOnly())return false;auto values=json::parse(str(e,tags));auto properties=ref.file()->properties();for(auto name:{"title","artist","album","albumArtist","genre","comment","lyrics"})if(values.contains(name)){auto key=std::string(name);if(key=="albumArtist")key="ALBUMARTIST";else std::transform(key.begin(),key.end(),key.begin(),::toupper);auto value=values[name].get<std::string>();if(value.empty())properties.erase(key.c_str());else properties.replace(key.c_str(),TagLib::StringList(TagLib::String(value,TagLib::String::UTF8)));}if(values.contains("year")&&values["year"].is_number_integer()){int y=values["year"].get<int>();if(y>0)properties.replace("DATE",TagLib::StringList(TagLib::String(std::to_string(y),TagLib::String::UTF8)));}if(values.contains("trackNumber")&&values["trackNumber"].is_number_integer()){int n=values["trackNumber"].get<int>();if(n>0)properties.replace("TRACKNUMBER",TagLib::StringList(TagLib::String(std::to_string(n),TagLib::String::UTF8)));}ref.file()->setProperties(properties);auto imagePath=str(e,artwork);if(!imagePath.empty()){FILE*f=fopen(imagePath.c_str(),"rb");if(!f)return false;std::vector<char> bytes;char block[65536];size_t n;while((n=fread(block,1,sizeof block,f))>0 && bytes.size()<=8*1024*1024)bytes.insert(bytes.end(),block,block+n);fclose(f);if(bytes.empty()||bytes.size()>8*1024*1024)return false;TagLib::ByteVector data(bytes.data(),bytes.size());bool png=bytes.size()>4&&static_cast<unsigned char>(bytes[0])==137;
  if(auto m=dynamic_cast<TagLib::MPEG::File*>(ref.file())){auto tag=m->ID3v2Tag(true);tag->removeFrames("APIC");auto picture=new TagLib::ID3v2::AttachedPictureFrame;picture->setType(TagLib::ID3v2::AttachedPictureFrame::FrontCover);picture->setMimeType(png?"image/png":"image/jpeg");picture->setPicture(data);tag->addFrame(picture);}
  else if(auto flac=dynamic_cast<TagLib::FLAC::File*>(ref.file())){flac->removePictures();auto picture=new TagLib::FLAC::Picture;picture->setType(TagLib::FLAC::Picture::FrontCover);picture->setMimeType(png?"image/png":"image/jpeg");picture->setData(data);flac->addPicture(picture);}
  else if(auto mp4=dynamic_cast<TagLib::MP4::File*>(ref.file())){TagLib::MP4::CoverArtList covers;covers.append(TagLib::MP4::CoverArt(png?TagLib::MP4::CoverArt::PNG:TagLib::MP4::CoverArt::JPEG,data));mp4->tag()->setItem("covr",TagLib::MP4::Item(covers));}else if(auto tag=xiphTag(ref.file())){tag->removeAllPictures();auto picture=new TagLib::FLAC::Picture;picture->setType(TagLib::FLAC::Picture::FrontCover);picture->setMimeType(png?"image/png":"image/jpeg");picture->setData(data);tag->addPicture(picture);}else return false;

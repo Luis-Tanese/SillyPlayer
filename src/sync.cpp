@@ -733,6 +733,11 @@ QVariantMap SyncManager::wire(const QString &entity, const QString &key,
     return s->rows("SELECT track FROM likes WHERE track=?", {key})
         .value(0)
         .toMap();
+  if (entity == "lyrics")
+    return s->rows("SELECT track,lyrics,isSynced,source,offsetMs,picked,suppressed,fetchedAt,updatedAt "
+                   "FROM track_lyrics WHERE track=?", {key})
+        .value(0)
+        .toMap();
   if (entity == "counters")
     return s
         ->rows("SELECT device,component,track,milliseconds,plays,lastPlayed "
@@ -995,6 +1000,8 @@ bool SyncManager::commitLightweightScope(const QStringList &trackIds,
       for (const auto &tid : trackIds)
         ensureCommitted("likes", tid);
     }
+    for (const auto &tid : trackIds)
+      ensureCommitted("lyrics", tid);
   } catch (const std::exception &) {
     ok = false;
   }
@@ -1032,6 +1039,7 @@ QVariantMap SyncManager::scopedSnapshot(const QStringList &trackIds,
   if (includeLikes) {
     for (const auto &tid : trackSet) appendEntity("likes", tid);
   }
+  for (const auto &tid : trackSet) appendEntity("lyrics", tid);
   return {{"changes", changes}, {"deviceId", s->setting("libraryIdentity")}};
 }
 void SyncManager::handleScopedPull(QSslSocket *socket, const QStringList &requestedTracks,
@@ -1241,7 +1249,7 @@ QVariantMap SyncManager::rewrite(const QString &peer, const QString &entity,
   }
   if (entity == "counters" && !payload.contains("component"))
     payload["component"] = payload["track"];
-  if (entity == "likes" || entity == "plays" || entity == "counters")
+  if (entity == "likes" || entity == "lyrics" || entity == "plays" || entity == "counters")
     payload["track"] =
         canonicalKey(peer, "tracks", payload["track"].toString());
   return payload;
@@ -1430,6 +1438,37 @@ bool SyncManager::apply(const QString &entity, const QString &key,
     return s->exec("INSERT OR IGNORE INTO likes VALUES(?)",
                    {p.value("track", key)});
   }
+  if (entity == "lyrics") {
+    if (remove)
+      return s->exec("DELETE FROM track_lyrics WHERE track=?", {key});
+    const QString tid = p.value("track", key).toString();
+    if (s->rows("SELECT id FROM tracks WHERE id=?", {tid}).isEmpty())
+      return reject("Missing song for lyrics");
+    const QString text = p.value("lyrics").toString();
+    if (text.size() > 512 * 1024) return reject("Lyrics text exceeds size limit");
+    const int offsetMs = std::clamp(p.value("offsetMs").toInt(), -30000, 30000);
+    const int isSynced = p.value("isSynced").toBool() ? 1 : 0;
+    const int picked = p.value("picked").toBool() ? 1 : 0;
+    const int suppressed = p.value("suppressed").toBool() ? 1 : 0;
+    const qint64 fetchedAt = p.value("fetchedAt").toLongLong();
+    const qint64 updatedAt = p.value("updatedAt").toLongLong();
+    const QString source = p.value("source").toString().left(64);
+    // manual picks win over auto-fetched lyrics, otherwise newer updatedAt wins
+    const auto existing = s->rows("SELECT picked,updatedAt FROM track_lyrics WHERE track=?", {tid}).value(0).toMap();
+    if (!existing.isEmpty()) {
+      const int curPicked = existing.value("picked").toBool() ? 1 : 0;
+      const qint64 curUpdated = existing.value("updatedAt").toLongLong();
+      if (curPicked > picked) return true;
+      if (curPicked == picked && curUpdated > updatedAt) return true;
+    }
+    return s->exec(
+        "INSERT INTO track_lyrics(track,lyrics,isSynced,source,offsetMs,picked,suppressed,fetchedAt,updatedAt) "
+        "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(track) DO UPDATE SET "
+        "lyrics=excluded.lyrics,isSynced=excluded.isSynced,source=excluded.source,"
+        "offsetMs=excluded.offsetMs,picked=excluded.picked,suppressed=excluded.suppressed,"
+        "fetchedAt=excluded.fetchedAt,updatedAt=excluded.updatedAt",
+        {tid, text, isSynced, source, offsetMs, picked, suppressed, fetchedAt, updatedAt});
+  }
   if (entity == "counters") {
     if (remove)
       return true;
@@ -1537,7 +1576,7 @@ QVariantMap SyncManager::applyOperations(const QString &peer, const QVariantList
     if (opId.isEmpty() || opId.size() > 200 || remote.isEmpty() ||
         remote.size() > 200 ||
         !QStringList{"tracks", "collections", "members", "orders", "likes",
-                     "counters", "plays"}
+                     "lyrics", "counters", "plays"}
              .contains(entity)) {
       results << QVariantMap{
           {"opId", opId}, {"status", "error"}, {"error", "Invalid operation"}};
@@ -1614,7 +1653,7 @@ QVariantMap SyncManager::applyOperations(const QString &peer, const QVariantList
                 .value(0)
                 .toMap();
       }
-      if (entity == "likes") {
+      if (entity == "likes" || entity == "lyrics") {
         key = canonicalKey(peer, "tracks", remote);
         if (!incoming.isEmpty()) {
           incoming["track"] = key;

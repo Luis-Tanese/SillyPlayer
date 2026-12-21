@@ -165,6 +165,10 @@ class PlaybackEngine(private val g: Graph) {
     private var transitionFadeOutJob: Job? = null
     private var fadeOutScheduledFor: String? = null
     private var crossfadeMs = 0
+    private var replayGainMode = "off"
+    private var replayGainMultiplier = 1f
+    private val replayGainCache = android.util.LruCache<String, Pair<Float, Float>>(64)
+    private var replayGainJob: Job? = null
     private var smartShuffle = false
     @Volatile private var lastPlayedByTrack: Map<String, Long> = emptyMap()
     private var lastPlayedLoaded = false
@@ -175,6 +179,8 @@ class PlaybackEngine(private val g: Graph) {
     private var nowPlayingSentFor = ""
     private var scrobbledSessionId = ""
     private var repairedAttemptTrackId = ""
+    private var decoderRecoveryTrackId = ""
+    private var decoderRecoveryAttempts = 0
     private var onlineRecoveryTrackId = ""
     private var onlineRecoveryAttempts = 0
     private var onlineRecoveryJob: Job? = null
@@ -189,6 +195,7 @@ class PlaybackEngine(private val g: Graph) {
         val excludedShuffleTracks: List<String>,
         val excludedShuffleArtists: List<String>,
         val crossfadeMs: Int,
+        val replayGainMode: String,
         val duckAudio: Boolean,
         val eqSettings: EqSettings,
     )
@@ -294,9 +301,11 @@ class PlaybackEngine(private val g: Graph) {
                     advancing.value = isPlaying
                     if (isPlaying) {
                         maybeNotifyNowPlaying()
+                        decoderRecoveryAttempts = 0
                         if (owner == "online") {
                             onlineRecoveryAttempts = 0
                         }
+                        if (state.value.error.isNotBlank()) publish(clearError = true)
                         if (owner == "music" && awaitingFadeInStart && crossfadeMs > 0) {
                             awaitingFadeInStart = false
                             startTransitionFadeIn()
@@ -371,6 +380,28 @@ class PlaybackEngine(private val g: Graph) {
                         }
                     }
                     val active = if (owner == "music") currentTrack() else null
+                    val isCodecError =
+                        error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                            error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+                            cause is IllegalStateException
+                    if (isCodecError && active != null) {
+                        if (decoderRecoveryTrackId != active.id) {
+                            decoderRecoveryTrackId = active.id
+                            decoderRecoveryAttempts = 0
+                        }
+                        if (decoderRecoveryAttempts < 1) {
+                            // android MediaCodec instances like c2.android.opus.decoder can be reclaimed under resource pressure; stop+reprepare allocates a fresh codec cleanly
+                            decoderRecoveryAttempts++
+                            val resumePos = player.currentPosition.coerceAtLeast(0L)
+                            val mediaIndex = player.currentMediaItemIndex
+                            player.stop()
+                            if (mediaIndex in local.entries.indices) player.seekTo(mediaIndex, resumePos)
+                            player.prepare()
+                            player.playWhenReady = true
+                            publish(clearError = true)
+                            return
+                        }
+                    }
                     val isSafMissing =
                         active != null &&
                             (cause is IllegalArgumentException ||
@@ -390,12 +421,14 @@ class PlaybackEngine(private val g: Graph) {
                         }
                         return
                     }
-                    g.message.value =
+                    val shortSummary =
                         if (isSafMissing && active != null)
                             "Audio file not found for \"${active.title}\". Locate it in Settings → Library & Storage or rescan."
                         else
-                            "Playback: ${error.errorCodeName} · ${cause.javaClass.simpleName}: ${cause.message.orEmpty().take(140)}"
-                    publish(diagnostic)
+                            "Playback: ${error.errorCodeName} · ${cause.javaClass.simpleName}: ${cause.message.orEmpty().take(120)}"
+                    g.message.value = shortSummary
+                    // keep full stack trace in Diagnostics (g.playbackError), never dump raw traces into the player screen
+                    publish(shortSummary)
                 }
             }
         )
@@ -415,7 +448,7 @@ class PlaybackEngine(private val g: Graph) {
                 val eqCfg = p.toEqSettings()
                 val playbackPrefs = PlaybackPrefsSnapshot(
                     p.master, p.onlineVolume, p.sleepEnd, p.mode, p.smartShuffle,
-                    p.excludedShuffleTracks, p.excludedShuffleArtists, p.crossfadeMs, p.duckAudio, eqCfg,
+                    p.excludedShuffleTracks, p.excludedShuffleArtists, p.crossfadeMs, p.replayGainMode, p.duckAudio, eqCfg,
                 )
                 // skip prefs updates that only touched queue or visual settings so playback state doesn't churn
                 if (playbackPrefs == lastPlaybackPrefs) return@collect
@@ -470,6 +503,11 @@ class PlaybackEngine(private val g: Graph) {
                     crossfadeMs = newCrossfade
                     if (crossfadeMs == 0) resetTransitionFade()
                     else scheduleTransitionFadeOut(force = true)
+                }
+                val newRg = if (p.replayGainMode == "track" || p.replayGainMode == "album") p.replayGainMode else "off"
+                if (newRg != replayGainMode) {
+                    replayGainMode = newRg
+                    refreshReplayGain(currentTrack())
                 }
                 if (duckAudio != p.duckAudio) {
                     duckAudio = p.duckAudio
@@ -657,9 +695,51 @@ class PlaybackEngine(private val g: Graph) {
                     ?: 100f,
             )
         // scale total gain before splitting into pcm boost + exoplayer volume so fades stay smooth above 100%
-        val output = (gain * fadeGain * transitionGain).coerceAtLeast(0f)
+        val rg = if (owner == "music" && replayGainMode != "off") replayGainMultiplier else 1f
+        val output = (gain * rg * fadeGain * transitionGain).coerceAtLeast(0f)
         eq.signalGain = output.coerceAtLeast(1f)
         player.volume = output.coerceAtMost(1f)
+    }
+
+    private fun refreshReplayGain(track: Track?) {
+        replayGainJob?.cancel()
+        if (owner != "music" || replayGainMode == "off" || track == null || track.uri.isBlank()) {
+            if (replayGainMultiplier != 1f) {
+                replayGainMultiplier = 1f
+                writeVolume(track)
+            }
+            return
+        }
+        val cached = replayGainCache.get(track.id)
+        if (cached != null) {
+            val db = if (replayGainMode == "album" && cached.second != 0f) cached.second else cached.first
+            replayGainMultiplier = Math.pow(10.0, db.toDouble() / 20.0).toFloat().coerceIn(0.1f, 2.5f)
+            writeVolume(track)
+            return
+        }
+        replayGainMultiplier = 1f
+        writeVolume(track)
+        replayGainJob =
+            scope.launch {
+                val pair =
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            g.context.contentResolver.openFileDescriptor(android.net.Uri.parse(track.uri), "r")?.use { pfd ->
+                                val raw = NativeMedia.tags(pfd.fd, track.fileName.ifBlank { "audio" })
+                                val obj = JsonCodec.parseToJsonElement(raw).jsonObject
+                                val tDb = obj["rgTrackDb"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: 0f
+                                val aDb = obj["rgAlbumDb"]?.jsonPrimitive?.doubleOrNull?.toFloat() ?: 0f
+                                tDb to aDb
+                            }
+                        }.getOrNull() ?: (0f to 0f)
+                    }
+                replayGainCache.put(track.id, pair)
+                if (currentTrack()?.id == track.id && replayGainMode != "off") {
+                    val db = if (replayGainMode == "album" && pair.second != 0f) pair.second else pair.first
+                    replayGainMultiplier = Math.pow(10.0, db.toDouble() / 20.0).toFloat().coerceIn(0.1f, 2.5f)
+                    writeVolume(track)
+                }
+            }
     }
 
     private fun resetTransitionFade() {
@@ -767,7 +847,7 @@ class PlaybackEngine(private val g: Graph) {
     private fun applyTrack() {
         val t = currentTrack() ?: return
         applyParameters(t)
-        writeVolume()
+        refreshReplayGain(t)
     }
 
     private fun applyParameters(track: Track) {
@@ -829,19 +909,23 @@ class PlaybackEngine(private val g: Graph) {
         if (player.playbackState == Player.STATE_IDLE) player.prepare()
         player.playWhenReady = play
         updateTransitionBoundary()
-        publish()
+        publish(clearError = true)
     }
 
-    private fun publish(error: String = "") {
+    private fun publish(error: String = "", clearError: Boolean = false) {
         val t = currentTrack()
         val previous = state.value
         val pos = player.currentPosition.coerceAtLeast(0)
         publishProgress(pos)
+        val musicTrack = if (owner == "music") t else local.entries.getOrNull(local.index)?.track
+        if (musicTrack?.id != previous.music?.id) {
+            g.lyrics.loadForTrack(musicTrack)
+        }
         state.value =
             PlaybackState(
                 owner,
                 t,
-                if (owner == "music") t else local.entries.getOrNull(local.index)?.track,
+                musicTrack,
                 online,
                 player.isPlaying,
                 pos,
@@ -849,7 +933,7 @@ class PlaybackEngine(private val g: Graph) {
                 if (owner == "online") pos else onlinePosition,
                 player.duration.coerceAtLeast(0),
                 player.playbackState == Player.STATE_BUFFERING,
-                error.ifEmpty { previous.error },
+                if (clearError) "" else error.ifEmpty { previous.error },
                 local.entries,
                 local.index,
                 local.context,

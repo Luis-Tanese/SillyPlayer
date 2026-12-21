@@ -7,6 +7,7 @@
 #endif
 #include "stablemodel.h"
 #include "updatenotifier.h"
+#include "windowchrome.h"
 #include "windowsmedia.h"
 #include <QApplication>
 #include <QCommandLineParser>
@@ -24,6 +25,7 @@
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QSurfaceFormat>
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
 #include <QThread>
@@ -48,6 +50,10 @@ int main(int argc, char **argv) {
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
   }
 #ifdef Q_OS_LINUX
+  // request an alpha buffer on linux so rounded frameless corners render cleanly on x11 and wayland
+  QSurfaceFormat windowFormat = QSurfaceFormat::defaultFormat();
+  windowFormat.setAlphaBufferSize(8);
+  QSurfaceFormat::setDefaultFormat(windowFormat);
   if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM") &&
       (!qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") || qEnvironmentVariable("XDG_SESSION_TYPE") == "wayland"))
     qputenv("QT_QPA_PLATFORM", "wayland;xcb");
@@ -199,6 +205,7 @@ int main(int argc, char **argv) {
     engine.rootContext()->setContextProperty("youtubePlayer", &app.youtube);
     engine.rootContext()->setContextProperty("online", &app.online);
     engine.rootContext()->setContextProperty("catalogue", &app.catalogue);
+    engine.rootContext()->setContextProperty("lyrics", &app.lyrics);
     bool trayAvailable = QSystemTrayIcon::isSystemTrayAvailable();
     engine.rootContext()->setContextProperty("trayAvailable", trayAvailable);
 #ifdef Q_OS_WIN
@@ -210,6 +217,10 @@ int main(int argc, char **argv) {
     auto window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
     if (!window)
       return 1;
+#ifdef Q_OS_WIN
+    WindowsChromeFilter windowsChrome(window);
+    application.installNativeEventFilter(&windowsChrome);
+#endif
     app.setTrimHook([&engine](bool) {
       // never call trimComponentCache while QML objects are alive or Qt 6 can unlink live runtimeStrings and explode
       engine.collectGarbage();

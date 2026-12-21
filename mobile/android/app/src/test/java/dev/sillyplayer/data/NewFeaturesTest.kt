@@ -531,4 +531,72 @@ class NewFeaturesTest {
         val tracks = listOf(Track(id = "t1", title = "A"), Track(id = "t2", title = "B"))
         assertEquals(listOf("t1"), dev.sillyplayer.sync.selectedSyncTracks(peer, tracks, emptyList()).map { it.id })
     }
+
+    @Test
+    fun lyricsParserHandlesSyncedDetectionScalingCreditsAndPlausibility() {
+        assertFalse(LyricsParser.looksSynced("[Verse 1]\nHello world\n[Chorus]\nSing along"))
+        assertTrue(LyricsParser.looksSynced("[00:10.00]First line\n[00:15.50]Second line"))
+        val lrc =
+            """
+            [offset:+250]
+            [length:03:20.00]
+            [00:10.00][00:40.00]Chorus line
+            [00:20.00]Verse line
+            [00:25.00]Synced by Someone
+            [03:10.00]Outro line
+            """.trimIndent()
+        val parsed = LyricsParser.parse(lrc, trackDurationSec = 160.0)
+        assertTrue(parsed.synced)
+        assertEquals(250, parsed.tagOffsetMs)
+        assertEquals(200000, parsed.lengthMs)
+        // 4 lines after stripping credit line and expanding multi-timestamp chorus
+        assertEquals(4, parsed.lines.size)
+        // timestamps scaled by 160 / 200 = 0.8 for nightcore/sped-up playback
+        assertEquals(8000, parsed.lines[0].timeMs)
+        assertEquals("Chorus line", parsed.lines[0].text)
+        assertEquals(16000, parsed.lines[1].timeMs)
+        assertEquals(32000, parsed.lines[2].timeMs)
+        assertEquals(152000, parsed.lines[3].timeMs)
+        assertTrue(LyricsParser.isPlausible(parsed, 160.0))
+        assertTrue(LyricsParser.timelineMisfit(parsed, 160.0) < 0.1)
+
+        val tooShort = LyricsParser.parse("[00:10.00]A\n[00:30.00]B\n")
+        assertFalse(LyricsParser.isPlausible(tooShort, 180.0))
+        assertTrue(LyricsParser.timelineMisfit(tooShort, 180.0) > 0.5)
+    }
+
+    @Test
+    fun spotifyFetcherParsesLinksAndMatcherPrefersCleanTopicMatch() {
+        val id = "37i9dQZF1DXcBWIGoYBM5M"
+        assertEquals("playlist", dev.sillyplayer.online.SpotifyFetcher.parseUrl("https://open.spotify.com/playlist/$id?si=abc")?.kind)
+        assertEquals("album", dev.sillyplayer.online.SpotifyFetcher.parseUrl("https://open.spotify.com/album/$id")?.kind)
+        assertEquals("track", dev.sillyplayer.online.SpotifyFetcher.parseUrl("https://open.spotify.com/track/$id")?.kind)
+        assertEquals("playlist", dev.sillyplayer.online.SpotifyFetcher.parseUrl("https://open.spotify.com/intl-de/playlist/$id")?.kind)
+        val uri = dev.sillyplayer.online.SpotifyFetcher.parseUrl("spotify:track:$id")
+        assertEquals("track", uri?.kind)
+        assertEquals("https://open.spotify.com/track/$id", uri?.url)
+        assertEquals("short", dev.sillyplayer.online.SpotifyFetcher.parseUrl("https://spotify.link/abc123")?.kind)
+        assertNull(dev.sillyplayer.online.SpotifyFetcher.parseUrl("https://example.com/playlist/$id"))
+        assertNull(dev.sillyplayer.online.SpotifyFetcher.parseUrl("not a url"))
+
+        val target =
+            dev.sillyplayer.online.SpotifyMatcher.Target(
+                title = "Midnight City",
+                artist = "M83",
+                artists = listOf("M83"),
+                durationSec = 243.0,
+            )
+        val candidates =
+            listOf(
+                dev.sillyplayer.online.SpotifyMatcher.Candidate("c0", "Midnight City (Live Remix)", "Fan Channel", "https://youtube.com/watch?v=0", 243.0, 500_000L, false),
+                dev.sillyplayer.online.SpotifyMatcher.Candidate("c1", "Midnight City", "M83 - Topic", "https://youtube.com/watch?v=1", 243.0, 100_000L, true),
+                dev.sillyplayer.online.SpotifyMatcher.Candidate("c2", "Midnight City", "M83 - Topic", "https://youtube.com/watch?v=2", 420.0, 900_000L, true),
+            )
+        assertTrue(
+            dev.sillyplayer.online.SpotifyMatcher.scoreCandidate(target, candidates[1]) >
+                dev.sillyplayer.online.SpotifyMatcher.scoreCandidate(target, candidates[0])
+        )
+        assertTrue(dev.sillyplayer.online.SpotifyMatcher.scoreCandidate(target, candidates[2]) < 0.0)
+        assertEquals(1, dev.sillyplayer.online.SpotifyMatcher.pickBest(target, candidates))
+    }
 }

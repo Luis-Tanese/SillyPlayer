@@ -44,7 +44,7 @@ for group,names in {'platforms':['qwindows.dll'],'imageformats':['qjpeg.dll','qs
   if not source.exists():raise SystemExit('Missing Qt plugin '+str(source))
   copy(source,stage/'plugins'/group/name)
 (stage/'qt.conf').write_text('[Paths]\nPrefix=.\nPlugins=plugins\nQml2Imports=qml\n')
-(stage/'README.txt').write_text('SillyPlayer '+version+'\n\nWindows 10/11 x64. Use the Start menu or desktop shortcut.\nUpdates preserve your library and settings; music stays in its chosen folders.\nExit through the tray menu before updating. The uninstaller does not remove your library or music.\nThis build is not code-signed. Third-party notices: NOTICE.txt.\n')
+(stage/'README.txt').write_text('SillyPlayer '+version+'\n\nWindows 10/11 x64. Use the Start menu or desktop shortcut.\nUpdates automatically close any running SillyPlayer instance and preserve your library and settings; music stays in its chosen folders.\nThe uninstaller does not remove your library or music.\nThis build is not code-signed. Third-party notices: NOTICE.txt.\n')
 notice=['SillyPlayer uses Qt 6.4.2, libmpv 0.36.0 (audio-only minimal build), FFmpeg 6.1.5, TagLib, libarchive, OpenSSL, zlib, QuickJS-NG, yt-dlp and Lucide.\nLibraries remain dynamically replaceable.\nQt source: https://download.qt.io/archive/qt/6.4/6.4.2/submodules/\nlibmpv source: https://github.com/mpv-player/mpv/archive/refs/tags/v0.36.0.tar.gz\nFFmpeg 6.1.5: https://ffmpeg.org/releases/ffmpeg-6.1.5.tar.xz\nTagLib 1.13.1: https://taglib.org/releases/taglib-1.13.1.tar.gz\nlibarchive 3.8.2: https://www.libarchive.org/downloads/libarchive-3.8.2.tar.xz\nOpenSSL: https://openssl-library.org/source/\nQuickJS-NG: https://github.com/quickjs-ng/quickjs\n']
 def pick_license(*candidates):
  for c in candidates:

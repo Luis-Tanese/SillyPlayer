@@ -310,6 +310,20 @@ Item {
                         FlatButton { glyph: "refresh-cw"; hint: Theme.t("common.refresh"); outlined: true; onClicked: parent.deviceList = app.audioDevices() }
                     }
                     Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.separator }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label { text: Theme.t("settings.playback.replayGain"); color: Theme.muted }
+                        HelpButton { explanation: Theme.t("settings.playback.replayGainHelp") }
+                        AppCombo {
+                            objectName: "replayGainMode"
+                            Layout.fillWidth: true
+                            readonly property var modes: ["off", "track", "album"]
+                            model: [Theme.t("settings.playback.replayGainOff"), Theme.t("settings.playback.replayGainTrack"), Theme.t("settings.playback.replayGainAlbum")]
+                            currentIndex: Math.max(0, modes.indexOf(app.settings.replayGainMode))
+                            Accessible.name: Theme.t("settings.playback.replayGain")
+                            onActivated: app.setSetting("replayGainMode", modes[currentIndex])
+                        }
+                    }
                     AppCheck {
                         objectName: "smartShuffleEnabled"
                         text: Theme.t("settings.playback.smartShuffle")
@@ -404,6 +418,49 @@ Item {
                             Accessible.name: Theme.t("settings.playback.transitionFadeSeconds")
                         }
                         Label { text: Theme.t("common.secondsShort"); color: Theme.muted }
+                    }
+                }
+            }
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: lyricsCard.implicitHeight + Theme.cardPadding * 2
+                radius: 10
+                color: Theme.surface
+                border.color: Theme.separator
+                ColumnLayout {
+                    id: lyricsCard
+                    anchors.fill: parent
+                    anchors.margins: Theme.cardPadding
+                    spacing: 8
+                    Label { text: Theme.t("settings.lyrics.title"); color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
+                    AppCheck {
+                        objectName: "autoFetchLyrics"
+                        text: Theme.t("settings.lyrics.autoFetch")
+                        help: Theme.t("settings.lyrics.autoFetchHelp")
+                        checked: app.settings.autoFetchLyrics !== false
+                        onToggled: app.setSetting("autoFetchLyrics", checked)
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        visible: app.settings.autoFetchLyrics !== false && !app.settings.privateMode
+                        text: Theme.t("settings.lyrics.privacy")
+                        wrapMode: Text.Wrap
+                        color: Theme.muted
+                        font.pixelSize: 12
+                    }
+                    AppCheck {
+                        objectName: "saveLyricsSidecar"
+                        text: Theme.t("settings.lyrics.saveSidecar")
+                        help: Theme.t("settings.lyrics.saveSidecarHelp")
+                        checked: app.settings.saveLyricsSidecar !== false
+                        onToggled: app.setSetting("saveLyricsSidecar", checked)
+                    }
+                    AppCheck {
+                        objectName: "embedLyricsInTags"
+                        text: Theme.t("settings.lyrics.embed")
+                        help: Theme.t("settings.lyrics.embedHelp")
+                        checked: !!app.settings.embedLyricsInTags
+                        onToggled: app.setSetting("embedLyricsInTags", checked)
                     }
                 }
             }

@@ -685,8 +685,19 @@ bool Library::applyTrack(const QVariantMap &data, const QString &root,
   bool metadataChanged=previous.isEmpty() || !previous["available"].toBool() || previous["deleted"].toBool();
   QStringList set;
   QVariantList args;
+  const bool preserveSourceMeta = source.value("preserveMetadata").toBool();
+  const auto prefMeta = preserveSourceMeta ? source.value("musicMetadata").toMap() : QVariantMap{};
   for (auto &f : fields) {
     auto value=data.value(f);
+    if (preserveSourceMeta && !prefMeta.isEmpty()) {
+      if (f=="title" && !prefMeta.value("title").toString().trimmed().isEmpty()) value=prefMeta["title"];
+      else if (f=="artist" && !prefMeta.value("artist").toString().trimmed().isEmpty()) value=prefMeta["artist"];
+      else if (f=="album" && !prefMeta.value("album").toString().trimmed().isEmpty()) value=prefMeta["album"];
+      else if (f=="albumArtist" && !prefMeta.value("albumArtist").toString().trimmed().isEmpty()) value=prefMeta["albumArtist"];
+      else if (f=="year" && prefMeta.value("year").toInt()>0) value=prefMeta["year"];
+      else if (f=="number" && prefMeta.value("trackNumber").toInt()>0) value=prefMeta["trackNumber"];
+      else if (f=="disc" && prefMeta.value("discNumber").toInt()>0) value=prefMeta["discNumber"];
+    }
     if (f=="title" && data.value("fallbackTitle").toBool()) {
       const auto saved=previous["title"].toString();
       if (!saved.isEmpty()) value=saved;

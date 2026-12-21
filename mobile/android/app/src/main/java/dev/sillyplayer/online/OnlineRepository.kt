@@ -30,7 +30,9 @@ private fun audioSuffix(url: String) =
     Uri.parse(url).lastPathSegment.orEmpty().substringAfterLast('.', "").lowercase()
 
 fun provider(url: String): String {
-    val u = Uri.parse(url.trim())
+    val trimmed = url.trim()
+    if (trimmed.startsWith("spotify:", ignoreCase = true)) return "spotify"
+    val u = Uri.parse(trimmed)
     if (u.scheme !in listOf("http", "https") || u.host.isNullOrBlank() || u.userInfo != null) return "invalid"
     return when (u.host?.lowercase()) {
         "youtube.com",
@@ -42,6 +44,10 @@ fun provider(url: String): String {
         "www.soundcloud.com",
         "m.soundcloud.com",
         "on.soundcloud.com" -> "soundcloud"
+        "open.spotify.com",
+        "play.spotify.com",
+        "spotify.link",
+        "spoti.fi" -> "spotify"
         else -> "direct"
     }
 }
@@ -102,9 +108,12 @@ data class CollectionState(
 class OnlineRepository(private val g: Graph) {
     val http =
         OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
+            .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 32; maxRequestsPerHost = 12 })
+            .connectionPool(okhttp3.ConnectionPool(12, 5, TimeUnit.MINUTES))
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
             .callTimeout(60, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
             .followRedirects(true)
             .build()
     val searches =
@@ -112,6 +121,7 @@ class OnlineRepository(private val g: Graph) {
             mapOf(
                 "youtube" to SearchState(),
                 "soundcloud" to SearchState(),
+                "spotify" to SearchState(),
                 "direct" to SearchState(),
             )
         )
@@ -194,13 +204,18 @@ class OnlineRepository(private val g: Graph) {
                     set(provider) { SearchState() }
                     return@launch
                 }
-                if (q.startsWith("http://") || q.startsWith("https://")) {
-                    if (dev.sillyplayer.online.provider(q) == "invalid") {
+                if (q.startsWith("http://") || q.startsWith("https://") || q.startsWith("spotify:", ignoreCase = true)) {
+                    val detected = dev.sillyplayer.online.provider(q)
+                    if (detected == "invalid") {
                         g.message.value = "Use an HTTP or HTTPS link"
                         return@launch
                     }
+                    if (detected == "spotify") {
+                        loadCollection(q)
+                        return@launch
+                    }
                     if (
-                        dev.sillyplayer.online.provider(q) == "youtube" &&
+                        detected == "youtube" &&
                             !Uri.parse(q).getQueryParameter("list").isNullOrBlank()
                     ) {
                         loadCollection(normalizeYoutubeCollectionUrl(q))
@@ -208,11 +223,15 @@ class OnlineRepository(private val g: Graph) {
                     }
                     play(
                         Source(
-                            dev.sillyplayer.online.provider(q),
+                            detected,
                             url = q,
                             title = Uri.parse(q).lastPathSegment ?: "Audio",
                         )
                     )
+                    return@launch
+                }
+                if (provider == "spotify") {
+                    loadCollection(q)
                     return@launch
                 }
                 if (provider == "direct") {
@@ -344,7 +363,7 @@ class OnlineRepository(private val g: Graph) {
                 audio.format?.mimeType ?: "",
                 (audio.format?.suffix ?: "m4a").replace("webma", "webm"),
                 audio.averageBitrate,
-                mapOf("User-Agent" to "Mozilla/5.0 (Android) SillyPlayer/0.1"),
+                mapOf("User-Agent" to EXTRACTOR_USER_AGENT),
                 streamExpiry(audio.content),
                 delivery = audio.deliveryMethod.name,
             )
@@ -466,7 +485,9 @@ class OnlineRepository(private val g: Graph) {
     }
 
     fun loadCollection(url: String, more: Boolean = false) {
-        val targetUrl = if (more) url else normalizeYoutubeCollectionUrl(url)
+        val trimmed = url.trim()
+        val isSpotify = !more && provider(trimmed) == "spotify"
+        val targetUrl = if (more || isSpotify) trimmed else normalizeYoutubeCollectionUrl(trimmed)
         collectionRequest?.cancel()
         collectionRequest =
             g.scope.launch {
@@ -475,7 +496,36 @@ class OnlineRepository(private val g: Graph) {
                     if (more) old.copy(loading = true, message = "")
                     else CollectionState(url = targetUrl, loading = true)
                 try {
-                    require(provider(targetUrl) == "youtube") { "Use a YouTube playlist or mix link" }
+                    if (isSpotify) {
+                        val fetched = SpotifyFetcher.fetch(http, targetUrl)
+                        ensureActive()
+                        val existingIds =
+                            g.dao.tracks()
+                                .filter { !it.deleted && (it.sourceProvider == "spotify" || it.sourceUrl.contains("open.spotify.com/track/")) }
+                                .mapNotNull { t ->
+                                    if (t.sourceProvider == "spotify" && t.sourceItemId.isNotBlank()) t.sourceItemId
+                                    else t.sourceUrl.substringAfter("open.spotify.com/track/", "").take(22).takeIf { it.length == 22 }
+                                }
+                                .toSet()
+                        val preselected =
+                            fetched.rows.indices.filter { idx ->
+                                val r = fetched.rows[idx]
+                                r.playable && r.id !in existingIds
+                            }.toSet().ifEmpty { fetched.rows.indices.filter { fetched.rows[it].playable }.toSet() }
+                        collectionPage = null
+                        collection.value =
+                            CollectionState(
+                                url = targetUrl,
+                                title = fetched.title,
+                                rows = fetched.rows,
+                                selected = preselected,
+                                loading = false,
+                                more = false,
+                                message = if (fetched.rows.isEmpty()) "No accessible tracks found" else "",
+                            )
+                        return@launch
+                    }
+                    require(provider(targetUrl) == "youtube") { "Use a YouTube or Spotify playlist link" }
                     val svc = service("youtube")
                     val info = if (!more) transport.lookup { PlaylistInfo.getInfo(svc, targetUrl) } else null
                     val page =
@@ -540,6 +590,51 @@ class OnlineRepository(private val g: Graph) {
         }
     }
 
+    fun overrideCollectionUrl(index: Int, audioUrl: String) {
+        collection.update { c ->
+            if (c == null || index !in c.rows.indices) c
+            else c.copy(rows = c.rows.toMutableList().apply { this[index] = this[index].copy(overrideUrl = audioUrl.trim()) })
+        }
+    }
+
+    suspend fun matchSpotifyTrack(title: String, artist: String, durationSec: Double): Pair<String, String> {
+        val query = if (artist.isBlank() || artist.equals("Unknown artist", true)) title else "$artist - $title"
+        val target =
+            SpotifyMatcher.Target(
+                title = title,
+                artist = artist,
+                artists = artist.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+                durationSec = durationSec,
+            )
+        for (prov in listOf("youtube", "soundcloud")) {
+            val svc = service(prov)
+            val items =
+                runCatching {
+                    transport.lookup {
+                        val extractor = svc.getSearchExtractor(query, emptyList(), "")
+                        extractor.fetchPage()
+                        extractor.initialPage.items.filterIsInstance<StreamInfoItem>().take(10)
+                    }
+                }.getOrDefault(emptyList())
+            val cands =
+                items.filter { it.streamType !in listOf(StreamType.LIVE_STREAM, StreamType.AUDIO_LIVE_STREAM) }
+                    .map { item ->
+                        SpotifyMatcher.Candidate(
+                            id = Uri.parse(item.url).getQueryParameter("v") ?: item.url,
+                            title = item.name.orEmpty(),
+                            uploader = item.uploaderName.orEmpty(),
+                            url = item.url,
+                            durationSec = item.duration.toDouble(),
+                            viewCount = item.viewCount.coerceAtLeast(0L),
+                            verified = prov == "youtube" && item.uploaderName.orEmpty().endsWith("- Topic", ignoreCase = true),
+                        )
+                    }
+            val best = SpotifyMatcher.pickBest(target, cands, false)
+            if (best >= 0) return prov to cands[best].url
+        }
+        error("No accurate audio match found on YouTube or SoundCloud")
+    }
+
     suspend fun enqueue(
         source: Source,
         kind: String = "Original",
@@ -571,6 +666,10 @@ class OnlineRepository(private val g: Graph) {
                 title = source.title,
                 uploader = source.uploader,
                 artist = source.artist,
+                album = source.album,
+                year = source.year,
+                trackNumber = source.trackNumber,
+                overrideUrl = source.overrideUrl,
                 art = source.thumbnail,
                 kind = kind,
                 destination = g.prefs.state.value.musicDir,
@@ -622,7 +721,7 @@ class OnlineRepository(private val g: Graph) {
             .enqueue()
     }
 
-    suspend fun repairDownloadedSongs() = g.downloadMutex.withLock {
+    suspend fun repairDownloadedSongs() = g.withExclusiveDownloads {
         var repaired = 0
         val failures = mutableListOf<String>()
         for (job in g.dao.jobs().filter { it.state == "Completed" && it.kind != "Video" && it.output.isNotBlank() }) {

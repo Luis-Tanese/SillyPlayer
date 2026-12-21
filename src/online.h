@@ -8,6 +8,7 @@
 class ExtractionService;
 class DirectTransfer;
 class YouTubePlaylist;
+class SpotifyImporter;
 
 class Online : public QObject {
   Q_OBJECT
@@ -26,6 +27,7 @@ class Online : public QObject {
                  downloadLookupChanged)
   Q_PROPERTY(QString lookupError READ lookupError NOTIFY detailsChanged)
   Q_PROPERTY(QObject *playlist READ playlistObject CONSTANT)
+  Q_PROPERTY(QObject *spotify READ spotifyObject CONSTANT)
 public:
   Online(Store *store, QObject *parent = nullptr);
   ~Online();
@@ -42,6 +44,8 @@ public:
   QString activeProvider() const { return m_provider; }
   QString providerName() const;
   QObject *playlistObject() const;
+  QObject *spotifyObject() const;
+  bool hasSpotifyTrackInLibrary(const QString &spotifyId) const;
   QVariantMap enqueueBatch(const QVariantList &entries,const QString &kind,const QString &destination,bool again=false,const QString &playlistName={});
   void restorePlaylistDownloads();
   void attachPlaylistDownloads(const QString &path,const QString &track);
@@ -106,6 +110,7 @@ private:
   bool searching = false, extracting = false, closing = false;
   bool deferringJobs=false;
   YouTubePlaylist *playlist;
+  SpotifyImporter *spotify;
   QProcess *searchProcess = nullptr;
   ExtractionService *extraction;
   quint64 detailRequest = 0, downloadRequest = 0;
@@ -122,6 +127,7 @@ private:
   QHash<QString, QByteArray> buffers;
   QHash<QString, QString> requestedStops;
   void startJob(int index, bool useCache = true);
+  void resolveSpotifyJob(int index, bool soundCloudFallback = false);
   void pump();
   bool persist(bool inTransaction=false);
   void publishDownloaded(const QString &job,const QString &path,const QVariantMap &source);

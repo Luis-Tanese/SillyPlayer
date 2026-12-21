@@ -42,7 +42,7 @@ static QString uuid() {
 }
 App::App(Store *store, const QString &cacheDir, QObject *parent)
     : QObject(parent), library(store, cacheDir + "/art", this),
-      music(false, this), youtube(false, this), online(store, this), listening(store,&music,this), sleepTimer(this), backup(store,&library,this), recovery(store,this), libraryTools(store,&library,&music,this), sync(store,this), discord(store,this), i18n(QString(), this), fonts(store, QFileInfo(store->db().databaseName()).absolutePath(), this), autoEq(cacheDir, this), scrobbler(store, this), hotkeys(this), s(store),
+      music(false, this), youtube(false, this), online(store, this), listening(store,&music,this), sleepTimer(this), backup(store,&library,this), recovery(store,this), libraryTools(store,&library,&music,this), sync(store,this), discord(store,this), i18n(QString(), this), fonts(store, QFileInfo(store->db().databaseName()).absolutePath(), this), autoEq(cacheDir, this), scrobbler(store, this), hotkeys(this), lyrics(store, &music, this), s(store),
       cache(cacheDir) {
   // restore and sync can reuse prepared SQL statements outside Store::exec
   // their structural notifications must also invalidate cached snapshots otherwise it gets messed up
@@ -62,11 +62,16 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
       currentSerial=quint64(-1);
       const auto fields=patches.value(id).toMap();
       if(fields.size()==1 && fields.contains("liked"))emit currentLikeChanged();
-      else emit currentChanged();
+      else { emit currentChanged(); lyrics.onTrackMetadataUpdated(id); }
     }
     sync.markDirty();
     recovery.requestSave();
   });
+  lyrics.setTrackProvider([this] { return current(); });
+  lyrics.setSettingsProvider([this] { return settings(); });
+  connect(this, &App::currentChanged, this, [this] { lyrics.loadForCurrentTrack(false); });
+  connect(&lyrics, &LyricsManager::lyricsStored, &sync, &SyncManager::markDirty);
+  connect(&lyrics, &LyricsManager::lyricsStored, &recovery, &DesktopRecovery::requestSave);
   connect(this,&App::currentChanged,this,&App::currentLikeChanged);
   connect(this,&App::collectionsChanged,&sync,&SyncManager::markDirty);
   connect(this,&App::collectionsChanged,&recovery,&DesktopRecovery::requestSave);
@@ -88,6 +93,8 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     music.setEq(opts["eqEnabled"].toBool(),opts["eqGains"].toList());
     music.setPauseFade(opts["pauseFadeEnabled"].toBool(),opts["pauseFadeMs"].toInt());
     music.setCrossfadeMs(opts["crossfadeMs"].toInt());
+    music.setReplayGainMode(opts["replayGainMode"].toString());
+    lyrics.reloadFromStore();
     emit library.changed();
     emit collectionsChanged();
     emit settingsChanged();
@@ -97,6 +104,7 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     listening.reload();
     // library.changed already cascades collectionsChanged, currentChanged, queueChanged, and recentChanged
     emit library.changed();
+    lyrics.reloadFromStore();
     const auto t=current();if(!t.isEmpty()){music.setTrackVolume(t.value("volumePercent",100.0).toDouble());music.setSpeed(t.value("speed",1.0).toDouble(),t.value("nightcore",false).toBool());}
   });
   libraryTools.setCurrentTrack([this] {return current()["id"].toString();});
@@ -228,6 +236,8 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   });
   music.setPauseFade(opts["pauseFadeEnabled"].toBool(), opts["pauseFadeMs"].toInt());
   music.setCrossfadeMs(opts["crossfadeMs"].toInt());
+  music.setReplayGainMode(opts["replayGainMode"].toString());
+  lyrics.loadForCurrentTrack(false);
   youtube.setPauseFade(opts["pauseFadeEnabled"].toBool(), opts["pauseFadeMs"].toInt());
   discord.setLookupCovers(opts["discordRpcLookupCovers"].toBool());
   discord.setUploadCovers(opts["discordRpcUploadCovers"].toBool());
@@ -317,6 +327,10 @@ QVariantMap App::settings() const {
       {"eqBass", 0.0},
       {"eqTreble", 0.0},
       {"monoAudio", false},
+      {"replayGainMode", "off"},
+      {"autoFetchLyrics", true},
+      {"saveLyricsSidecar", true},
+      {"embedLyricsInTags", false},
       {"audioDevice", "auto"},
       {"deviceEqPresets", QVariantMap{}},
       {"developerMode", false},
@@ -396,6 +410,9 @@ void App::setSettings(const QVariantMap &values) {
     youtube.setPauseFade(opts["pauseFadeEnabled"].toBool(), opts["pauseFadeMs"].toInt());
   }
   if (values.contains("crossfadeMs")) music.setCrossfadeMs(values.value("crossfadeMs").toInt());
+  if (values.contains("replayGainMode")) music.setReplayGainMode(values.value("replayGainMode").toString());
+  if (hasAny({"autoFetchLyrics", "privateMode"}) && values.value("autoFetchLyrics", true).toBool())
+    lyrics.loadForCurrentTrack(false);
   if (hasAny({"smartShuffle", "excludedShuffleTracks", "excludedShuffleArtists"}) && m_mode == 2 && !entries.isEmpty()) {
     rebuildShuffle();
     emit queueChanged();
@@ -2115,6 +2132,7 @@ void App::shutdown() {
   hotkeys.unregisterAll();
   library.requestStop();
   discord.shutdown();
+  lyrics.shutdown();
   sync.shutdown();
   sleepTimer.cancel();
   libraryTools.shutdown();

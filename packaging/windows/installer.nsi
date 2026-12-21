@@ -25,14 +25,50 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-Function CheckRunning
+!macro STOP_RUNNING_SILLYPLAYER UN
+Function ${UN}StopRunningSillyPlayer
  System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Local\SillyPlayer.ProgramRunning") p.r0'
- ${If} $0 != 0
-  System::Call 'kernel32::CloseHandle(p r0)'
-  MessageBox MB_OK|MB_ICONEXCLAMATION "Exit SillyPlayer from its tray menu before installing or removing it."
-  Abort
+ ${If} $0 == 0
+  Return
  ${EndIf}
+ System::Call 'kernel32::CloseHandle(p r0)'
+ ; ask v1.5.0+ instances to shut down cleanly and flush sqlite before falling back to taskkill
+ System::Call 'user32::RegisterWindowMessageW(w "SillyPlayer.InstallerQuit") i.r1'
+ ${If} $1 != 0
+  System::Call 'user32::PostMessageW(p 0xFFFF, i r1, p 0, p 0)'
+ ${EndIf}
+ StrCpy $2 0
+ ${DoWhile} $2 < 20
+  Sleep 125
+  System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Local\SillyPlayer.ProgramRunning") p.r0'
+  ${If} $0 == 0
+   Return
+  ${EndIf}
+  System::Call 'kernel32::CloseHandle(p r0)'
+  IntOp $2 $2 + 1
+ ${Loop}
+ ; older releases without InstallerQuit ignore WM_CLOSE by hiding to tray, so force-stop them cleanly
+ nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /T /IM SillyPlayer.exe'
+ Pop $3
+ Pop $4
+ StrCpy $2 0
+ ${DoWhile} $2 < 20
+  Sleep 150
+  System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Local\SillyPlayer.ProgramRunning") p.r0'
+  ${If} $0 == 0
+   Return
+  ${EndIf}
+  System::Call 'kernel32::CloseHandle(p r0)'
+  IntOp $2 $2 + 1
+ ${Loop}
+ MessageBox MB_OK|MB_ICONEXCLAMATION "Could not close SillyPlayer automatically. Exit it from the tray menu and retry."
+ Abort
 FunctionEnd
+!macroend
+
+!insertmacro STOP_RUNNING_SILLYPLAYER ""
+!insertmacro STOP_RUNNING_SILLYPLAYER "un."
+
 Function .onInit
  ${IfNot} ${RunningX64}
   MessageBox MB_OK|MB_ICONSTOP "SillyPlayer requires 64-bit Windows 10 or newer."
@@ -40,17 +76,12 @@ Function .onInit
  ${EndIf}
  SetRegView 64
  SetShellVarContext current
- Call CheckRunning
+ Call StopRunningSillyPlayer
 FunctionEnd
 Function un.onInit
  SetRegView 64
  SetShellVarContext current
- System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Local\SillyPlayer.ProgramRunning") p.r0'
- ${If} $0 != 0
-  System::Call 'kernel32::CloseHandle(p r0)'
-  MessageBox MB_OK|MB_ICONEXCLAMATION "Exit SillyPlayer from its tray menu first."
-  Abort
- ${EndIf}
+ Call un.StopRunningSillyPlayer
 FunctionEnd
 Section "SillyPlayer (required)"
  SectionIn RO

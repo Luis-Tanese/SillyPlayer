@@ -7,15 +7,56 @@ mkdir -p -- "$install_root"
 install_root="$(cd -- "$install_root" && pwd -P)"
 target="$install_root/opt/sillyplayer"
 data="${XDG_DATA_HOME:-$HOME/.local/share}/SillyPlayer/SillyPlayer"
-for instance_lock in "$data/instance.lock" "$target/bin/data/instance.lock"; do
-  if [[ -f "$instance_lock" ]]; then
-    read -r pid < "$instance_lock" || true
-    if [[ "${pid:-}" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-      printf 'Exit SillyPlayer before installing an update.\n' >&2
-      exit 1
+stop_running_sillyplayer() {
+  local stopped=false
+  local uid
+  uid="$(id -u)"
+  # stop any pid recorded in lock files first, then any remaining user-owned sillyplayer process
+  for instance_lock in "$data/instance.lock" "$target/bin/data/instance.lock"; do
+    if [[ -f "$instance_lock" ]]; then
+      read -r pid < "$instance_lock" || true
+      if [[ "${pid:-}" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        stopped=true
+        kill -TERM "$pid" 2>/dev/null || true
+        for _ in $(seq 1 25); do
+          kill -0 "$pid" 2>/dev/null || break
+          sleep 0.1
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+          kill -KILL "$pid" 2>/dev/null || true
+          sleep 0.2
+        fi
+      fi
+    fi
+  done
+  if command -v pkill >/dev/null 2>&1; then
+    if pgrep -u "$uid" -x sillyplayer >/dev/null 2>&1; then
+      stopped=true
+      pkill -TERM -u "$uid" -x sillyplayer >/dev/null 2>&1 || true
+      for _ in $(seq 1 25); do
+        pgrep -u "$uid" -x sillyplayer >/dev/null 2>&1 || break
+        sleep 0.1
+      done
+      if pgrep -u "$uid" -x sillyplayer >/dev/null 2>&1; then
+        pkill -KILL -u "$uid" -x sillyplayer >/dev/null 2>&1 || true
+        sleep 0.2
+      fi
     fi
   fi
-done
+  for instance_lock in "$data/instance.lock" "$target/bin/data/instance.lock"; do
+    if [[ -f "$instance_lock" ]]; then
+      read -r pid < "$instance_lock" || true
+      if [[ "${pid:-}" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        printf 'Could not close running SillyPlayer (PID %s); exit it manually before installing.\n' "$pid" >&2
+        exit 1
+      fi
+    fi
+  done
+  if [[ "$stopped" == true ]]; then
+    printf 'Closed running SillyPlayer instance.\n'
+  fi
+}
+stop_running_sillyplayer
 for item in sillyplayer bin/sillyplayer bin/qt.conf lib qml plugins assets/sillyplayer.png; do
   [[ -e "$source_dir/$item" ]] || { printf 'Incomplete release: missing %s.\n' "$item" >&2; exit 1; }
 done

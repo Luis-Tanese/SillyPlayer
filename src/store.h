@@ -22,6 +22,7 @@ public:
   quint64 tracksSerial() const { return tracksRev; }
   quint64 rootsSerial() const { return rootsRev; }
   quint64 settingsSerial() const { return settingsRev; }
+  quint64 lyricsSerial() const { return lyricsRev; }
 
 private:
   QSqlDatabase m_db;
@@ -32,4 +33,5 @@ private:
   quint64 tracksRev = 0;
   quint64 rootsRev = 0;
   quint64 settingsRev = 0;
+  quint64 lyricsRev = 0;
 };

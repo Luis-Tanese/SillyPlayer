@@ -79,8 +79,14 @@ fun workNotification(
 
 class DownloadWorker(context: Context, parameters: WorkerParameters) :
     CoroutineWorker(context, parameters) {
-    override suspend fun doWork(): Result =
-        applicationContext.graph.downloadMutex.withLock { performDownload() }
+    override suspend fun doWork(): Result {
+        applicationContext.graph.downloadSlots.acquire()
+        return try {
+            performDownload()
+        } finally {
+            applicationContext.graph.downloadSlots.release()
+        }
+    }
 
     private suspend fun performDownload(): Result =
         withContext(Dispatchers.IO) {
@@ -96,7 +102,7 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                 workNotification(applicationContext, id.hashCode(), job.title, "Resolving audio")
             )
             val stage = File(applicationContext.filesDir, "downloads/" + id).also { it.mkdirs() }
-            var lastUpdate = 0L
+            val lastUpdate = java.util.concurrent.atomic.AtomicLong(0L)
             suspend fun update(value: DownloadJob) {
                 g.db.withTransaction {
                     val current = g.dao.job(id)
@@ -108,19 +114,34 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
             }
             try {
                 update(job.copy(state = "Resolving", stage = "Finding best audio", error = ""))
+                val isSpotify = job.provider == "spotify"
+                var audioProvider = job.provider
+                var audioUrl = job.url
+                if (isSpotify) {
+                    val override = job.overrideUrl.trim()
+                    if (override.isNotEmpty() && provider(override) in listOf("youtube", "soundcloud", "direct")) {
+                        audioProvider = provider(override)
+                        audioUrl = override
+                    } else {
+                        val (matchedProv, matchedUrl) = g.online.matchSpotifyTrack(job.title, job.artist, 0.0)
+                        audioProvider = matchedProv
+                        audioUrl = matchedUrl
+                    }
+                }
                 var stream: Stream? = null
                 var downloaded: File? = null
+                var coverDeferred: Deferred<File?>? = null
                 for (attempt in 0..1) {
                     try {
                         stream =
                             g.online.resolve(
                                 Source(
-                                    job.provider,
-                                    job.sourceId,
+                                    audioProvider,
+                                    if (isSpotify) "" else job.sourceId,
                                     job.title,
                                     job.uploader,
                                     job.artist,
-                                    job.url,
+                                    audioUrl,
                                     job.art,
                                 ),
                                 refresh = attempt > 0,
@@ -130,16 +151,24 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                         val resolved = stream
                         update(
                             job.copy(
-                                title = resolved.source.title,
-                                uploader = resolved.source.uploader,
-                                sourceId = resolved.source.id,
-                                artist = resolved.source.artist,
-                                art = resolved.source.thumbnail,
+                                title = if (isSpotify) job.title else resolved.source.title,
+                                uploader = if (isSpotify) job.uploader else resolved.source.uploader,
+                                sourceId = if (isSpotify) job.sourceId else resolved.source.id,
+                                artist = if (isSpotify) job.artist else resolved.source.artist,
+                                art = if (isSpotify && job.art.isNotBlank()) job.art else resolved.source.thumbnail,
                                 state = "Active",
                                 stage = "Downloading",
                                 refreshes = attempt,
                             )
                         )
+                        // fetch cover artwork concurrently while audio transfers so tagging starts with zero extra wait
+                        if (coverDeferred == null && job.art.isNotBlank()) {
+                            val coverUrl = job.art
+                            val ytId = job.sourceId.takeIf { job.provider == "youtube" }.orEmpty()
+                            coverDeferred = async(Dispatchers.IO) {
+                                runCatching { downloadCover(g.online.http, coverUrl, stage, ytId) }.getOrNull()
+                            }
+                        }
                         setForeground(
                             workNotification(
                                 applicationContext,
@@ -174,11 +203,9 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                                     object : NativeMedia.Progress {
                                         override fun update(done: Long, total: Long): Boolean {
                                             if (isStopped) return false
-                                            if (
-                                                done > 0 &&
-                                                    System.currentTimeMillis() - lastUpdate > 300
-                                            ) {
-                                                lastUpdate = System.currentTimeMillis()
+                                            val now = System.currentTimeMillis()
+                                            val prev = lastUpdate.get()
+                                            if (done > 0 && (prev == 0L || now - prev > 300) && lastUpdate.compareAndSet(prev, now)) {
                                                 runBlocking {
                                                     update(
                                                         job.copy(
@@ -198,13 +225,14 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                             require(ok) { "Stream packaging failed" }
                             downloaded = output
                         } else {
-                            transferAudio(g.online.http.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS).build(),
-                                remote, resolved.headers, file, job.provider == "youtube") { done, total ->
+                            // use resolved audioProvider so spotify tracks matched on youtube also get parallel ranged transfer
+                            transferAudio(g.online.http, remote, resolved.headers, file, audioProvider == "youtube") { done, total ->
                                 if (isStopped) throw CancellationException()
-                                if (System.currentTimeMillis() - lastUpdate >= 500) {
-                                    lastUpdate = System.currentTimeMillis()
+                                val now = System.currentTimeMillis()
+                                val prev = lastUpdate.get()
+                                if ((prev == 0L || now - prev >= 250 || (total > 0 && done >= total)) && lastUpdate.compareAndSet(prev, now)) {
                                     update(job.copy(bytes = done, total = total,
-                                        progress = if (total > 0) done * 100f / total else -1f))
+                                        progress = if (total > 0) (done * 100f / total).coerceIn(0f, 100f) else -1f))
                                 }
                             }
                             downloaded = file
@@ -260,16 +288,22 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                             }
                         }
                     else file
-                val cover = downloadCover(g.online.http, job.art, stage, job.sourceId.takeIf { job.provider == "youtube" }.orEmpty())
+                val cover = coverDeferred?.await()
+                    ?: downloadCover(g.online.http, job.art, stage, job.sourceId.takeIf { job.provider == "youtube" }.orEmpty())
                 val resolvedArtist =
-                    resolveDownloadArtist(job.artist, job.uploader, g.prefs.state.value.useUploaderAsArtist)
+                    if (isSpotify) job.artist.ifBlank { "Unknown artist" }
+                    else resolveDownloadArtist(job.artist, job.uploader, g.prefs.state.value.useUploaderAsArtist)
                 val metadata =
                     buildJsonObject {
                             put("title", job.title)
                             put("artist", resolvedArtist)
+                            if (job.album.isNotBlank()) put("album", job.album)
+                            if (job.year > 0) put("year", job.year)
+                            if (job.trackNumber > 0) put("trackNumber", job.trackNumber)
                             put(
                                 "comment",
-                                "${job.url} · Uploader: ${job.uploader} · Original title: ${job.title}",
+                                if (isSpotify) "${job.url} · $audioUrl"
+                                else "${job.url} · Uploader: ${job.uploader} · Original title: ${job.title}",
                             )
                         }
                         .toString()
@@ -280,6 +314,21 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                 currentCoroutineContext().ensureActive()
                 val extension = if (job.kind == "MP3") "mp3" else result.extension
                 var indexed: Track? = null
+                val publishSource =
+                    if (isSpotify)
+                        Source(
+                            provider = "spotify",
+                            id = job.sourceId,
+                            title = job.title,
+                            uploader = job.uploader,
+                            artist = resolvedArtist,
+                            album = job.album,
+                            year = job.year,
+                            trackNumber = job.trackNumber,
+                            url = job.url,
+                            thumbnail = job.art,
+                        )
+                    else resolved.source.copy(artist = resolvedArtist)
                 val output =
                     g.library.publishDownload(
                         result,
@@ -287,7 +336,7 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                         if (job.kind == "MP3") "audio/mpeg"
                         else if (extension == "ogg") "audio/ogg" else resolved.mime.ifBlank { "audio/*" },
                         job.destination,
-                        resolved.source.copy(artist = resolvedArtist),
+                        publishSource,
                         cover,
                         { indexed = it },
                     )

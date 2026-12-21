@@ -548,9 +548,8 @@ fun HelpButton(explanation: String) {
             interactionSource = source,
         ) {
             val tint = if (pinned || hovered) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-            Box(Modifier.size(20.dp).border(1.dp, tint, CircleShape), contentAlignment = Alignment.Center) {
-                Text("?", fontSize = 13.sp, lineHeight = 16.sp, color = tint)
-            }
+            // vector icon keeps the question mark centered regardless of system or custom font metrics
+            Glyph("circle-help", name, Modifier.size(18.dp), tint = tint)
         }
         if (pinned || (hovered && !dismissed)) {
             Popup(

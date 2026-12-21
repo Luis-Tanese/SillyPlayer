@@ -379,6 +379,16 @@ class SyncClient(private val g: Graph) {
                         payload = JsonCodec.encodeToJsonElement(l).toString(),
                     )
                 )
+            for (ly in g.dao.allLyrics()) if (g.dao.replica(peer.id, "lyrics", ly.track) == null && g.dao.pending(peer.id, "lyrics", ly.track) == null)
+                g.dao.putOutbox(
+                    Outbox(
+                        peer = peer.id,
+                        entity = "lyrics",
+                        key = ly.track,
+                        base = 0,
+                        payload = JsonCodec.encodeToJsonElement(ly).toString(),
+                    )
+                )
             for (c in g.dao.counters().filter { it.device == g.prefs.deviceId })
                 if (g.dao.pending(peer.id, "counters", c.device + ":" + c.component) == null)
                     g.dao.putOutbox(
@@ -430,7 +440,7 @@ class SyncClient(private val g: Graph) {
             for (row in g.dao.outbox(peer.id)) {
                 val keep =
                     when (row.entity) {
-                        "tracks", "likes" -> row.key in trackIds
+                        "tracks", "likes", "lyrics" -> row.key in trackIds
                         "collections", "orders" -> row.key in scope.collectionIds
                         "members" -> row.key in allowedMemberIds
                         else -> false
@@ -489,6 +499,17 @@ class SyncClient(private val g: Graph) {
                             key = l.track,
                             base = 0,
                             payload = JsonCodec.encodeToJsonElement(l).toString(),
+                        )
+                    )
+            for (ly in g.dao.allLyrics())
+                if (ly.track in trackIds && g.dao.replica(peer.id, "lyrics", ly.track) == null && g.dao.pending(peer.id, "lyrics", ly.track) == null)
+                    g.dao.putOutbox(
+                        Outbox(
+                            peer = peer.id,
+                            entity = "lyrics",
+                            key = ly.track,
+                            base = 0,
+                            payload = JsonCodec.encodeToJsonElement(ly).toString(),
                         )
                     )
         }
@@ -1404,6 +1425,7 @@ class SyncClient(private val g: Graph) {
                     "collections" -> g.dao.deleteCollection(key)
                     "members" -> g.dao.deleteMember(key)
                     "likes" -> g.dao.deleteLike(key)
+                    "lyrics" -> g.dao.deleteLyrics(key)
                 }
             } else {
                 val p = shown.jsonObject
@@ -1476,6 +1498,30 @@ class SyncClient(private val g: Graph) {
                         for (m in normalizedOrder(requested, g.dao.members(key))) g.dao.putMember(m)
                     }
                     "likes" -> g.dao.putLike(Like(p["track"]?.jsonPrimitive?.content ?: key))
+                    "lyrics" -> {
+                        val tid = p["track"]?.jsonPrimitive?.contentOrNull ?: key
+                        val incoming =
+                            TrackLyrics(
+                                track = tid,
+                                lyrics = p["lyrics"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                                isSynced = (p["isSynced"]?.jsonPrimitive?.booleanOrNull ?: (p["isSynced"]?.jsonPrimitive?.intOrNull == 1)),
+                                source = p["source"]?.jsonPrimitive?.contentOrNull.orEmpty().take(64),
+                                offsetMs = (p["offsetMs"]?.jsonPrimitive?.intOrNull ?: 0).coerceIn(-30000, 30000),
+                                picked = (p["picked"]?.jsonPrimitive?.booleanOrNull ?: (p["picked"]?.jsonPrimitive?.intOrNull == 1)),
+                                suppressed = (p["suppressed"]?.jsonPrimitive?.booleanOrNull ?: (p["suppressed"]?.jsonPrimitive?.intOrNull == 1)),
+                                fetchedAt = p["fetchedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+                                updatedAt = p["updatedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+                            )
+                        val existing = g.dao.lyrics(tid)
+                        val keepExisting =
+                            existing != null &&
+                                ((existing.picked && !incoming.picked) ||
+                                    (existing.picked == incoming.picked && existing.updatedAt > incoming.updatedAt))
+                        if (!keepExisting) {
+                            g.dao.putLyrics(incoming)
+                            if (g.lyrics.state.value.trackId == tid) g.lyrics.reloadCurrent()
+                        }
+                    }
                     "counters" -> {
                         val c = JsonCodec.decodeFromJsonElement<Counter>(shown)
                         val existing = g.dao.counterComponent(c.device, c.component)

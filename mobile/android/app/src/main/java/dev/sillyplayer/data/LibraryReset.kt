@@ -35,7 +35,7 @@ class LibraryReset(private val g: Graph) {
         check(g.resetting.compareAndSet(false, true)) { "A reset is already running" }
         try {
             withTimeout(30000) {
-                g.downloadMutex.withLock {
+                g.withExclusiveDownloads {
                     g.syncGate.withLock {
                         g.fileGate.withLock {
                             withContext(Dispatchers.Main) {

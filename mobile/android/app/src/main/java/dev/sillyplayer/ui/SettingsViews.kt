@@ -263,6 +263,27 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                     if (playbackError.isNotBlank())
                         SettingsAction(tr("settings.playback.lastError"), "info", danger = true) { showPlaybackError = true }
                 }
+                val modes = mapOf(
+                    "off" to tr("settings.playback.replayGainOff"),
+                    "track" to tr("settings.playback.replayGainTrack"),
+                    "album" to tr("settings.playback.replayGainAlbum"),
+                )
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(tr("settings.playback.replayGain"), Modifier.weight(1f), fontSize = 14.sp)
+                    PickMenu(prefs.replayGainMode, modes.keys.toList(), label = { modes[it].orEmpty() }) { mode ->
+                        g.task { g.prefs.update { it.copy(replayGainMode = mode) } }
+                    }
+                    HelpButton(tr("settings.playback.replayGainHelp"))
+                }
+            }
+            SettingsCard(tr("settings.lyrics.title")) {
+                Choice(tr("settings.lyrics.autoFetch"), prefs.autoFetchLyrics, tr("settings.lyrics.autoFetchHelp")) { on ->
+                    g.task { g.prefs.update { it.copy(autoFetchLyrics = on) } }
+                }
+                if (prefs.autoFetchLyrics && !prefs.privateMode) Hint(tr("settings.lyrics.privacy"))
+                Choice(tr("settings.lyrics.embed"), prefs.embedLyricsInTags, tr("settings.lyrics.embedHelp")) { on ->
+                    g.task { g.prefs.update { it.copy(embedLyricsInTags = on) } }
+                }
             }
             SettingsCard(tr("settings.playback.focusFades")) {
                 Choice(tr("settings.playback.smartShuffle"), prefs.smartShuffle, tr("settings.playback.smartShuffle.desc")) { on ->

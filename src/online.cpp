@@ -1,6 +1,7 @@
 #include "online.h"
 #include "source.h"
 #include "youtubeplaylist.h"
+#include "spotify.h"
 #include "directtransfer.h"
 #include "extraction.h"
 #include "processutils.h"
@@ -75,7 +76,7 @@ QString Online::tool(const QString &name) {
   return QStandardPaths::findExecutable(name);
 }
 Online::Online(Store *store, QObject *parent)
-    : QObject(parent), s(store), playlist(new YouTubePlaylist(this)), extraction(new ExtractionService(this)) {
+    : QObject(parent), s(store), playlist(new YouTubePlaylist(this)), spotify(new SpotifyImporter(this)), extraction(new ExtractionService(this)) {
   progressNotifications.setSingleShot(true);
   progressNotifications.setInterval(100);
   connect(&progressNotifications, &QTimer::timeout, this, &Online::jobsChanged);
@@ -100,6 +101,14 @@ Online::Online(Store *store, QObject *parent)
 }
 Online::~Online() { shutdown(); }
 QObject *Online::playlistObject() const { return playlist; }
+QObject *Online::spotifyObject() const { return spotify; }
+bool Online::hasSpotifyTrackInLibrary(const QString &spotifyId) const {
+  if (spotifyId.trimmed().isEmpty()) return false;
+  const auto rows = s->rows(
+      "SELECT 1 FROM tracks WHERE deleted=0 AND ((sourceProvider='spotify' AND sourceItemId=?) OR sourceUrl LIKE ?) LIMIT 1",
+      {spotifyId, "%open.spotify.com/track/" + spotifyId + "%"});
+  return !rows.isEmpty();
+}
 QVariantList Online::history() const {
   if (!historyValid || historyProvider != m_provider) {
     historyCache = s->rows("SELECT query FROM searches WHERE provider=? ORDER BY used DESC LIMIT 20",{m_provider});
@@ -140,7 +149,7 @@ void Online::clearHistory() {
 }
 QString Online::providerName() const { return Source::name(m_provider); }
 void Online::setActiveProvider(const QString &provider) {
-  if (provider==m_provider || !QStringList{"youtube","soundcloud","direct"}.contains(provider)) return;
+  if (provider==m_provider || !QStringList{"youtube","soundcloud","spotify","direct"}.contains(provider)) return;
   cancelResolution();
   if (searchProcess) { discardProcess(searchProcess,this); searchProcess=nullptr; }
   searchStates[m_provider]={m_results,lastQuery,searching ? QString("Search interrupted; submit again to retry") : m_status,limit};
@@ -172,12 +181,15 @@ void Online::search(const QString &input, bool more) {
     searchProcess = nullptr;
     discardProcess(previous, this);
   }
-  if (Source::http(query)) {
+  if (Source::http(query) || query.startsWith("spotify:", Qt::CaseInsensitive)) {
     searching = false;
     m_status.clear();
     emit searchChanged();
     const auto provider=Source::providerForUrl(query);
-    if (provider=="unknown") prepareDirect(query);
+    if (provider=="spotify") {
+      setActiveProvider("spotify");
+      spotify->show(query);
+    } else if (provider=="unknown") prepareDirect(query);
     else {
       setActiveProvider(provider);
       if(provider=="youtube" && !YouTubePlaylist::canonicalUrl(query).isEmpty()) playlist->show(query);
@@ -185,6 +197,7 @@ void Online::search(const QString &input, bool more) {
     }
     return;
   }
+  if (m_provider=="spotify") { spotify->show(query); return; }
   if (m_provider=="direct") { prepareDirect(query); return; }
   if (more && query == lastQuery)
     limit += 20;
@@ -499,17 +512,37 @@ QString Online::enqueue(const QVariantMap &d, const QString &kind,
       return "duplicate:" + j["path"].toString();
   }
   QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+  const QString prov = Source::provider(d);
+  const bool isSpotify = (prov == "spotify");
+  QVariantMap sourceMap{{"provider", prov},
+                        {"id", d["id"]},
+                        {"title", d["title"]},
+                        {"uploader", d["uploader"]},
+                        {"webpage_url", d["webpage_url"]},
+                        {"musicMetadata", isSpotify ? QVariantMap{{"title", d["title"]},
+                                                                  {"artist", d.value("artist", d["uploader"])},
+                                                                  {"album", d.value("album")},
+                                                                  {"albumArtist", d.value("albumArtist")},
+                                                                  {"trackNumber", d.value("trackNumber", 0)},
+                                                                  {"discNumber", d.value("discNumber", 0)},
+                                                                  {"year", d.value("year", 0)}}
+                                                    : musicMetadata(d, s->setting("useUploaderAsArtist", true).toBool())}};
+  if (isSpotify) {
+    sourceMap["preserveMetadata"] = true;
+    sourceMap["spotifyUrl"] = d.value("spotifyUrl", d["webpage_url"]);
+    sourceMap["artists"] = d.value("artists");
+    sourceMap["duration"] = d.value("duration", 0.0);
+    sourceMap["explicit"] = d.value("explicit", -1);
+    sourceMap["thumbnail"] = d.value("thumbnail");
+  }
   m_jobs << QVariantMap{
       {"id", id},
       {"videoId", d["id"]},
-      {"provider",Source::provider(d)},
+      {"provider", prov},
       {"title", d["title"]},
-      {"source", QVariantMap{{"provider",Source::provider(d)},{"id", d["id"]},
-                             {"title", d["title"]},
-                             {"uploader", d["uploader"]},
-                             {"webpage_url", d["webpage_url"]},
-                             {"musicMetadata", musicMetadata(d, s->setting("useUploaderAsArtist", true).toBool())}}},
-      {"url", d["webpage_url"]},
+      {"source", sourceMap},
+      {"url", isSpotify ? d.value("overrideUrl").toString() : d["webpage_url"].toString()},
+      {"overrideUrl", d.value("overrideUrl").toString()},
       {"kind", kind},
       {"quality", quality},
       {"destination", dest},
@@ -627,13 +660,18 @@ void Online::restorePlaylistDownloads() {
 void Online::pump() {
   if (closing)
     return;
-  for (int i = 0; i < m_jobs.size() && workers.size() + jobRequests.size() + transfers.size() < 1; ++i)
+  // run up to 3 concurrent downloads so playlists and matches pipeline network and post-processing cleanly
+  for (int i = 0; i < m_jobs.size() && workers.size() + jobRequests.size() + transfers.size() < 3; ++i)
     if (m_jobs[i].toMap()["state"] == "Queued")
       startJob(i);
 }
 void Online::startJob(int index, bool useCache) {
   auto j = m_jobs[index].toMap();
   QString id = j["id"].toString();
+  if (j["provider"] == "spotify" && j["url"].toString().trimmed().isEmpty()) {
+    resolveSpotifyJob(index, false);
+    return;
+  }
   if (j["provider"]=="direct") {
     auto transfer=new DirectTransfer(this);
     transfers[id]=transfer;
@@ -661,25 +699,7 @@ void Online::startJob(int index, bool useCache) {
     transfer->start(j);
     return;
   }
-  if (useCache && !jobInfo.contains(id) && extraction->cached(j["url"].toString()).isEmpty()) {
-    j["state"] = "Resolving"; j["progress"] = -1; j["error"] = "";
-    m_jobs[index] = j; persist(); emit jobsChanged();
-    jobRequests[id] = extraction->request(j["url"].toString(), [this,id](const QVariantMap &info, const QString &message, bool) {
-      jobRequests.remove(id);
-      int i = jobIndex(id); if (i < 0) { pump(); return; }
-      auto job = m_jobs[i].toMap();
-      if (!message.isEmpty()) {
-        job["state"] = "Failed"; job["error"] = message; m_jobs[i] = job;
-        persist(); emit jobsChanged(); pump(); return;
-      }
-      auto source = job["source"].toMap();
-      source["musicMetadata"] = musicMetadata(info, s->setting("useUploaderAsArtist", true).toBool());
-      for (const auto &key : {"id", "provider", "uploader", "title", "webpage_url"}) if (info.contains(key)) source[key] = info[key];
-      job["source"] = source; m_jobs[i] = job;
-      jobInfo[id] = info; startJob(i);
-    });
-    return;
-  }
+  // reuse already-cached extraction info if warm, otherwise skip spawning a separate pre-extraction yt-dlp process
   auto p = new QProcess(this);
   configureToolProcess(p, true);
   workers[id] = p;
@@ -692,8 +712,11 @@ void Online::startJob(int index, bool useCache) {
   emit jobsChanged();
   auto args = baseArgs();
   QString kind = j["kind"].toString();
-  args << "--check-formats" << "--newline" << "--progress" << "--continue"
-       << "--no-overwrites"
+  // concurrent fragments + 2 MiB chunking bypass youtube single-stream throttling and skip redundant format pre-checks
+  args << "--newline" << "--progress" << "--continue"
+       << "--no-overwrites" << "--concurrent-fragments" << "4"
+       << "--http-chunk-size" << "2M" << "--buffer-size" << "64K"
+       << "--retries" << "3" << "--fragment-retries" << "3"
        << "--progress-template"
        << "download:SP_PROGRESS %(progress.downloaded_bytes)s "
           "%(progress.total_bytes)s %(progress.total_bytes_estimate)s"
@@ -703,14 +726,37 @@ void Online::startJob(int index, bool useCache) {
   if (kind == "MP3") args << "--audio-quality" << "0";
   args << "--embed-thumbnail" << "--convert-thumbnails" << "jpg" << "--embed-metadata";
   const bool useUploaderAsArtist = s->setting("useUploaderAsArtist", true).toBool();
-  // only fall back to uploader/channel when enabled; otherwise write unknown artist so yt-dlp does not guess
-  args << "--parse-metadata"
-       << (useUploaderAsArtist
-               ? "%(artist,artists,creator,creators,uploader,channel|Unknown artist)l:%(meta_artist)s"
-               : "%(artist,artists,creator,creators|Unknown artist)l:%(meta_artist)s")
-       << "--parse-metadata"
-       << "%(webpage_url)s · Uploader: %(uploader|Unknown)s · Original title: "
-          "%(title)s:%(meta_comment)s";
+  const auto jobSource = j["source"].toMap();
+  const bool preserveMeta = jobSource.value("preserveMetadata").toBool();
+  const auto prefMeta = jobSource.value("musicMetadata").toMap();
+  auto escapeParseMeta = [](QString v) {
+    v.replace("%", "%%");
+    v.replace(":", " ");
+    return v.trimmed();
+  };
+  if (preserveMeta && !prefMeta.isEmpty()) {
+    if (!prefMeta.value("title").toString().trimmed().isEmpty())
+      args << "--parse-metadata" << (escapeParseMeta(prefMeta.value("title").toString()) + ":%(meta_title)s");
+    if (!prefMeta.value("artist").toString().trimmed().isEmpty())
+      args << "--parse-metadata" << (escapeParseMeta(prefMeta.value("artist").toString()) + ":%(meta_artist)s");
+    if (!prefMeta.value("album").toString().trimmed().isEmpty())
+      args << "--parse-metadata" << (escapeParseMeta(prefMeta.value("album").toString()) + ":%(meta_album)s");
+    if (!prefMeta.value("albumArtist").toString().trimmed().isEmpty())
+      args << "--parse-metadata" << (escapeParseMeta(prefMeta.value("albumArtist").toString()) + ":%(meta_album_artist)s");
+    if (prefMeta.value("year").toInt() > 0)
+      args << "--parse-metadata" << (QString::number(prefMeta.value("year").toInt()) + ":%(meta_date)s");
+    const QString spUrl = jobSource.value("spotifyUrl").toString();
+    args << "--parse-metadata" << (escapeParseMeta(spUrl) + " · %(webpage_url)s:%(meta_comment)s");
+  } else {
+    // only fall back to uploader/channel when enabled; otherwise write unknown artist so yt-dlp does not guess
+    args << "--parse-metadata"
+         << (useUploaderAsArtist
+                 ? "%(artist,artists,creator,creators,uploader,channel|Unknown artist)l:%(meta_artist)s"
+                 : "%(artist,artists,creator,creators|Unknown artist)l:%(meta_artist)s")
+         << "--parse-metadata"
+         << "%(webpage_url)s · Uploader: %(uploader|Unknown)s · Original title: "
+            "%(title)s:%(meta_comment)s";
+  }
   QString stage = j["destination"].toString() + "/.sillyplayer/" + id;
   QDir().mkpath(stage);
   args << "-P" << "home:" + j["destination"].toString() << "-P"
@@ -719,8 +765,13 @@ void Online::startJob(int index, bool useCache) {
   // jobs on disk contain attribution, never signed stream urls, and yt-dlp falls back to the source url if info expires
   const auto info = jobInfo.contains(id) ? jobInfo.take(id) : (useCache ? extraction->cached(j["url"].toString()) : QVariantMap{});
   if (!info.isEmpty()) {
-    auto source = j["source"].toMap(); source["musicMetadata"] = musicMetadata(info, useUploaderAsArtist);
-    for (const auto &key : {"id", "provider", "uploader", "title", "webpage_url"}) if (info.contains(key)) source[key] = info[key];
+    auto source = j["source"].toMap();
+    if (!source.value("preserveMetadata").toBool()) {
+      source["musicMetadata"] = musicMetadata(info, useUploaderAsArtist);
+      for (const auto &key : {"id", "provider", "uploader", "title", "webpage_url"}) if (info.contains(key)) source[key] = info[key];
+    } else if (info.contains("webpage_url")) {
+      source["audioSourceUrl"] = info["webpage_url"];
+    }
     j["source"] = source; m_jobs[index] = j;
   }
   bool reused = false;
@@ -837,6 +888,117 @@ void Online::startJob(int index, bool useCache) {
             pump();
           });
   p->start(tool("yt-dlp"), args);
+}
+void Online::resolveSpotifyJob(int index, bool soundCloudFallback) {
+  auto j = m_jobs[index].toMap();
+  const QString id = j["id"].toString();
+  const auto src = j["source"].toMap();
+  const auto meta = src.value("musicMetadata").toMap();
+  const QString title = meta.value("title", j["title"]).toString().trimmed();
+  const QString artist = meta.value("artist", src["uploader"]).toString().trimmed();
+  const QString query = artist.isEmpty() ? title : (artist + " - " + title);
+
+  j["state"] = "Resolving";
+  j["progress"] = -1;
+  j["error"] = "";
+  m_jobs[index] = j;
+  persist();
+  emit jobsChanged();
+
+  auto *p = new QProcess(this);
+  configureToolProcess(p, true);
+  workers[id] = p;
+  connect(p, &QProcess::readyReadStandardOutput, this, [p] {
+    p->setProperty("out", p->property("out").toByteArray() + p->readAllStandardOutput());
+  });
+  connect(p, &QProcess::errorOccurred, this, [this, id, p](QProcess::ProcessError e) {
+    if (e != QProcess::FailedToStart) return;
+    workers.remove(id);
+    const int i = jobIndex(id);
+    if (i >= 0) {
+      auto job = m_jobs[i].toMap();
+      job["state"] = "Failed";
+      job["error"] = "Could not start bundled yt-dlp";
+      m_jobs[i] = job;
+    }
+    p->deleteLater();
+    persist();
+    emit jobsChanged();
+    pump();
+  });
+  connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+          [this, id, p, soundCloudFallback](int, QProcess::ExitStatus) {
+            const QByteArray output = p->property("out").toByteArray() + p->readAllStandardOutput();
+            workers.remove(id);
+            p->deleteLater();
+            const int i = jobIndex(id);
+            if (i < 0) { pump(); return; }
+            const QString requested = requestedStops.take(id);
+            if (!requested.isEmpty()) {
+              auto job = m_jobs[i].toMap();
+              job["state"] = requested;
+              m_jobs[i] = job;
+              persist();
+              emit jobsChanged();
+              pump();
+              return;
+            }
+            auto job = m_jobs[i].toMap();
+            const auto srcMap = job["source"].toMap();
+            const auto pref = srcMap.value("musicMetadata").toMap();
+            SpotifyMatcher::Target target;
+            target.title = pref.value("title", job["title"]).toString();
+            target.artist = pref.value("artist", srcMap["uploader"]).toString();
+            target.album = pref.value("album").toString();
+            target.artists = srcMap.value("artists").toStringList();
+            target.durationSec = srcMap.value("duration").toDouble();
+            target.explicitState = srcMap.value("explicit", -1).toInt();
+
+            QVector<SpotifyMatcher::Candidate> cands;
+            for (const auto &line : output.split('\n')) {
+              const auto doc = QJsonDocument::fromJson(line);
+              if (!doc.isObject()) continue;
+              const auto obj = doc.object();
+              const QString vid = obj.value("id").toString();
+              QString url = obj.value("webpage_url").toString(obj.value("url").toString());
+              if (!Source::http(url) && !soundCloudFallback && !vid.isEmpty())
+                url = "https://www.youtube.com/watch?v=" + vid;
+              if (!Source::http(url)) continue;
+              SpotifyMatcher::Candidate c;
+              c.id = vid;
+              c.title = obj.value("title").toString();
+              c.uploader = obj.value("uploader").toString(obj.value("channel").toString());
+              c.url = url;
+              c.durationSec = obj.value("duration").toDouble();
+              c.viewCount = obj.value("view_count").toInteger();
+              c.verified = !soundCloudFallback && c.uploader.endsWith("- Topic", Qt::CaseInsensitive);
+              cands.append(c);
+            }
+
+            const int bestIdx = SpotifyMatcher::pickBest(target, cands, false);
+            if (bestIdx >= 0) {
+              job["url"] = cands[bestIdx].url;
+              m_jobs[i] = job;
+              startJob(i, true);
+              return;
+            }
+            if (!soundCloudFallback) {
+              resolveSpotifyJob(i, true);
+              return;
+            }
+            job["state"] = "Failed";
+            job["error"] = "No accurate audio match found on YouTube or SoundCloud";
+            m_jobs[i] = job;
+            persist();
+            emit jobsChanged();
+            pump();
+          });
+
+  QStringList args = baseArgs();
+  args << "--flat-playlist" << "--dump-json" << "--no-warnings"
+       << (soundCloudFallback ? ("scsearch8:" + query) : ("ytsearch8:" + query));
+  p->start(tool("yt-dlp"), args);
+  deadline(p, 30000);
 }
 void Online::updateLine(const QString &id, const QByteArray &line) {
   int i = jobIndex(id);
@@ -1024,6 +1186,7 @@ void Online::shutdown() {
     return;
   closing = true;
   playlist->shutdown();
+  spotify->shutdown();
   if (searchProcess) {
     disconnect(searchProcess, nullptr, this, nullptr);
     terminateGroup(searchProcess, true);

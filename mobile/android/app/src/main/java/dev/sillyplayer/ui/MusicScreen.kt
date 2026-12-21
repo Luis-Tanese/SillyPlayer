@@ -39,7 +39,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 
 private const val LibraryCoverSize = 40
 
-private fun Modifier.libraryRowPadding() =
+internal fun Modifier.libraryRowPadding() =
     heightIn(min = 56.dp).padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
 
 private data class SongRow(val key: String, val track: Track, val member: Member? = null)

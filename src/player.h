@@ -62,6 +62,8 @@ public:
   double transitionGainValue() const { return transitionGain; }
   void setEq(bool enabled, const QVariantList &gains);
   void setDsp(bool autoPreamp, double preampDb, double bassDb, double trebleDb, bool mono);
+  void setReplayGainMode(const QString &mode);
+  QString replayGainMode() const { return replayGain; }
   QString activeEqFilter() const { return eqFilter; }
   QVariantList audioDevices() const;
   QString audioDevice() const { return selectedAudioDevice; }
@@ -118,6 +120,7 @@ private:
        resumePaused = false;
   QString err, backendError, eqFilter, sourcePath, sourceAudio;
   QString selectedAudioDevice = "auto";
+  QString replayGain = "no";
   bool eqEnabledState = false;
   QVariantList eqGainsState;
   bool dspAutoPreamp = true;

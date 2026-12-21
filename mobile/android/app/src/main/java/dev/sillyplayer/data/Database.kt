@@ -256,6 +256,18 @@ interface LibraryDao {
 
     @Query("DELETE FROM likes WHERE track IN (:ids)") suspend fun deleteLikesByTrackIds(ids: List<String>)
 
+    @Query("SELECT * FROM track_lyrics WHERE track=:track") suspend fun lyrics(track: String): TrackLyrics?
+
+    @Query("SELECT * FROM track_lyrics") suspend fun allLyrics(): List<TrackLyrics>
+
+    @Query("SELECT * FROM track_lyrics WHERE track=:track") fun observeLyrics(track: String): Flow<TrackLyrics?>
+
+    @Upsert suspend fun putLyrics(value: TrackLyrics)
+
+    @Query("DELETE FROM track_lyrics WHERE track=:track") suspend fun deleteLyrics(track: String)
+
+    @Query("DELETE FROM track_lyrics WHERE track IN (:ids)") suspend fun deleteLyricsByTrackIds(ids: List<String>)
+
     @Query("DELETE FROM trash WHERE track IN (:ids)") suspend fun deleteTrashByTrackIds(ids: List<String>)
 
     @Query("DELETE FROM outbox WHERE `key` IN (:keys)") suspend fun deleteOutboxForKeys(keys: List<String>)
@@ -274,6 +286,7 @@ interface LibraryDao {
             Collection::class,
             Member::class,
             Like::class,
+            TrackLyrics::class,
             Root::class,
             DownloadJob::class,
             DownloadMember::class,
@@ -287,7 +300,7 @@ interface LibraryDao {
             SyncConflict::class,
             RestoreId::class,
         ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class LibraryDatabase : RoomDatabase() {
@@ -301,6 +314,22 @@ abstract class LibraryDatabase : RoomDatabase() {
                     for (sql in MIGRATION_1_2_STATEMENTS) db.execSQL(sql)
                 }
             }
+
+        val MIGRATION_2_3 =
+            object : Migration(2, 3) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    for (sql in MIGRATION_2_3_STATEMENTS) db.execSQL(sql)
+                }
+            }
+
+        internal val MIGRATION_2_3_STATEMENTS =
+            listOf(
+                "CREATE TABLE IF NOT EXISTS `track_lyrics` (`track` TEXT NOT NULL, `lyrics` TEXT NOT NULL, `isSynced` INTEGER NOT NULL, `source` TEXT NOT NULL, `offsetMs` INTEGER NOT NULL, `picked` INTEGER NOT NULL, `suppressed` INTEGER NOT NULL, `fetchedAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`track`))",
+                "ALTER TABLE `jobs` ADD COLUMN `album` TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE `jobs` ADD COLUMN `year` INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE `jobs` ADD COLUMN `trackNumber` INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE `jobs` ADD COLUMN `overrideUrl` TEXT NOT NULL DEFAULT ''",
+            )
 
         internal val MIGRATION_1_2_STATEMENTS =
             listOf(

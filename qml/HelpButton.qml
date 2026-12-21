@@ -6,8 +6,9 @@ ToolButton {
     required property string explanation
     property bool pinned: false
     readonly property bool showing: tip.visible
-    implicitHeight: 28
-    implicitWidth: 28
+    implicitHeight: 26
+    implicitWidth: 26
+    padding: 0
     hoverEnabled: true
     Accessible.name: Theme.t("common.help")
     Accessible.description: explanation
@@ -15,17 +16,18 @@ ToolButton {
         Rectangle {
             anchors.centerIn: parent
             width: 18; height: 18; radius: 9
-            border.color: button.visualFocus || tip.visible ? Theme.accent : Theme.muted
             color: tip.visible ? Theme.hover : "transparent"
         }
     }
-    contentItem: Text {
-        text: "?"
-        font.pixelSize: 12
-        font.weight: Font.DemiBold
-        color: button.visualFocus || tip.visible ? Theme.accent : Theme.muted
-        horizontalAlignment: Text.AlignHCenter
-        verticalAlignment: Text.AlignVCenter
+    contentItem: Item {
+        // vector icon stays centered across custom fonts and dpi without font descender shift
+        AppIcon {
+            anchors.centerIn: parent
+            glyph: "circle-help"
+            width: 16
+            height: 16
+            color: button.visualFocus || tip.visible ? Theme.accent : Theme.muted
+        }
     }
     function dismiss() { tip.close(); }
     onHoveredChanged: {
