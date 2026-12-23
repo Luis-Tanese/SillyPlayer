@@ -20,6 +20,21 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import okhttp3.Request
 
+internal fun DownloadJob.toSource() =
+    Source(
+        provider = provider,
+        id = sourceId,
+        title = title,
+        uploader = uploader,
+        artist = artist,
+        album = album,
+        year = year,
+        trackNumber = trackNumber,
+        overrideUrl = overrideUrl,
+        url = url,
+        thumbnail = art,
+    )
+
 fun Context.certificates(): File {
     val file = File(filesDir, "network-ca.pem")
     if (!file.exists()) {
@@ -133,21 +148,16 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                 var stream: Stream? = null
                 var downloaded: File? = null
                 var coverDeferred: Deferred<File?>? = null
-                for (attempt in 0..1) {
+                val maxAttempt = if (audioProvider == "youtube") 2 else 1
+                for (attempt in 0..maxAttempt) {
                     try {
                         stream =
                             g.online.resolve(
-                                Source(
-                                    audioProvider,
-                                    if (isSpotify) "" else job.sourceId,
-                                    job.title,
-                                    job.uploader,
-                                    job.artist,
-                                    audioUrl,
-                                    job.art,
-                                ),
+                                if (isSpotify) job.toSource().copy(provider = audioProvider, id = "", url = audioUrl)
+                                else job.toSource(),
                                 refresh = attempt > 0,
                                 video = false,
+                                skipInnerTube = audioProvider == "youtube" && attempt >= 2,
                             )
                         currentCoroutineContext().ensureActive()
                         val resolved = stream
@@ -250,7 +260,7 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                         if (
-                            attempt == 0 &&
+                            attempt < maxAttempt &&
                                 job.provider != "direct" &&
                                 (e.message?.contains("403") == true || e.message?.contains("410") == true)
                         ) {
@@ -326,19 +336,7 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                 val extension = if (job.kind == "MP3") "mp3" else result.extension
                 var indexed: Track? = null
                 val publishSource =
-                    if (isSpotify)
-                        Source(
-                            provider = "spotify",
-                            id = job.sourceId,
-                            title = job.title,
-                            uploader = job.uploader,
-                            artist = resolvedArtist,
-                            album = job.album,
-                            year = job.year,
-                            trackNumber = job.trackNumber,
-                            url = job.url,
-                            thumbnail = job.art,
-                        )
+                    if (isSpotify) job.toSource().copy(artist = resolvedArtist)
                     else resolved.source.copy(artist = resolvedArtist)
                 val output =
                     g.library.publishDownload(

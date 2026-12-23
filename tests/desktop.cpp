@@ -1937,6 +1937,110 @@ int main(int argc, char **argv) {
     const QString longName = YouTubeDownload::safeFilename(QString(180, 'a'), "qPeEmvDtBf8", "12345678-aaaa-bbbb", "opus");
     CHECK(longName.endsWith(" [qPeEmvDtBf8] 12345678.opus"));
     CHECK(longName.size() < 140);
+
+    // verify YouTubeInnerTube rotates poisoned visitor buckets on HEAD 403 and falls back when all fail
+    {
+      QTcpServer server;
+      CHECK(server.listen(QHostAddress::LocalHost, 0));
+      const QString base = QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+      int visitorSeq = 0;
+      bool always403 = false;
+      QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (auto *sock = server.nextPendingConnection()) {
+          auto buf = std::make_shared<QByteArray>();
+          QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &visitorSeq, &always403, base] {
+            buf->append(sock->readAll());
+            const int headerEnd = buf->indexOf("\r\n\r\n");
+            if (headerEnd < 0) return;
+            const QByteArray head = buf->left(headerEnd);
+            int contentLen = 0;
+            QString visitorHdr;
+            for (const auto &line : head.split('\n')) {
+              const QByteArray trimmed = line.trimmed();
+              if (trimmed.toLower().startsWith("content-length:"))
+                contentLen = trimmed.mid(15).trimmed().toInt();
+              else if (trimmed.toLower().startsWith("x-goog-visitor-id:"))
+                visitorHdr = QString::fromUtf8(trimmed.mid(18).trimmed());
+            }
+            if (buf->size() < headerEnd + 4 + contentLen) return;
+            const QList<QByteArray> parts = head.split('\n').first().trimmed().split(' ');
+            const QByteArray method = parts.value(0);
+            const QByteArray path = parts.value(1);
+            QByteArray statusLine = "HTTP/1.1 200 OK\r\n";
+            QByteArray body;
+            if (path.startsWith("/visitor")) {
+              const int n = ++visitorSeq;
+              body = QStringLiteral(R"({"responseContext":{"visitorData":"vis-%1"}})").arg(n).toUtf8();
+            } else if (path.startsWith("/player")) {
+              const QString streamUrl = base + "/stream/" + visitorHdr;
+              body = QStringLiteral(
+                         R"({"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"qPeEmvDtBf8","title":"Song","author":"Artist","lengthSeconds":"180","isLiveContent":false},"streamingData":{"adaptiveFormats":[{"itag":251,"url":"%1","mimeType":"audio/webm; codecs=\"opus\"","bitrate":136000,"averageBitrate":136000,"contentLength":"3400000"}]}})")
+                         .arg(streamUrl)
+                         .toUtf8();
+            } else if (path.startsWith("/stream/")) {
+              CHECK(method == "HEAD");
+              if (always403 || path == "/stream/vis-1" || path == "/stream/vis-2")
+                statusLine = "HTTP/1.1 403 Forbidden\r\n";
+            } else {
+              statusLine = "HTTP/1.1 404 Not Found\r\n";
+            }
+            QByteArray resp = statusLine + "Content-Type: application/json\r\nContent-Length: " +
+                              QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n";
+            if (method != "HEAD") resp += body;
+            sock->write(resp);
+            sock->disconnectFromHost();
+          });
+          QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+        }
+      });
+
+      YouTubeInnerTube yt;
+      yt.setEndpoints(base + "/visitor", base + "/player");
+      QVariantMap gotDetails;
+      bool gotFallback = false;
+      bool finished = false;
+      QEventLoop loop;
+      yt.extract("qPeEmvDtBf8", [&](const QVariantMap &d, const QString &err, bool fb) {
+        CHECK(err.isEmpty());
+        gotDetails = d;
+        gotFallback = fb;
+        finished = true;
+        loop.quit();
+      });
+      QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+      if (!finished) loop.exec();
+      CHECK(finished && !gotFallback);
+      CHECK(gotDetails["url"].toString().endsWith("/stream/vis-3"));
+      CHECK(visitorSeq == 3);
+
+      // stale invalidation for vis-1 must keep vis-3 cached
+      yt.invalidateVisitor("vis-1");
+      finished = false;
+      yt.extract("qPeEmvDtBf8", [&](const QVariantMap &d, const QString &, bool fb) {
+        gotDetails = d;
+        gotFallback = fb;
+        finished = true;
+        loop.quit();
+      });
+      QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+      if (!finished) loop.exec();
+      CHECK(finished && !gotFallback && visitorSeq == 3);
+
+      // when every visitor returns 403, fall back cleanly after 5 attempts
+      always403 = true;
+      yt.invalidateVisitor();
+      visitorSeq = 0;
+      finished = false;
+      yt.extract("qPeEmvDtBf8", [&](const QVariantMap &, const QString &err, bool fb) {
+        CHECK(err.isEmpty());
+        gotFallback = fb;
+        finished = true;
+        loop.quit();
+      });
+      QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+      if (!finished) loop.exec();
+      CHECK(finished && gotFallback && visitorSeq == 5);
+    }
   }
   puts("Desktop regression checks passed");
 }

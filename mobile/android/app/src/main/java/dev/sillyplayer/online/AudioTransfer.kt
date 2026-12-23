@@ -245,7 +245,8 @@ suspend fun transferAudio(
                                 var received = 0
                                 try {
                                     syncResponse(transport, buildRequest("bytes=${slice.start}-${slice.end}", probeTag)) { response ->
-                                        if (response.code != 206) {
+                                        val okSingleFull = response.code == 200 && slices.size == 1 && slice.start == 0L
+                                        if (response.code != 206 && !okSingleFull) {
                                             throw SyncHttpException(response.code, "HTTP ${response.code}")
                                         }
                                         val body = response.body ?: error("Empty slice response")

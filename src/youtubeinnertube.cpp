@@ -16,6 +16,7 @@ constexpr auto kVisionOsUserAgent =
 constexpr auto kVisitorUrl = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 constexpr auto kPlayerUrl = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 constexpr qint64 kVisitorTtlMs = 45LL * 60LL * 1000LL;
+constexpr int kMaxVisitorAttempts = 5;
 
 QString parseCodecFromMime(const QString &mime) {
   static const QRegularExpression rx("codecs\\s*=\\s*\"([^\"]+)\"");
@@ -32,7 +33,10 @@ QString extFromMime(const QString &mime) {
 }
 } // namespace
 
-YouTubeInnerTube::YouTubeInnerTube(QObject *parent) : QObject(parent) {}
+YouTubeInnerTube::YouTubeInnerTube(QObject *parent)
+    : QObject(parent),
+      visitorEndpoint(QString::fromLatin1(kVisitorUrl)),
+      playerEndpoint(QString::fromLatin1(kPlayerUrl)) {}
 
 YouTubeInnerTube::~YouTubeInnerTube() { shutdown(); }
 
@@ -224,14 +228,21 @@ void YouTubeInnerTube::warmUp() {
   fetchVisitor();
 }
 
-void YouTubeInnerTube::invalidateVisitor() {
-  cachedVisitor.clear();
-  visitorFetchedAt = 0;
+void YouTubeInnerTube::invalidateVisitor(const QString &expected) {
+  if (expected.isEmpty() || cachedVisitor == expected) {
+    cachedVisitor.clear();
+    visitorFetchedAt = 0;
+  }
+}
+
+void YouTubeInnerTube::setEndpoints(const QString &visitorUrl, const QString &playerUrl) {
+  visitorEndpoint = visitorUrl;
+  playerEndpoint = playerUrl;
 }
 
 void YouTubeInnerTube::fetchVisitor() {
   if (closing || visitorReply) return;
-  QNetworkRequest req{QUrl(QString::fromLatin1(kVisitorUrl))};
+  QNetworkRequest req{QUrl(visitorEndpoint)};
   req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
   req.setRawHeader("User-Agent", kVisionOsUserAgent);
   req.setTransferTimeout(8000);
@@ -264,7 +275,7 @@ void YouTubeInnerTube::fetchVisitor() {
 quint64 YouTubeInnerTube::extract(const QString &videoId, Callback callback) {
   if (closing) return 0;
   const quint64 token = ++nextToken;
-  active.insert(token, Request{videoId, std::move(callback), nullptr, false});
+  active.insert(token, Request{videoId, std::move(callback), nullptr, {}, {}, {}, 0});
   const qint64 now = QDateTime::currentMSecsSinceEpoch();
   if (!cachedVisitor.isEmpty() && (now - visitorFetchedAt) < kVisitorTtlMs) {
     startPlayerRequest(token);
@@ -275,17 +286,43 @@ quint64 YouTubeInnerTube::extract(const QString &videoId, Callback callback) {
   return token;
 }
 
+void YouTubeInnerTube::retryWithFreshVisitor(quint64 token, const QString &failedVisitor) {
+  auto it = active.find(token);
+  if (it == active.end() || closing) return;
+  if (!failedVisitor.isEmpty()) {
+    it->rejectedVisitors.insert(failedVisitor);
+    invalidateVisitor(failedVisitor);
+  } else {
+    invalidateVisitor();
+  }
+  it->pendingDetails.clear();
+  if (++it->attempts >= kMaxVisitorAttempts) {
+    finishRequest(token, {}, {}, true);
+    return;
+  }
+  const qint64 now = QDateTime::currentMSecsSinceEpoch();
+  if (!cachedVisitor.isEmpty() && !it->rejectedVisitors.contains(cachedVisitor) &&
+      (now - visitorFetchedAt) < kVisitorTtlMs) {
+    startPlayerRequest(token);
+  } else {
+    if (!waitingForVisitor.contains(token)) waitingForVisitor.append(token);
+    fetchVisitor();
+  }
+}
+
 void YouTubeInnerTube::startPlayerRequest(quint64 token) {
   auto it = active.find(token);
   if (it == active.end() || closing) return;
-  QNetworkRequest req{QUrl(QString::fromLatin1(kPlayerUrl))};
+  const QString usedVisitor = cachedVisitor;
+  it->visitorUsed = usedVisitor;
+  QNetworkRequest req{QUrl(playerEndpoint)};
   req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
   req.setRawHeader("User-Agent", kVisionOsUserAgent);
-  if (!cachedVisitor.isEmpty()) req.setRawHeader("X-Goog-Visitor-Id", cachedVisitor.toUtf8());
+  if (!usedVisitor.isEmpty()) req.setRawHeader("X-Goog-Visitor-Id", usedVisitor.toUtf8());
   req.setTransferTimeout(10000);
-  auto *reply = ensureNetwork()->post(req, buildPlayerPayload(it->videoId, cachedVisitor));
+  auto *reply = ensureNetwork()->post(req, buildPlayerPayload(it->videoId, usedVisitor));
   it->reply = reply;
-  connect(reply, &QNetworkReply::finished, this, [this, token, reply] {
+  connect(reply, &QNetworkReply::finished, this, [this, token, reply, usedVisitor] {
     auto cur = active.find(token);
     const bool ok = (reply->error() == QNetworkReply::NoError);
     const QByteArray bytes = ok ? reply->readAll() : QByteArray();
@@ -301,15 +338,49 @@ void YouTubeInnerTube::startPlayerRequest(quint64 token) {
       finishRequest(token, {}, parsed.fatalError, false);
       return;
     }
-    if (parsed.needsVisitorRefresh && !cur->retriedVisitor) {
-      cur->retriedVisitor = true;
-      invalidateVisitor();
-      waitingForVisitor.append(token);
-      fetchVisitor();
+    if (parsed.needsVisitorRefresh) {
+      retryWithFreshVisitor(token, usedVisitor);
       return;
     }
     if (parsed.ok) {
-      finishRequest(token, parsed.details, {}, false);
+      cur->pendingDetails = parsed.details;
+      startProbeRequest(token);
+      return;
+    }
+    finishRequest(token, {}, {}, true);
+  });
+}
+
+void YouTubeInnerTube::startProbeRequest(quint64 token) {
+  auto it = active.find(token);
+  if (it == active.end() || closing) return;
+  const QString streamUrl = it->pendingDetails.value("url").toString();
+  const QString usedVisitor = it->visitorUsed;
+  if (streamUrl.isEmpty()) {
+    finishRequest(token, {}, {}, true);
+    return;
+  }
+  // verify the googlevideo url with a zero-body HEAD probe so a/b po-token buckets (403) rotate immediately
+  QNetworkRequest req{QUrl(streamUrl)};
+  req.setRawHeader("User-Agent", kVisionOsUserAgent);
+  req.setRawHeader("Accept-Encoding", "identity");
+  req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+  req.setTransferTimeout(8000);
+  auto *reply = ensureNetwork()->head(req);
+  it->reply = reply;
+  connect(reply, &QNetworkReply::finished, this, [this, token, reply, usedVisitor] {
+    auto cur = active.find(token);
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    reply->deleteLater();
+    if (cur == active.end() || closing) return;
+    if (cur->reply == reply) cur->reply = nullptr;
+    if (status == 403 || status == 410) {
+      retryWithFreshVisitor(token, usedVisitor);
+      return;
+    }
+    if ((status >= 200 && status < 300) || status == 405) {
+      const QVariantMap details = cur->pendingDetails;
+      finishRequest(token, details, {}, false);
       return;
     }
     finishRequest(token, {}, {}, true);

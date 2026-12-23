@@ -29,6 +29,7 @@ private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 private const val VISITOR_ENDPOINT = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false"
 private const val PLAYER_ENDPOINT = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
 private const val VISITOR_TTL_MS = 45L * 60L * 1000L
+private const val MAX_VISITOR_ATTEMPTS = 5
 
 internal sealed class InnerTubeParse {
     data class Success(val stream: Stream) : InnerTubeParse()
@@ -38,15 +39,21 @@ internal sealed class InnerTubeParse {
 }
 
 // direct youtube innertube extractor using the visionos client to avoid webpage scraping and js challenges
-internal class YouTubeInnerTube(private val http: OkHttpClient) {
+internal class YouTubeInnerTube(
+    private val http: OkHttpClient,
+    private val visitorEndpoint: String = VISITOR_ENDPOINT,
+    private val playerEndpoint: String = PLAYER_ENDPOINT,
+) {
     private val visitorLock = Any()
     @Volatile private var cachedVisitor: String = ""
     @Volatile private var visitorFetchedAt: Long = 0L
 
-    fun invalidateVisitor() {
+    fun invalidateVisitor(expected: String? = null) {
         synchronized(visitorLock) {
-            cachedVisitor = ""
-            visitorFetchedAt = 0L
+            if (expected == null || cachedVisitor == expected) {
+                cachedVisitor = ""
+                visitorFetchedAt = 0L
+            }
         }
     }
 
@@ -58,12 +65,13 @@ internal class YouTubeInnerTube(private val http: OkHttpClient) {
 
     fun extractAudio(source: Source, transport: ExtractorTransport): Stream? {
         val videoId = extractVideoId(source.url) ?: return null
-        for (attempt in 0..1) {
-            val visitor = ensureVisitor(forceRefresh = attempt > 0) ?: return null
+        val rejectedVisitors = HashSet<String>()
+        for (attempt in 0 until MAX_VISITOR_ATTEMPTS) {
+            val visitor = ensureVisitor(avoid = rejectedVisitors) ?: return null
             val body = buildPlayerPayload(videoId, visitor)
             val req =
                 Request.Builder()
-                    .url(PLAYER_ENDPOINT)
+                    .url(playerEndpoint)
                     .header("User-Agent", VISIONOS_USER_AGENT)
                     .header("X-Goog-Visitor-Id", visitor)
                     .post(body.toRequestBody(JSON_MEDIA_TYPE))
@@ -76,11 +84,24 @@ internal class YouTubeInnerTube(private val http: OkHttpClient) {
                     }
                 }.getOrNull() ?: return null
             when (val parsed = parsePlayerJson(raw, videoId, source)) {
-                is InnerTubeParse.Success -> return parsed.stream
+                is InnerTubeParse.Success -> {
+                    // verify the googlevideo url with a zero-body HEAD probe so a/b po-token buckets (403) rotate immediately
+                    val status = probeStream(parsed.stream.url, transport)
+                    if (status == 403 || status == 410) {
+                        rejectedVisitors += visitor
+                        invalidateVisitor(visitor)
+                        continue
+                    }
+                    if (status == null || (status !in 200..299 && status != 405)) {
+                        return null
+                    }
+                    return parsed.stream
+                }
                 is InnerTubeParse.Fatal -> throw IOException(parsed.message)
                 InnerTubeParse.NeedsVisitorRefresh -> {
-                    invalidateVisitor()
-                    if (attempt == 0) continue else return null
+                    rejectedVisitors += visitor
+                    invalidateVisitor(visitor)
+                    continue
                 }
                 InnerTubeParse.Fallback -> return null
             }
@@ -88,21 +109,36 @@ internal class YouTubeInnerTube(private val http: OkHttpClient) {
         return null
     }
 
-    private fun ensureVisitor(forceRefresh: Boolean = false): String? {
+    private fun probeStream(url: String, transport: ExtractorTransport): Int? {
+        val req =
+            Request.Builder()
+                .url(url)
+                .head()
+                .header("User-Agent", VISIONOS_USER_AGENT)
+                .header("Accept-Encoding", "identity")
+                .build()
+        return runCatching {
+            transport.withResponse(req) { resp -> resp.code }
+        }.getOrNull()
+    }
+
+    private fun ensureVisitor(avoid: Set<String> = emptySet()): String? {
         val now = System.currentTimeMillis()
-        if (!forceRefresh && cachedVisitor.isNotEmpty() && now - visitorFetchedAt < VISITOR_TTL_MS) {
-            return cachedVisitor
+        val current = cachedVisitor
+        if (current.isNotEmpty() && current !in avoid && now - visitorFetchedAt < VISITOR_TTL_MS) {
+            return current
         }
         synchronized(visitorLock) {
             val freshNow = System.currentTimeMillis()
-            if (!forceRefresh && cachedVisitor.isNotEmpty() && freshNow - visitorFetchedAt < VISITOR_TTL_MS) {
-                return cachedVisitor
+            val locked = cachedVisitor
+            if (locked.isNotEmpty() && locked !in avoid && freshNow - visitorFetchedAt < VISITOR_TTL_MS) {
+                return locked
             }
             val payload =
                 """{"context":{"client":{"clientName":"VISIONOS","clientVersion":"1.02","hl":"en"}}}"""
             val req =
                 Request.Builder()
-                    .url(VISITOR_ENDPOINT)
+                    .url(visitorEndpoint)
                     .header("User-Agent", VISIONOS_USER_AGENT)
                     .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                     .build()

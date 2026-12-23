@@ -283,10 +283,21 @@ class OnlineRepository(private val g: Graph) {
             }
     }
 
-    suspend fun resolve(source: Source, refresh: Boolean = false, video: Boolean = false): Stream =
-        cache.resolve(source.url, video, refresh) { extract(source, video) }
+    suspend fun resolve(
+        source: Source,
+        refresh: Boolean = false,
+        video: Boolean = false,
+        skipInnerTube: Boolean = false,
+    ): Stream {
+        if (refresh && source.provider == "youtube" && !skipInnerTube) {
+            innerTube.invalidateVisitor()
+        }
+        return cache.resolve(source.url, video, refresh || skipInnerTube) {
+            extract(source, video, skipInnerTube)
+        }
+    }
 
-    private suspend fun extract(source: Source, video: Boolean): Stream =
+    private suspend fun extract(source: Source, video: Boolean, skipInnerTube: Boolean = false): Stream =
         transport.lookup {
             require(provider(source.url) != "invalid") { "Use an HTTP or HTTPS link" }
             if (source.provider == "direct") {
@@ -312,7 +323,7 @@ class OnlineRepository(private val g: Graph) {
                     audioSuffix(source.url).takeIf { it.length in 1..5 } ?: "audio",
                 )
             }
-            if (source.provider == "youtube" && !video) {
+            if (source.provider == "youtube" && !video && !skipInnerTube) {
                 // try direct visionos innertube first so playback and downloads resolve in ~0.3s without js challenges
                 innerTube.extractAudio(source, transport)?.let { return@lookup it }
             }
@@ -388,6 +399,7 @@ class OnlineRepository(private val g: Graph) {
         refresh: Boolean = false,
         startPosition: Long = 0L,
         openView: Boolean = true,
+        skipInnerTube: Boolean = false,
     ) {
         playbackRequest?.cancel()
         if (openView) opened.value = source
@@ -401,7 +413,7 @@ class OnlineRepository(private val g: Graph) {
                     val directSuffix = audioSuffix(source.url)
                     val stream = if (source.provider == "direct" && provider(source.url) == "direct" && directSuffix in audioExtensions)
                         Stream(source, source.url, suffix = directSuffix)
-                    else resolve(source, refresh, video)
+                    else resolve(source, refresh, video, skipInnerTube)
                     ensureActive()
                     if (openView && (opened.value?.url == source.url || opened.value == null)) opened.value = stream.source
                     lastSource = stream.source
@@ -441,7 +453,7 @@ class OnlineRepository(private val g: Graph) {
             }
     }
 
-    fun refreshActiveStream(resumePositionMs: Long) {
+    fun refreshActiveStream(resumePositionMs: Long, skipInnerTube: Boolean = false) {
         val source = opened.value ?: lastSource ?: return
         play(
             source,
@@ -449,6 +461,7 @@ class OnlineRepository(private val g: Graph) {
             refresh = true,
             startPosition = resumePositionMs,
             openView = opened.value != null,
+            skipInnerTube = skipInnerTube,
         )
     }
 
@@ -739,7 +752,7 @@ class OnlineRepository(private val g: Graph) {
             try {
                 val existing = g.dao.byUri(job.output) ?: continue
                 if (existing.deleted) continue
-                val source = Source(job.provider, job.sourceId, job.title, job.uploader, job.artist, job.url, job.art)
+                val source = job.toSource()
                 var track = g.library.index(job.output, source, force = true)
                 if (track.art.isBlank() && job.art.isNotBlank()) {
                     val directory = File(g.context.cacheDir, "cover-repair").also { it.mkdirs() }
@@ -761,17 +774,7 @@ class OnlineRepository(private val g: Graph) {
 
     suspend fun attach(job: DownloadJob, indexed: Track? = null) {
         if (job.output.isBlank()) return
-        val source =
-            Source(
-                job.provider,
-                job.sourceId,
-                job.title,
-                job.uploader,
-                job.artist,
-                job.url,
-                job.art,
-            )
-        val track = indexed ?: g.library.index(job.output, source)
+        val track = indexed ?: g.library.index(job.output, job.toSource())
         g.db.withTransaction {
             val changed = mutableSetOf<String>()
             for (p in g.dao.attachments(job.id)) {

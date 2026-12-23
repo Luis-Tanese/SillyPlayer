@@ -30,7 +30,8 @@ public:
   static ParseResult parsePlayerResponse(const QByteArray &json, const QString &videoId);
 
   void warmUp();
-  void invalidateVisitor();
+  void invalidateVisitor(const QString &expected = {});
+  void setEndpoints(const QString &visitorUrl, const QString &playerUrl);
   quint64 extract(const QString &videoId, Callback callback);
   void cancel(quint64 token);
   void shutdown();
@@ -40,16 +41,23 @@ private:
     QString videoId;
     Callback callback;
     QNetworkReply *reply = nullptr;
-    bool retriedVisitor = false;
+    QVariantMap pendingDetails;
+    QString visitorUsed;
+    QSet<QString> rejectedVisitors;
+    int attempts = 0;
   };
 
   QNetworkAccessManager *ensureNetwork();
   void fetchVisitor();
   void startPlayerRequest(quint64 token);
+  void startProbeRequest(quint64 token);
+  void retryWithFreshVisitor(quint64 token, const QString &failedVisitor);
   void finishRequest(quint64 token, const QVariantMap &details, const QString &fatalError, bool fallback);
 
   QNetworkAccessManager *net = nullptr;
   QNetworkReply *visitorReply = nullptr;
+  QString visitorEndpoint;
+  QString playerEndpoint;
   QString cachedVisitor;
   qint64 visitorFetchedAt = 0;
   quint64 nextToken = 0;

@@ -393,7 +393,7 @@ class PlaybackEngine(private val g: Graph) {
                                 scope.launch {
                                     delay(if (attempt == 1) 400L else 2000L)
                                     if (owner == "online" && online?.id == trackId) {
-                                        g.online.refreshActiveStream(resumePos)
+                                        g.online.refreshActiveStream(resumePos, skipInnerTube = attempt >= 2)
                                     }
                                 }
                             return
