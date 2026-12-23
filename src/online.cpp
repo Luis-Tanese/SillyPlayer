@@ -1,6 +1,7 @@
 #include "online.h"
 #include "source.h"
 #include "youtubeplaylist.h"
+#include "youtubedownload.h"
 #include "spotify.h"
 #include "directtransfer.h"
 #include "extraction.h"
@@ -86,6 +87,7 @@ Online::Online(Store *store, QObject *parent)
                  .toVariant()
                  .toMap();
     const auto original = j;
+    lastActivity = qMax(lastActivity, j.value("activityAt", j.value("created")).toLongLong());
     savedJobs.insert(j.value("id").toString(), j);
     if (QStringList{"Queued", "Resolving", "Active", "Post-processing"}
             .contains(j["state"].toString()))
@@ -199,6 +201,7 @@ void Online::search(const QString &input, bool more) {
   }
   if (m_provider=="spotify") { spotify->show(query); return; }
   if (m_provider=="direct") { prepareDirect(query); return; }
+  if (m_provider=="youtube") extraction->warmUpYouTube();
   if (more && query == lastQuery)
     limit += 20;
   else {
@@ -257,6 +260,7 @@ void Online::search(const QString &input, bool more) {
             if (e == QProcess::FailedToStart) {
               searching = false;
               m_status = "yt-dlp could not start. Check bundled tools.";
+              emit diagnosticError("search", m_status);
               emit searchChanged();
               p->deleteLater();
               searchProcess = nullptr;
@@ -273,6 +277,7 @@ void Online::search(const QString &input, bool more) {
                              ? "Search timed out"
                              : QString::fromUtf8(p->readAllStandardError()).trimmed().right(1200);
               if (m_status.isEmpty()) m_status = providerName()+" search failed";
+              emit diagnosticError("search", m_status);
             } else m_status = m_results.isEmpty() ? "No results" : "";
             emit searchChanged();
             p->deleteLater();
@@ -334,6 +339,7 @@ void Online::resolve(const QString &url, bool play, bool verifyFormats) {
     }
     if (!message.isEmpty()) {
       if (!play) emit error(message);
+      else emit diagnosticError("stream lookup", message);
     } else if (play) {
       const auto artwork = m_details.value("artwork");
       m_details = details;
@@ -358,7 +364,7 @@ void Online::resolve(const QString &url, bool play, bool verifyFormats) {
 bool Online::refreshPlayback() {
   if (verifiedPlayback || extracting || playbackUrl.isEmpty() || closing) return false;
   const auto url = playbackUrl;
-  extraction->invalidate(url);
+  extraction->invalidate(url, true);
   resolve(url, true, true); // fresh extraction probes formats and is never marked as a cache hit
   return true;
 }
@@ -366,7 +372,7 @@ void Online::invalidatePlayback() { extraction->invalidate(playbackUrl); }
 void Online::retryVideo() {
   if (closing || extracting || playbackUrl.isEmpty()) return;
   const auto url = playbackUrl;
-  extraction->invalidate(url);
+  extraction->invalidate(url, true);
   resolve(url, true, true);
 }
 int Online::jobIndex(const QString &id) const {
@@ -605,12 +611,36 @@ QVariantMap Online::enqueueBatch(const QVariantList &entries,const QString &kind
   pump();
   return {{"queued",queued},{"skipped",skipped},{"playlistId",collection},{"playlistName",name}};
 }
+QVariantList Online::jobs() const {
+  // the pump needs FIFO order even when several songs finish out of order
+  QList<std::pair<qint64, int>> order;
+  order.reserve(m_jobs.size());
+  for (int i = 0; i < m_jobs.size(); ++i) {
+    const auto job = m_jobs.at(i).toMap();
+    order.append({job.value("activityAt", job.value("created")).toLongLong(), i});
+  }
+  std::sort(order.rbegin(), order.rend());
+  QVariantList rows;
+  rows.reserve(order.size());
+  for (const auto &entry : order) rows.append(m_jobs.at(entry.second));
+  return rows;
+}
 bool Online::persist(bool inTransaction) {
   if(!inTransaction && !s->db().transaction()) return false;
   QHash<QString,QVariantMap> current;
   bool ok=true;
-  for (const auto &value : m_jobs) {
-    const auto job=value.toMap(); const auto id=job.value("id").toString();
+  for (auto &value : m_jobs) {
+    auto job = value.toMap();
+    const auto id = job.value("id").toString();
+    const auto previous = savedJobs.value(id);
+    if (previous.value("state") != job.value("state")) {
+      lastActivity = qMax(lastActivity + 1, QDateTime::currentMSecsSinceEpoch());
+      job["activityAt"] = lastActivity;
+      if (job.value("state") == "Failed")
+        emit diagnosticError("download/" + Source::provider(job.value("source").toMap()) +
+                             "/" + previous.value("state").toString(), job.value("error").toString());
+      value = job;
+    }
     current.insert(id,job);
     if (inTransaction || !savedJobs.contains(id) || savedJobs.value(id)!=job)
       ok=s->exec("INSERT INTO jobs VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
@@ -660,8 +690,8 @@ void Online::restorePlaylistDownloads() {
 void Online::pump() {
   if (closing)
     return;
-  // run up to 3 concurrent downloads so playlists and matches pipeline network and post-processing cleanly
-  for (int i = 0; i < m_jobs.size() && workers.size() + jobRequests.size() + transfers.size() < 3; ++i)
+  // run up to 4 concurrent downloads so playlists and matches pipeline network and post-processing cleanly
+  for (int i = 0; i < m_jobs.size() && workers.size() + jobRequests.size() + transfers.size() + fastDownloads.size() < 4; ++i)
     if (m_jobs[i].toMap()["state"] == "Queued")
       startJob(i);
 }
@@ -699,6 +729,55 @@ void Online::startJob(int index, bool useCache) {
     transfer->start(j);
     return;
   }
+  if (Source::providerForUrl(j["url"].toString()) == "youtube") {
+    auto *dl = new YouTubeDownload(extraction, s->setting("useUploaderAsArtist", true).toBool(), this);
+    fastDownloads[id] = dl;
+    connect(dl, &YouTubeDownload::updated, this, [this, id](const QVariantMap &changes) {
+      const int i = jobIndex(id);
+      if (i < 0) return;
+      auto job = m_jobs[i].toMap();
+      const bool stageChanged = changes.contains("state") && job["state"] != changes["state"];
+      for (auto it = changes.begin(); it != changes.end(); ++it) job[it.key()] = it.value();
+      m_jobs[i] = job;
+      if (stageChanged) persist();
+      if (stageChanged) emit jobsChanged();
+      else if (!progressNotifications.isActive()) progressNotifications.start();
+    });
+    connect(dl, &YouTubeDownload::finished, this, [this, id, dl](const QString &state, const QString &path, const QString &message) {
+      fastDownloads.remove(id);
+      const int i = jobIndex(id);
+      if (i >= 0) {
+        auto job = m_jobs[i].toMap();
+        job["state"] = state;
+        job["error"] = message;
+        job["stage"] = "";
+        if (state == "Completed") {
+          job["path"] = path;
+          job["progress"] = 100;
+        }
+        m_jobs[i] = job;
+        if (state == "Completed") publishDownloaded(id, path, job["source"].toMap());
+      }
+      persist();
+      emit jobsChanged();
+      dl->deleteLater();
+      pump();
+    });
+    connect(dl, &YouTubeDownload::fallbackToYtDlp, this, [this, id, dl](const QString &) {
+      fastDownloads.remove(id);
+      dl->deleteLater();
+      if (closing) return;
+      const int i = jobIndex(id);
+      if (i >= 0) startYtDlpJob(i, false);
+    });
+    dl->start(j, useCache);
+    return;
+  }
+  startYtDlpJob(index, useCache);
+}
+void Online::startYtDlpJob(int index, bool useCache) {
+  auto j = m_jobs[index].toMap();
+  QString id = j["id"].toString();
   // reuse already-cached extraction info if warm, otherwise skip spawning a separate pre-extraction yt-dlp process
   auto p = new QProcess(this);
   configureToolProcess(p, true);
@@ -711,7 +790,13 @@ void Online::startJob(int index, bool useCache) {
   persist();
   emit jobsChanged();
   auto args = baseArgs();
+  if (Source::providerForUrl(j["url"].toString()) == "youtube")
+    args << "--extractor-args" << "youtube:player_client=visionos,default";
   QString kind = j["kind"].toString();
+  QString stage = j["destination"].toString() + "/.sillyplayer/" + id;
+  QDir().mkpath(stage);
+  const QString outputMarker = stage + "/output.path";
+  QFile::remove(outputMarker);
   // concurrent fragments + 2 MiB chunking bypass youtube single-stream throttling and skip redundant format pre-checks
   args << "--newline" << "--progress" << "--continue"
        << "--no-overwrites" << "--concurrent-fragments" << "4"
@@ -721,7 +806,9 @@ void Online::startJob(int index, bool useCache) {
        << "download:SP_PROGRESS %(progress.downloaded_bytes)s "
           "%(progress.total_bytes)s %(progress.total_bytes_estimate)s"
        << "--progress-template" << "postprocess:SP_STAGE %(progress.status)s"
-       << "--print" << "after_move:SP_FILE %(filepath)s" << "--no-simulate";
+       << "--print" << "after_move:SP_FILE %(filepath)s"
+       << "--print-to-file" << "after_move:%(filepath)s" << outputMarker
+       << "--no-simulate";
   args << "-f" << "bestaudio/best" << "-x" << "--audio-format" << (kind == "MP3" ? "mp3" : "best");
   if (kind == "MP3") args << "--audio-quality" << "0";
   args << "--embed-thumbnail" << "--convert-thumbnails" << "jpg" << "--embed-metadata";
@@ -757,10 +844,8 @@ void Online::startJob(int index, bool useCache) {
          << "%(webpage_url)s · Uploader: %(uploader|Unknown)s · Original title: "
             "%(title)s:%(meta_comment)s";
   }
-  QString stage = j["destination"].toString() + "/.sillyplayer/" + id;
-  QDir().mkpath(stage);
   args << "-P" << "home:" + j["destination"].toString() << "-P"
-       << "temp:" + stage << "-o" << "%(title).150B [%(id)s] " + id + ".%(ext)s";
+       << "temp:" + stage << "-o" << "%(title).100B [%(id)s] " + id + ".%(ext)s";
   // reuse only current in-memory transport data
   // jobs on disk contain attribution, never signed stream urls, and yt-dlp falls back to the source url if info expires
   const auto info = jobInfo.contains(id) ? jobInfo.take(id) : (useCache ? extraction->cached(j["url"].toString()) : QVariantMap{});
@@ -775,7 +860,7 @@ void Online::startJob(int index, bool useCache) {
     j["source"] = source; m_jobs[index] = j;
   }
   bool reused = false;
-  if (!info.isEmpty()) {
+  if (!info.isEmpty() && !info.value("innertube").toBool()) {
     auto file = new QTemporaryFile(QDir::tempPath() + "/sillyplayer-info-XXXXXX.json", p);
     if (file->open()) {
       const auto bytes = QJsonDocument::fromVariant(info).toJson(QJsonDocument::Compact);
@@ -861,8 +946,30 @@ void Online::startJob(int index, bool useCache) {
               j["formatRefreshes"] = 1;
               m_jobs[i] = j;
               p->deleteLater();
-              startJob(i, false);
+              startYtDlpJob(i, false);
               return;
+            }
+            // recover verified output path from UTF-8 marker file or destination scan if stdout encoding mangled non-ASCII names
+            if (code == 0 && requested.isEmpty() && !QFileInfo(j["path"].toString()).isFile()) {
+              QFile marker(j["destination"].toString() + "/.sillyplayer/" + id + "/output.path");
+              if (marker.open(QIODevice::ReadOnly)) {
+                for (const auto &rawLine : marker.readAll().split('\n')) {
+                  const QString candidate = QString::fromUtf8(rawLine).trimmed();
+                  if (!candidate.isEmpty() && QFileInfo(candidate).isFile()) {
+                    j["path"] = candidate;
+                    break;
+                  }
+                }
+              }
+              if (!QFileInfo(j["path"].toString()).isFile()) {
+                const QString needle = " " + id + ".";
+                for (const auto &entry : QDir(j["destination"].toString()).entryInfoList(QDir::Files)) {
+                  if (entry.fileName().contains(needle) && entry.size() > 0) {
+                    j["path"] = entry.absoluteFilePath();
+                    break;
+                  }
+                }
+              }
             }
             if (!requested.isEmpty())
               j["state"] = requested;
@@ -1020,6 +1127,7 @@ void Online::updateLine(const QString &id, const QByteArray &line) {
     j["path"] = l.mid(8).trimmed();
   const bool stageChanged = m_jobs[i].toMap().value("state") != j.value("state");
   m_jobs[i] = j;
+  if (stageChanged) persist();
   if(stageChanged || !l.startsWith("SP_PROGRESS ")) emit jobsChanged();
   else if(!progressNotifications.isActive()) progressNotifications.start();
 }
@@ -1028,6 +1136,7 @@ void Online::cancel(const QString &id) {
   if (i < 0)
     return;
   if (transfers.contains(id)) { transfers.value(id)->stop("Cancelled"); return; }
+  if (fastDownloads.contains(id)) { fastDownloads.value(id)->stop("Cancelled"); return; }
   if (jobRequests.contains(id)) extraction->cancel(jobRequests.take(id));
   if (auto p = workers.value(id)) {
     requestedStops[id] = "Cancelled";
@@ -1052,6 +1161,7 @@ void Online::pause(const QString &id) {
   if (i < 0)
     return;
   if (transfers.contains(id)) { transfers.value(id)->stop("Paused"); return; }
+  if (fastDownloads.contains(id)) { fastDownloads.value(id)->stop("Paused"); return; }
   auto state = m_jobs[i].toMap()["state"].toString();
   if (state != "Active" && state != "Resolving")
     return;
@@ -1070,7 +1180,7 @@ void Online::pause(const QString &id) {
 }
 void Online::retry(const QString &id) {
   int i = jobIndex(id);
-  if (i < 0 || workers.contains(id) || transfers.contains(id) || jobRequests.contains(id))
+  if (i < 0 || workers.contains(id) || transfers.contains(id) || fastDownloads.contains(id) || jobRequests.contains(id))
     return;
   auto j = m_jobs[i].toMap();
   if (j["state"] == "Completed" || j["kind"] == "Video")
@@ -1094,7 +1204,7 @@ void Online::clearCompleted() {
 }
 void Online::removeJob(const QString &id) {
   const int i = jobIndex(id);
-  if (i < 0 || workers.contains(id) || transfers.contains(id) || jobRequests.contains(id)) return;
+  if (i < 0 || workers.contains(id) || transfers.contains(id) || fastDownloads.contains(id) || jobRequests.contains(id)) return;
   const auto job = m_jobs[i].toMap();
   if (QStringList{"Queued", "Active", "Resolving", "Post-processing"}.contains(job["state"].toString())) return;
   QDir(job["destination"].toString()+"/.sillyplayer/"+id).removeRecursively();
@@ -1103,7 +1213,8 @@ void Online::removeJob(const QString &id) {
 }
 void Online::clearFailed() {
   for (int i = m_jobs.size()-1; i >= 0; --i)
-    if (m_jobs[i].toMap()["state"] == "Failed" && !workers.contains(m_jobs[i].toMap()["id"].toString())) {
+    if (m_jobs[i].toMap()["state"] == "Failed" && !workers.contains(m_jobs[i].toMap()["id"].toString()) &&
+        !fastDownloads.contains(m_jobs[i].toMap()["id"].toString())) {
       const auto job=m_jobs[i].toMap(); QDir(job["destination"].toString()+"/.sillyplayer/"+job["id"].toString()).removeRecursively();
       s->exec("DELETE FROM playlist_download_items WHERE job=? AND path=''",{job["id"]}); m_jobs.removeAt(i);
     }
@@ -1194,6 +1305,8 @@ void Online::shutdown() {
   }
   const auto direct=transfers;
   for (auto transfer:direct) transfer->stop("Interrupted");
+  const auto fast = fastDownloads;
+  for (auto *dl : fast) dl->stop("Interrupted");
   extraction->shutdown();
   for (const auto &id : jobRequests.keys()) {
     int i = jobIndex(id); if (i >= 0) { auto j = m_jobs[i].toMap(); j["state"] = "Interrupted"; m_jobs[i] = j; }

@@ -599,4 +599,102 @@ class NewFeaturesTest {
         assertTrue(dev.sillyplayer.online.SpotifyMatcher.scoreCandidate(target, candidates[2]) < 0.0)
         assertEquals(1, dev.sillyplayer.online.SpotifyMatcher.pickBest(target, candidates))
     }
+
+    @Test
+    fun youtubeInnerTubeParsesVisionOsStreamsAndSkipsNonDefaultDubs() {
+        assertEquals("qPeEmvDtBf8", dev.sillyplayer.online.YouTubeInnerTube.extractVideoId("https://www.youtube.com/watch?v=qPeEmvDtBf8&t=12"))
+        assertEquals("qPeEmvDtBf8", dev.sillyplayer.online.YouTubeInnerTube.extractVideoId("https://music.youtube.com/watch?v=qPeEmvDtBf8"))
+        assertEquals("qPeEmvDtBf8", dev.sillyplayer.online.YouTubeInnerTube.extractVideoId("https://youtu.be/qPeEmvDtBf8"))
+        assertEquals("qPeEmvDtBf8", dev.sillyplayer.online.YouTubeInnerTube.extractVideoId("https://www.youtube.com/shorts/qPeEmvDtBf8"))
+        assertNull(dev.sillyplayer.online.YouTubeInnerTube.extractVideoId("https://example.com/watch?v=qPeEmvDtBf8"))
+
+        val json =
+            """
+            {
+              "playabilityStatus": {"status": "OK"},
+              "videoDetails": {
+                "videoId": "qPeEmvDtBf8",
+                "title": "Memories of You - Lyrics Français - Persona 3 Reload",
+                "author": "Persora",
+                "lengthSeconds": "396",
+                "isLiveContent": false,
+                "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/qPeEmvDtBf8/hqdefault.jpg", "width": 480}]}
+              },
+              "streamingData": {
+                "adaptiveFormats": [
+                  {"itag": 140, "url": "https://rr2.googlevideo.com/videoplayback?expire=2000000000&itag=140", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 130000, "averageBitrate": 129500, "contentLength": "6398610", "audioTrack": {"audioIsDefault": true}},
+                  {"itag": 251, "url": "https://rr2.googlevideo.com/videoplayback?expire=2000000000&itag=251-dub", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "averageBitrate": 155000, "contentLength": "7000000", "audioTrack": {"audioIsDefault": false}},
+                  {"itag": 251, "url": "https://rr2.googlevideo.com/videoplayback?expire=2000000000&itag=251-orig", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 148345, "averageBitrate": 136000, "contentLength": "6655823", "audioTrack": {"audioIsDefault": true}}
+                ]
+              }
+            }
+            """.trimIndent()
+        val seed = Source("youtube", "qPeEmvDtBf8", "", "", "", "https://www.youtube.com/watch?v=qPeEmvDtBf8")
+        val parsed = dev.sillyplayer.online.YouTubeInnerTube.parsePlayerJson(json, "qPeEmvDtBf8", seed)
+        assertTrue(parsed is dev.sillyplayer.online.InnerTubeParse.Success)
+        val stream = (parsed as dev.sillyplayer.online.InnerTubeParse.Success).stream
+        assertEquals("Memories of You - Lyrics Français - Persona 3 Reload", stream.source.title)
+        assertEquals("Persora", stream.source.uploader)
+        assertTrue(stream.url.contains("itag=251-orig"))
+        assertEquals("webm", stream.suffix)
+        assertEquals(6655823L, stream.contentLength)
+        assertEquals(dev.sillyplayer.online.VISIONOS_USER_AGENT, stream.headers["User-Agent"])
+
+        val live = dev.sillyplayer.online.YouTubeInnerTube.parsePlayerJson(
+            """{"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"qPeEmvDtBf8","isLiveContent":true}}""",
+            "qPeEmvDtBf8",
+            seed,
+        )
+        assertTrue(live is dev.sillyplayer.online.InnerTubeParse.Fatal)
+
+        val login = dev.sillyplayer.online.YouTubeInnerTube.parsePlayerJson(
+            """{"playabilityStatus":{"status":"LOGIN_REQUIRED"}}""",
+            "qPeEmvDtBf8",
+            seed,
+        )
+        assertTrue(login is dev.sillyplayer.online.InnerTubeParse.NeedsVisitorRefresh)
+    }
+
+    @Test
+    fun transferAudioWithKnownLengthDownloadsParallelSlicesWithoutProbe() = kotlinx.coroutines.runBlocking {
+        val payload = ByteArray(1_300_000) { ((it * 31) and 0xFF).toByte() }
+        val rangeRequests = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
+                val range = request.getHeader("Range").orEmpty()
+                val match = Regex("bytes=(\\d+)-(\\d+)").matchEntire(range)
+                    ?: return okhttp3.mockwebserver.MockResponse().setResponseCode(400)
+                rangeRequests.incrementAndGet()
+                val start = match.groupValues[1].toInt()
+                val end = match.groupValues[2].toInt().coerceAtMost(payload.size - 1)
+                val slice = payload.copyOfRange(start, end + 1)
+                return okhttp3.mockwebserver.MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .setBody(okio.Buffer().write(slice))
+            }
+        }
+        server.start()
+        val tempDir = java.nio.file.Files.createTempDirectory("silly-transfer-test").toFile()
+        try {
+            val out = java.io.File(tempDir, "audio.webm")
+            val http = okhttp3.OkHttpClient()
+            dev.sillyplayer.online.transferAudio(
+                http,
+                server.url("/videoplayback").toString(),
+                mapOf("User-Agent" to dev.sillyplayer.online.VISIONOS_USER_AGENT),
+                out,
+                youtube = true,
+                knownLength = payload.size.toLong(),
+            ) { _, _ -> }
+            assertEquals(payload.size.toLong(), out.length())
+            assertArrayEquals(payload, out.readBytes())
+            // 1.3 MB / 512 KiB = exactly 3 parallel ranged slices (no extra 256 KiB serial probe)
+            assertEquals(3, rangeRequests.get())
+        } finally {
+            tempDir.deleteRecursively()
+            server.shutdown()
+        }
+    }
 }

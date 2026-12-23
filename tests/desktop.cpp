@@ -19,6 +19,8 @@
 #include "scrobbler.h"
 #include "lyrics.h"
 #include "spotify.h"
+#include "youtubeinnertube.h"
+#include "youtubedownload.h"
 #include <QBuffer>
 #include <QDateTime>
 #include <QJsonDocument>
@@ -170,6 +172,27 @@ int main(int argc, char **argv) {
   QTemporaryDir dir;
   CHECK(dir.isValid());
   const auto database = dir.path()+"/library.sqlite3";
+  {
+    const auto now = QDateTime::currentDateTimeUtc();
+    QFile log(dir.filePath("test-errors.log"));
+    ErrorLog errors(log.fileName());
+    for (int i = 0; i < 100; ++i)
+      errors.record("download", "HTTP Error 403 https://example.org/?token=secret /home/private", now);
+    CHECK(log.open(QIODevice::ReadOnly));
+    const auto recorded = log.readAll();
+    log.close();
+    CHECK(recorded.count("HTTP 403") == 1 && !recorded.contains("secret") && !recorded.contains("private"));
+    CHECK(log.open(QIODevice::Append));
+    log.write(recorded.repeated(2000));
+    log.close();
+    errors.record("playback", "unknown format", now);
+    CHECK(log.size() <= 65536);
+    QFile copy(dir.filePath("export.txt"));
+    CHECK(errors.exportTo(copy.fileName()) && copy.open(QIODevice::ReadOnly));
+    CHECK(copy.size() <= 65536 && copy.readAll().contains("playback | unknown format"));
+    errors.clean(now.addDays(8));
+    CHECK(!log.exists());
+  }
   {
     Store store(dir.path()+"/local-sync.sqlite3");
     SyncManager sync(&store, nullptr, 0);
@@ -491,6 +514,58 @@ int main(int argc, char **argv) {
     CHECK(!scene.rootObjects().isEmpty());
     auto window=qobject_cast<QQuickWindow*>(scene.rootObjects().first());CHECK(window);
     auto settle=[&] { QElapsedTimer timer;timer.start();while(timer.elapsed()<300){gui.processEvents();QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);QThread::msleep(5);} };
+    {
+      window->setProperty("page", "Downloads");
+      settle();
+      auto list = window->findChild<QQuickItem *>("downloadsList");
+      CHECK(list);
+      QTcpServer server;
+      CHECK(server.listen(QHostAddress::LocalHost));
+      const auto enqueue = [&](const QString &name) {
+        const auto url = QString("http://127.0.0.1:%1/%2.wav").arg(server.serverPort()).arg(name);
+        return app.online.enqueue({{"provider", "direct"}, {"id", name}, {"title", name}, {"webpage_url", url}},
+                                  "Original", "", dir.filePath("live-downloads"));
+      };
+      const auto checkFirst = [&](const QString &id, const QString &state) {
+        settle();
+        QQuickItem *row = nullptr;
+        CHECK(QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, row), Q_ARG(int, 0)));
+        CHECK(row && row->property("record").toMap().value("id") == id);
+        CHECK(row->property("record").toMap().value("state") == state);
+        auto progress = row->findChild<QQuickItem *>("downloadProgress");
+        CHECK(progress && progress->isVisible() && progress->height() > 0);
+        if (state == "Completed") CHECK(progress->property("value").toInt() == 100);
+      };
+      const auto first = enqueue("first");
+      checkFirst(first, "Active");
+      auto slow = server.nextPendingConnection();
+      CHECK(slow);
+      const auto second = enqueue("second");
+      checkFirst(second, "Active");
+      auto fast = server.nextPendingConnection();
+      CHECK(fast);
+      auto finish = [&](QTcpSocket *socket, const QString &id) {
+        QFile audio(dir.filePath("temporarily-away.wav"));
+        CHECK(audio.open(QIODevice::ReadOnly));
+        socket->write("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
+                      QByteArray::number(audio.size()) + "\r\nConnection: close\r\n\r\n" + audio.readAll());
+        socket->disconnectFromHost();
+        QElapsedTimer timer;
+        timer.start();
+        while (app.online.jobs().first().toMap().value("state") != "Completed" ||
+               app.online.jobs().first().toMap().value("id") != id) {
+          CHECK(timer.elapsed() < 10000);
+          gui.processEvents();
+          QThread::msleep(5);
+        }
+        checkFirst(id, "Completed");
+      };
+      finish(fast, second);
+      finish(slow, first);
+      Online restored(&store);
+      CHECK(restored.jobs().first().toMap().value("id") == first);
+      app.online.clearCompleted();
+    }
     const auto liveUrl = qEnvironmentVariable("SILLYPLAYER_LIVE_PLAYBACK_URL");
     if (!liveUrl.isEmpty()) {
       window->setProperty("page", "Browse");
@@ -645,6 +720,8 @@ int main(int argc, char **argv) {
     settle();
     // about logo unlocks developer mode after 3 clicks, then toggles with 1 click
     {
+      auto exportLog = window->findChild<QQuickItem*>("exportLogButton");
+      CHECK(exportLog && exportLog->isVisible());
       auto logo = window->findChild<QQuickItem*>("aboutLogoTrigger");
       auto devCard = window->findChild<QQuickItem*>("developerToolsCard");
       CHECK(logo && devCard && !devCard->isVisible() && !app.settings()["developerMode"].toBool());
@@ -1809,6 +1886,57 @@ int main(int argc, char **argv) {
       else if(action=="missing") {CHECK(state=="Failed");CHECK(!message.isEmpty());}
       else CHECK(state=="Cancelled");
     }
+  }
+  // youtube innertube visionos parser and unicode-safe filename regressions
+  {
+    const QByteArray samplePlayer = R"json({
+      "playabilityStatus": {"status": "OK"},
+      "videoDetails": {
+        "videoId": "qPeEmvDtBf8",
+        "title": "Memories of You - Lyrics Français - Persona 3 Reload",
+        "author": "Persora",
+        "lengthSeconds": "396",
+        "isLiveContent": false,
+        "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/qPeEmvDtBf8/hqdefault.jpg", "width": 480, "height": 360}]}
+      },
+      "streamingData": {
+        "adaptiveFormats": [
+          {"itag": 140, "url": "https://rr2.googlevideo.com/videoplayback?expire=2000000000&itag=140", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 130000, "averageBitrate": 129500, "contentLength": "6398610", "audioTrack": {"audioIsDefault": true}},
+          {"itag": 251, "url": "https://rr2.googlevideo.com/videoplayback?expire=2000000000&itag=251-dub", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "averageBitrate": 155000, "contentLength": "7000000", "audioTrack": {"audioIsDefault": false}},
+          {"itag": 251, "url": "https://rr2.googlevideo.com/videoplayback?expire=2000000000&itag=251-orig", "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 148345, "averageBitrate": 136000, "contentLength": "6655823", "audioTrack": {"audioIsDefault": true}}
+        ]
+      }
+    })json";
+    const auto parsed = YouTubeInnerTube::parsePlayerResponse(samplePlayer, "qPeEmvDtBf8");
+    CHECK(parsed.ok);
+    CHECK(parsed.fatalError.isEmpty());
+    CHECK(parsed.details["id"].toString() == "qPeEmvDtBf8");
+    CHECK(parsed.details["title"].toString() == QString::fromUtf8("Memories of You - Lyrics Français - Persona 3 Reload"));
+    CHECK(parsed.details["url"].toString().contains("itag=251-orig"));
+    CHECK(parsed.details["ext"].toString() == "webm");
+    CHECK(parsed.details["filesize"].toLongLong() == 6655823);
+    CHECK(parsed.details["http_headers"].toMap()["User-Agent"].toString() == YouTubeInnerTube::userAgent());
+    CHECK(parsed.details["innertube"].toBool());
+
+    const auto mismatch = YouTubeInnerTube::parsePlayerResponse(samplePlayer, "dQw4w9WgXcQ");
+    CHECK(!mismatch.ok);
+
+    const auto live = YouTubeInnerTube::parsePlayerResponse(
+        R"({"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"qPeEmvDtBf8","isLiveContent":true}})", "qPeEmvDtBf8");
+    CHECK(!live.ok);
+    CHECK(live.fatalError.contains("Live streams"));
+
+    const auto login = YouTubeInnerTube::parsePlayerResponse(
+        R"({"playabilityStatus":{"status":"LOGIN_REQUIRED"}})", "qPeEmvDtBf8");
+    CHECK(!login.ok);
+    CHECK(login.needsVisitorRefresh);
+
+    const QString frName = YouTubeDownload::safeFilename(
+        QString::fromUtf8("Memories of You - Lyrics Français - Persona 3 Reload"), "qPeEmvDtBf8", "12345678-aaaa-bbbb", "opus");
+    CHECK(frName == QString::fromUtf8("Memories of You - Lyrics Français - Persona 3 Reload [qPeEmvDtBf8] 12345678.opus"));
+    const QString longName = YouTubeDownload::safeFilename(QString(180, 'a'), "qPeEmvDtBf8", "12345678-aaaa-bbbb", "opus");
+    CHECK(longName.endsWith(" [qPeEmvDtBf8] 12345678.opus"));
+    CHECK(longName.size() < 140);
   }
   puts("Desktop regression checks passed");
 }

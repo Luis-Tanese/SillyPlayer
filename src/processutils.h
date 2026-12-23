@@ -1,5 +1,6 @@
 #pragma once
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QTimer>
 #include <QVariant>
 #ifdef Q_OS_WIN
@@ -12,6 +13,11 @@
 
 // keep cancellation and exit scoped to the tool process tree on each platform
 inline void configureToolProcess(QProcess *p, bool lowerPriority = false) {
+  // force python/yt-dlp piped stdout and stderr to UTF-8 so non-ASCII filenames never mangle under windows codepages
+  auto env = QProcessEnvironment::systemEnvironment();
+  env.insert(QStringLiteral("PYTHONUTF8"), QStringLiteral("1"));
+  env.insert(QStringLiteral("PYTHONIOENCODING"), QStringLiteral("utf-8:replace"));
+  p->setProcessEnvironment(env);
 #ifdef Q_OS_WIN
   struct Job { HANDLE handle = nullptr; ~Job() { if (handle) CloseHandle(handle); } };
   auto job = std::make_shared<Job>();

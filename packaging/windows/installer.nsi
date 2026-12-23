@@ -7,8 +7,15 @@ OutFile "${OUTPUT}"
 InstallDir "$LOCALAPPDATA\Programs\SillyPlayer"
 InstallDirRegKey HKCU "Software\SillyPlayer" "InstallDir"
 RequestExecutionLevel user
+!ifdef FAST_PACKAGE
+SetCompressor /SOLID zlib
+!else
 SetCompressor /SOLID lzma
-SetCompressorDictSize 16
+!ifndef NSIS_DICT
+!define NSIS_DICT 4
+!endif
+SetCompressorDictSize ${NSIS_DICT}
+!endif
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "SillyPlayer"
 VIAddVersionKey "FileDescription" "SillyPlayer installer"

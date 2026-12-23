@@ -2275,7 +2275,8 @@ class SyncWorker(context: Context, parameters: WorkerParameters) :
             Result.success()
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            applicationContext.graph.errorLog.record("sync", e)
             Result.failure()
         } finally {
             notifier.cancel()

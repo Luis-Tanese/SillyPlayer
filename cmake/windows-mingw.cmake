@@ -1,3 +1,4 @@
+# mingw-w64 cross toolchain used by scripts/windows-build.sh and scripts/windows-native.sh
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_SYSTEM_PROCESSOR AMD64)
 set(CMAKE_C_COMPILER x86_64-w64-mingw32-gcc-posix)

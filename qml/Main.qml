@@ -155,10 +155,6 @@ ApplicationWindow {
         };
         return map[state] ? Theme.t(map[state]) : (state || "");
     }
-    property var orderedJobs: root.page !== "Downloads" ? [] : online.jobs.slice().sort((a, b) => {
-            const states = ["Active", "Resolving", "Post-processing", "Queued", "Paused", "Interrupted", "Failed", "Completed", "Cancelled"];
-            return states.indexOf(a.state) - states.indexOf(b.state);
-        })
     palette.window: Theme.bg
     palette.windowText: Theme.text
     palette.base: Theme.base

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
+[[ -x scripts/ensure-fast-tools.sh ]] && bash scripts/ensure-fast-tools.sh || true
 args=()
 if [[ -d .deps/root/usr ]]; then
   prefix="$PWD/.deps/root/usr"
+  export PATH="$prefix/bin:$PATH"
   args+=(-DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_INCLUDE_PATH="$prefix/include" -DCMAKE_LIBRARY_PATH="$prefix/lib/x86_64-linux-gnu")
   export LD_LIBRARY_PATH="$prefix/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
@@ -15,8 +17,8 @@ fi
 [[ "${UNITY_BUILD:-0}" == "1" ]] && args+=(-DCMAKE_UNITY_BUILD=ON -DCMAKE_UNITY_BUILD_BATCH_SIZE=6)
 if [[ -z "${BUILD_JOBS:-}" ]]; then
   cores=$(nproc 2>/dev/null || echo 4)
-  ram_jobs=$(( $(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 4096) / 650 ))
-  (( ram_jobs < 2 )) && ram_jobs=2; (( ram_jobs > 8 )) && ram_jobs=8
+  ram_jobs=$(( $(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 4096) / 500 ))
+  (( ram_jobs < 2 )) && ram_jobs=2
   BUILD_JOBS=$(( cores < ram_jobs ? cores : ram_jobs ))
 fi
 # skip redundant configure on incremental builds since Ninja reconfigures when CMakeLists or globs change

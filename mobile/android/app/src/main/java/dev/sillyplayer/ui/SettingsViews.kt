@@ -2,6 +2,8 @@ package dev.sillyplayer.ui
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -596,6 +598,20 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
             var logoTaps by remember { mutableIntStateOf(0) }
             var devHint by remember { mutableStateOf("") }
             val devUnlockedLabel = tr("settings.about.devUnlockedPhone")
+            val logSaved = tr("settings.about.logSaved")
+            val logFailed = tr("settings.about.logFailed")
+            val exportLog = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+                if (uri != null) g.task {
+                    runCatching {
+                        val bytes = g.errorLog.export(android.os.Build.VERSION.SDK_INT)
+                        checkNotNull(g.context.contentResolver.openOutputStream(uri, "wt")).use { it.write(bytes) }
+                    }.onSuccess { g.message.value = logSaved }
+                        .onFailure {
+                            g.errorLog.record("log export", it)
+                            g.message.value = logFailed
+                        }
+                }
+            }
             SettingsCard {
                 Row(
                     Modifier.fillMaxWidth(),
@@ -658,6 +674,11 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                         }
                     }
                     SettingsAction(tr("settings.about.thirdParty"), "info") { licenses = true }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Hint(tr("settings.about.logInfo"))
+                SettingsAction(tr("settings.about.exportLog"), "download") {
+                    exportLog.launch("SillyPlayer-errors.txt")
                 }
             }
             SettingsCard(tr("update.title"), help = tr("update.desc")) {

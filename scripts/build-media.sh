@@ -2,23 +2,27 @@
 set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 project_dir="$PWD"
-sdk="$project_dir/.deps/root/usr"
 media="$project_dir/.deps/media"
-mkdir -p .deps/debs "$media"
+mkdir -p "$media"
 
-# fetch build-time headers/tools locally without touching system packages
-pkgs=(libmp3lame-dev libxml2-dev nasm meson libpipewire-0.3-dev libspa-0.2-dev libass-dev libunibreak-dev)
-(
-  cd .deps/debs
-  for pkg in "${pkgs[@]}"; do
-    ls "${pkg}_"*.deb >/dev/null 2>&1 || apt-get download "$pkg"
+if [[ ${SILLY_SYSTEM_SDK:-0} == 1 ]]; then
+  sdk=/usr
+else
+  sdk="$project_dir/.deps/root/usr"
+  mkdir -p .deps/debs
+  # fetch build-time headers/tools locally without touching system packages
+  pkgs=(libmp3lame-dev libxml2-dev nasm meson libpipewire-0.3-dev libspa-0.2-dev libass-dev libunibreak-dev)
+  (
+    cd .deps/debs
+    for pkg in "${pkgs[@]}"; do
+      ls "${pkg}_"*.deb >/dev/null 2>&1 || apt-get download "$pkg"
+    done
+  )
+  for package in "${pkgs[@]}"; do
+    for deb in .deps/debs/"$package"_*.deb; do dpkg-deb -x "$deb" .deps/root; done
   done
-)
-for package in "${pkgs[@]}"; do
-  for deb in .deps/debs/"$package"_*.deb; do dpkg-deb -x "$deb" .deps/root; done
-done
 
-python3 - <<'PY'
+  python3 - <<'PY'
 from pathlib import Path
 sdk = Path('.deps/root/usr').resolve()
 root = sdk / 'lib/x86_64-linux-gnu'
@@ -37,6 +41,7 @@ for pc in (root / 'pkgconfig').glob('*.pc'):
     if updated != text:
         pc.write_text(updated)
 PY
+fi
 
 archive=.deps/ffmpeg-6.1.5.tar.xz
 if [[ ! -f "$archive" && -f .deps/windows/downloads/ffmpeg-6.1.5.tar.xz ]]; then
@@ -72,7 +77,7 @@ if [[ ! -f "$media/bin/ffmpeg" || ! -f "$media/lib/libavcodec.so" || ! -f "$code
       --enable-protocol=file,pipe,http,https,tcp,tls,crypto,data,httpproxy \
       --enable-filter=aresample,anull,aformat,atempo,alimiter,apad,atrim,asetpts,volume,equalizer,abuffer,abuffersink,buffer,buffersink,scale,format,copy,null,trim,setpts \
       > "$project_dir/.deps/media-configure.log" 2>&1
-    make -j "${BUILD_JOBS:-4}" > "$project_dir/.deps/media-build.log" 2>&1
+    make -j "${BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}" > "$project_dir/.deps/media-build.log" 2>&1
     make install >> "$project_dir/.deps/media-build.log" 2>&1
     touch "$codec_stamp"
   )
@@ -101,7 +106,7 @@ if [[ ! -f "$media/lib/libmpv.so" || ! -f "$mpv_stamp" ]]; then
     -Dalsa=enabled -Dpulse=enabled -Dpipewire=enabled \
     -Dgpl=true \
     > "$project_dir/.deps/mpv-linux-configure.log" 2>&1
-  ninja -C .deps/build-mpv-linux -j "${BUILD_JOBS:-4}" > "$project_dir/.deps/mpv-linux-build.log" 2>&1
+  ninja -C .deps/build-mpv-linux -j "${BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}" > "$project_dir/.deps/mpv-linux-build.log" 2>&1
   ninja -C .deps/build-mpv-linux install >> "$project_dir/.deps/mpv-linux-build.log" 2>&1
   touch "$mpv_stamp"
 fi

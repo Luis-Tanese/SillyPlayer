@@ -1,5 +1,6 @@
 #pragma once
 #include "library.h"
+#include "errorlog.h"
 #include "online.h"
 #include "player.h"
 #include "catalogue.h"
@@ -182,6 +183,7 @@ public:
   Q_INVOKABLE QString time(double value) const;
   Q_INVOKABLE void trimMemory(bool deep = false);
   Q_INVOKABLE QVariantMap diagnostics() const;
+  Q_INVOKABLE QString exportErrorLog();
   Q_INVOKABLE bool copyDiagnostics() const;
   Q_INVOKABLE void openDataFolder() const;
   Q_INVOKABLE void openCacheFolder() const;
@@ -203,6 +205,7 @@ signals:
   void toggleWindowRequested();
 
 private:
+  ErrorLog errorLog;
   Store *s;
   QString cache;
   std::function<void(bool)> trimHook;

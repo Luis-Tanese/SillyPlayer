@@ -2,6 +2,7 @@
 #include "online.h"
 #include "source.h"
 #include "processutils.h"
+#include "youtubeinnertube.h"
 #include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -27,14 +28,15 @@ int memoryCost(const QVariant &value,int depth=0) {
   return int(qMin(cap,cost));
 }
 }
-ExtractionService::ExtractionService(QObject *parent) : QObject(parent) {
+ExtractionService::ExtractionService(QObject *parent)
+    : QObject(parent), innerTube(new YouTubeInnerTube(this)) {
   clock.start(); expiry.setInterval(5000);
   // run expiry timer only while cached extractions exist
   connect(&expiry,&QTimer::timeout,this,&ExtractionService::pruneExpired);
 }
 void ExtractionService::pruneExpired() {
   const auto now=QDateTime::currentMSecsSinceEpoch();
-  for(const auto &key:cache.keys()) {auto entry=cache.object(key);if(entry && (entry->until<=now || clock.elapsed()-entry->inserted>=120000))cache.remove(key);}
+  for(const auto &key:cache.keys()) {auto entry=cache.object(key);if(entry && (entry->until<=now || clock.elapsed()-entry->inserted>=300000))cache.remove(key);}
   if (cache.isEmpty() && expiry.isActive()) expiry.stop();
 }
 ExtractionService::~ExtractionService() { shutdown(); }
@@ -60,7 +62,7 @@ QString ExtractionService::key(const QString &input) {
 }
 qint64 ExtractionService::validUntil(const QVariantMap &d, qint64 now) {
   if (d.value("is_live").toBool() || d.value("live_status").toString() == "is_live") return 0;
-  qint64 until = now + 120000;
+  qint64 until = now + 300000;
   bool found = false;
   auto inspect = [&](const QString &value) {
     if (value.isEmpty()) return true;
@@ -98,13 +100,19 @@ QVariantMap ExtractionService::cached(const QString &url) {
   const auto k = key(url);
   auto entry = cache.object(k);
   if (!entry) return {};
-  if (entry->until <= QDateTime::currentMSecsSinceEpoch() || clock.elapsed() - entry->inserted >= 120000) {
+  if (entry->until <= QDateTime::currentMSecsSinceEpoch() || clock.elapsed() - entry->inserted >= 300000) {
     cache.remove(k);
     return {};
   }
   return entry->details;
 }
-void ExtractionService::invalidate(const QString &url) { cache.remove(key(url)); }
+void ExtractionService::invalidate(const QString &url, bool refreshVisitor) {
+  cache.remove(key(url));
+  if (refreshVisitor && innerTube) innerTube->invalidateVisitor();
+}
+void ExtractionService::warmUpYouTube() {
+  if (!closing && innerTube) innerTube->warmUp();
+}
 quint64 ExtractionService::request(const QString &url, Completion complete, bool verifyFormats) {
   if (closing) return 0;
   const auto identity = key(url);
@@ -129,9 +137,39 @@ quint64 ExtractionService::request(const QString &url, Completion complete, bool
     existing->consumers.insert(token);
     return token;
   }
+  if (!verifyFormats && identity.startsWith("youtube:") && innerTube) {
+    const QString videoId = identity.mid(8);
+    pending.insert(k, {nullptr, 0, {token}});
+    const quint64 itToken = innerTube->extract(
+        videoId, [this, k, identity, url, verifyFormats](const QVariantMap &details, const QString &fatalError, bool fallback) {
+          if (closing) return;
+          auto op = pending.find(k);
+          if (op == pending.end()) return;
+          op->innerTubeToken = 0;
+          if (!fatalError.isEmpty()) {
+            finish(k, {}, fatalError);
+            return;
+          }
+          if (!fallback && !details.isEmpty()) {
+            finish(k, details, {});
+            return;
+          }
+          // age-restricted, geo-limited, or edge-case videos fall back cleanly to yt-dlp
+          startYtDlp(k, identity, url, verifyFormats);
+        });
+    if (auto op = pending.find(k); op != pending.end()) op->innerTubeToken = itToken;
+    return token;
+  }
+  pending.insert(k, {nullptr, 0, {token}});
+  startYtDlp(k, identity, url, verifyFormats);
+  return token;
+}
+void ExtractionService::startYtDlp(const QString &k, const QString &identity, const QString &url, bool verifyFormats) {
+  auto op = pending.find(k);
+  if (op == pending.end() || closing) return;
   auto p = new QProcess(this);
   configureToolProcess(p);
-  pending.insert(k, {p, {token}});
+  op->process = p;
   connect(p, &QProcess::errorOccurred, this, [this, k, p](auto error) {
     if (error == QProcess::FailedToStart) {
       finish(k, {}, "yt-dlp could not start. Check bundled tools.");
@@ -159,11 +197,12 @@ quint64 ExtractionService::request(const QString &url, Completion complete, bool
     p->deleteLater();
   });
   auto args = Online::baseArgs();
+  if (identity.startsWith("youtube:"))
+    args << "--extractor-args" << "youtube:player_client=visionos,default";
   if (verifyFormats) args << "--check-formats";
   args << "--dump-single-json" << "--skip-download" << "-f" << "bestaudio/best" << url;
   p->start(Online::tool("yt-dlp"), args);
   deadline(p, 60000);
-  return token;
 }
 void ExtractionService::deliver(quint64 token, const QVariantMap &d, const QString &error, bool hit) {
   auto it = consumers.find(token);
@@ -197,8 +236,10 @@ void ExtractionService::cancel(quint64 token) {
   operation->consumers.remove(token);
   if (operation->consumers.isEmpty()) {
     auto p = operation->process;
+    const auto itToken = operation->innerTubeToken;
     pending.erase(operation);
-    discardProcess(p, this);
+    if (itToken && innerTube) innerTube->cancel(itToken);
+    if (p) discardProcess(p, this);
   }
 }
 void ExtractionService::shutdown() {
@@ -208,6 +249,7 @@ void ExtractionService::shutdown() {
   consumers.clear();
   pending.clear();
   cache.clear();
+  if (innerTube) innerTube->shutdown();
   for (auto p : findChildren<QProcess *>()) {
     disconnect(p, nullptr, this, nullptr);
     if (p->state() == QProcess::Starting) p->waitForStarted(500);

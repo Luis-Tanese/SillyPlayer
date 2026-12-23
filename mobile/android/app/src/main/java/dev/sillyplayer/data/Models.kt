@@ -96,7 +96,7 @@ data class Root(
 )
 
 @Serializable
-@Entity(tableName = "jobs")
+@Entity(tableName = "jobs", indices = [Index("activityAt")])
 data class DownloadJob(
     @PrimaryKey val id: String = uuid(),
     val provider: String,
@@ -121,6 +121,7 @@ data class DownloadJob(
     val stage: String = "",
     val created: Long = System.currentTimeMillis(),
     val refreshes: Int = 0,
+    val activityAt: Long = created,
 )
 
 @Serializable
@@ -366,6 +367,7 @@ data class Stream(
     val headers: Map<String, String> = emptyMap(),
     val expires: Long = System.currentTimeMillis() + 30000,
     val delivery: String = "PROGRESSIVE_HTTP",
+    val contentLength: Long = -1L,
 )
 
 @Serializable

@@ -108,8 +108,10 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                     val current = g.dao.job(id)
                     if (current == null || current.state in listOf("Paused", "Cancelled"))
                         throw CancellationException("Download stopped")
-                    job = value
-                    g.dao.putJob(value)
+                    // keep byte updates from shuffling rows while four workers run together
+                    job = if (current.state == value.state) value.copy(activityAt = current.activityAt)
+                    else value.copy(activityAt = maxOf(System.currentTimeMillis(), g.dao.latestJobActivity() + 1))
+                    g.dao.putJob(job)
                 }
             }
             try {
@@ -226,7 +228,14 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                             downloaded = output
                         } else {
                             // use resolved audioProvider so spotify tracks matched on youtube also get parallel ranged transfer
-                            transferAudio(g.online.http, remote, resolved.headers, file, audioProvider == "youtube") { done, total ->
+                            transferAudio(
+                                g.online.http,
+                                remote,
+                                resolved.headers,
+                                file,
+                                audioProvider == "youtube",
+                                resolved.contentLength,
+                            ) { done, total ->
                                 if (isStopped) throw CancellationException()
                                 val now = System.currentTimeMillis()
                                 val prev = lastUpdate.get()
@@ -243,9 +252,11 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                         if (
                             attempt == 0 &&
                                 job.provider != "direct" &&
-                                e.message?.contains("403") == true
-                        )
+                                (e.message?.contains("403") == true || e.message?.contains("410") == true)
+                        ) {
+                            if (audioProvider == "youtube") g.online.innerTube.invalidateVisitor()
                             continue
+                        }
                         throw e
                     }
                 }
@@ -332,7 +343,7 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                 val output =
                     g.library.publishDownload(
                         result,
-                        "${safeName(job.title)} [${safeName(job.sourceId).take(40)}] ${id.take(8)}.$extension",
+                        "${safeName(job.title).take(100)} [${safeName(job.sourceId).take(40)}] ${id.take(8)}.$extension",
                         if (job.kind == "MP3") "audio/mpeg"
                         else if (extension == "ogg") "audio/ogg" else resolved.mime.ifBlank { "audio/*" },
                         job.destination,
@@ -362,6 +373,8 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                 throw e
             } catch (e: Exception) {
                 if (isStopped) return@withContext Result.success()
+                val provider = job.provider.takeIf { it in setOf("youtube", "spotify", "soundcloud", "direct") } ?: "unknown"
+                g.errorLog.record("download/$provider/${job.state}", e)
                 update(
                     job.copy(
                         state = if (e is AudioTransferInterruptedException) "Interrupted" else "Failed",

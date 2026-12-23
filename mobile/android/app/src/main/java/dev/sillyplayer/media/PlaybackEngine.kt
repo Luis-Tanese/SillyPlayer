@@ -70,7 +70,26 @@ class PlaybackEngine(private val g: Graph) {
             }
     private val trackSelector = DefaultTrackSelector(g.context)
     val ready = CompletableDeferred<Unit>()
-    private val httpSource = OkHttpDataSource.Factory(g.online.http.newBuilder().callTimeout(0, java.util.concurrent.TimeUnit.SECONDS).build())
+    // googlevideo throttles plain GETs without a Range header to ~30 KiB/s, so attach bytes=0- when exoplayer omits it
+    private val httpSource =
+        OkHttpDataSource.Factory(
+            g.online.http
+                .newBuilder()
+                .callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val host = req.url.host.lowercase()
+                    val needsRange =
+                        req.method == "GET" &&
+                            req.header("Range") == null &&
+                            (host == "googlevideo.com" || host.endsWith(".googlevideo.com"))
+                    chain.proceed(
+                        if (needsRange) req.newBuilder().header("Range", "bytes=0-").build()
+                        else req
+                    )
+                }
+                .build()
+        )
     private var onlineHeaders: Map<String, String> = emptyMap()
     private var onlineMime: String? = null
     val player =
@@ -82,7 +101,7 @@ class PlaybackEngine(private val g: Graph) {
             )
             .setLoadControl(
                 DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(3000, 30000, 500, 1000)
+                    .setBufferDurationsMs(2500, 30000, 200, 500)
                     .setBackBuffer(3000, false)
                     .setTargetBufferBytes(8 * 1024 * 1024)
                     .setPrioritizeTimeOverSizeThresholds(false)
@@ -342,6 +361,7 @@ class PlaybackEngine(private val g: Graph) {
                     android.util.Log.e("SillyPlayer", diagnostic)
                     g.playbackError.value = diagnostic
                     g.task {
+                        g.errorLog.record("playback/${error.errorCode}", error)
                         java.io
                             .File(g.context.filesDir, "last-playback-error.txt")
                             .writeText(diagnostic)

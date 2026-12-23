@@ -26,7 +26,8 @@ class BackupWorker(context: Context, parameters: WorkerParameters) :
             Result.success()
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            g.errorLog.record(if (restoring) "restore" else "backup", e)
             Result.failure()
         }
     }

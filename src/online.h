@@ -7,6 +7,7 @@
 #include <QNetworkReply>
 class ExtractionService;
 class DirectTransfer;
+class YouTubeDownload;
 class YouTubePlaylist;
 class SpotifyImporter;
 
@@ -34,7 +35,7 @@ public:
   QVariantList results() const { return m_results; }
   QVariantList history() const;
   QVariantMap details() const { return m_details; }
-  QVariantList jobs() const { return m_jobs; }
+  QVariantList jobs() const;
   bool busy() const { return searching; }
   bool resolving() const { return extracting; }
   bool downloadResolving() const { return downloadRequest != 0; }
@@ -85,6 +86,7 @@ signals:
   void playbackRequested(bool refresh);
   void jobsChanged();
   void error(const QString &message);
+  void diagnosticError(const QString &component, const QString &message);
   void streamReady(const QString &url, const QString &audio,
                    const QVariantMap &headers);
   void downloadReady(const QVariantMap &details);
@@ -98,11 +100,13 @@ private:
   struct SearchState { QVariantList results; QString query, status; int limit=20; };
   QHash<QString,SearchState> searchStates;
   QHash<QString,DirectTransfer *> transfers;
+  QHash<QString,YouTubeDownload *> fastDownloads;
   QVariantList m_results, m_jobs;
   mutable QVariantList historyCache;
   mutable QString historyProvider;
   mutable bool historyValid = false;
   QHash<QString, QVariantMap> savedJobs;
+  qint64 lastActivity = 0;
   QTimer progressNotifications;
   QVariantMap m_details;
   QString m_status, lastQuery, downloadUrl, detailError;
@@ -127,6 +131,7 @@ private:
   QHash<QString, QByteArray> buffers;
   QHash<QString, QString> requestedStops;
   void startJob(int index, bool useCache = true);
+  void startYtDlpJob(int index, bool useCache = true);
   void resolveSpotifyJob(int index, bool soundCloudFallback = false);
   void pump();
   bool persist(bool inTransaction=false);

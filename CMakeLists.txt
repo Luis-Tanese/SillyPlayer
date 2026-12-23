@@ -1,16 +1,44 @@
 cmake_minimum_required(VERSION 3.22)
-project(SillyPlayer VERSION 1.5.0 LANGUAGES C CXX)
+project(SillyPlayer VERSION 1.5.1 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTOGEN_ORIGIN_DEPENDS OFF)
+set(CMAKE_OPTIMIZE_DEPENDENCIES ON)
 
-# auto-use ccache/sccache, prefer -O2 with bounded GCC GC heap, and pick the fastest ELF linker on linux
+# auto-use ccache/sccache (including local .deps/root), keep -O2, and pick the fastest ELF linker on linux
+set(SILLY_LOCAL_BIN "${CMAKE_CURRENT_SOURCE_DIR}/.deps/root/usr/bin")
 if(NOT CMAKE_CXX_COMPILER_LAUNCHER)
-  find_program(SILLY_CCACHE NAMES sccache ccache)
+  if(NOT SILLY_CCACHE)
+    unset(SILLY_CCACHE CACHE)
+  endif()
+  find_program(SILLY_CCACHE NAMES ccache sccache HINTS "${SILLY_LOCAL_BIN}")
   if(SILLY_CCACHE)
-    set(CMAKE_C_COMPILER_LAUNCHER "${SILLY_CCACHE}")
-    set(CMAKE_CXX_COMPILER_LAUNCHER "${SILLY_CCACHE}")
+    get_filename_component(SILLY_CCACHE_NAME "${SILLY_CCACHE}" NAME)
+    if(SILLY_CCACHE_NAME MATCHES "ccache")
+      # enable depend mode and PCH hashing so GCC precompiled headers get full ccache hits across checkout dirs
+      find_program(SILLY_ENV_BIN env)
+      if(SILLY_ENV_BIN)
+        set(SILLY_CCACHE_PREFIX "${SILLY_ENV_BIN}")
+      else()
+        set(SILLY_CCACHE_PREFIX "${CMAKE_COMMAND}" -E env)
+      endif()
+      set(SILLY_CCACHE_LAUNCHER
+        ${SILLY_CCACHE_PREFIX}
+        "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime"
+        "CCACHE_DEPEND=true"
+        "CCACHE_NOHASHDIR=true"
+        "CCACHE_BASEDIR=${CMAKE_CURRENT_SOURCE_DIR}"
+        "CCACHE_COMPRESSION=true"
+        "CCACHE_COMPRESSION_LEVEL=1"
+        "${SILLY_CCACHE}")
+      set(CMAKE_C_COMPILER_LAUNCHER ${SILLY_CCACHE_LAUNCHER})
+      set(CMAKE_CXX_COMPILER_LAUNCHER ${SILLY_CCACHE_LAUNCHER})
+    else()
+      set(CMAKE_C_COMPILER_LAUNCHER "${SILLY_CCACHE}")
+      set(CMAKE_CXX_COMPILER_LAUNCHER "${SILLY_CCACHE}")
+    endif()
   endif()
 endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -19,18 +47,31 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(-pipe)
 endif()
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  add_compile_options(--param=ggc-min-expand=30 --param=ggc-min-heapsize=65536)
+  # only tighten GCC GC thresholds on low-RAM hosts so normal machines avoid constant GC pauses
+  cmake_host_system_information(RESULT SILLY_TOTAL_MEM_MB QUERY TOTAL_PHYSICAL_MEMORY)
+  if(SILLY_TOTAL_MEM_MB GREATER 0 AND SILLY_TOTAL_MEM_MB LESS 4096)
+    add_compile_options(--param=ggc-min-expand=30 --param=ggc-min-heapsize=65536)
+  endif()
+  if(SILLY_CCACHE AND SILLY_CCACHE_NAME MATCHES "ccache")
+    add_compile_options(-fpch-preprocess)
+  endif()
   if(MINGW)
     add_compile_options(-fno-keep-inline-dllexport)
   endif()
 endif()
 set(SILLY_FAST_LINKER_FLAGS "")
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
-  find_program(SILLY_LD_MOLD mold)
-  find_program(SILLY_LD_LLD ld.lld)
+  foreach(SILLY_LD_VAR SILLY_LD_MOLD SILLY_LD_LLD SILLY_LD_GOLD)
+    if(NOT ${SILLY_LD_VAR})
+      unset(${SILLY_LD_VAR} CACHE)
+    endif()
+  endforeach()
+  find_program(SILLY_LD_MOLD mold HINTS "${SILLY_LOCAL_BIN}")
+  find_program(SILLY_LD_LLD ld.lld HINTS "${SILLY_LOCAL_BIN}")
   find_program(SILLY_LD_GOLD ld.gold)
   if(SILLY_LD_MOLD)
-    set(SILLY_FAST_LINKER_FLAGS "-fuse-ld=mold")
+    get_filename_component(SILLY_LD_MOLD_DIR "${SILLY_LD_MOLD}" DIRECTORY)
+    set(SILLY_FAST_LINKER_FLAGS "-B${SILLY_LD_MOLD_DIR}" "-fuse-ld=mold")
   elseif(SILLY_LD_LLD)
     set(SILLY_FAST_LINKER_FLAGS "-fuse-ld=lld")
   elseif(SILLY_LD_GOLD)
@@ -63,10 +104,10 @@ find_path(ARCHIVE_INCLUDE_DIR archive.h REQUIRED)
 find_library(ARCHIVE_LIBRARY NAMES archive libarchive.so.13 REQUIRED)
 
 add_library(sillycore STATIC
-  src/store.cpp src/sync.cpp src/third_party/qrcodegen.cpp src/listening.cpp
+  src/store.cpp src/sync.cpp src/sync_exchange.cpp src/sync_http.cpp src/third_party/qrcodegen.cpp src/listening.cpp
   src/library.cpp src/librarytools.cpp src/player.cpp src/online.cpp
-  src/youtubeplaylist.cpp src/spotify.cpp src/lyrics.cpp src/directtransfer.cpp src/extraction.cpp src/catalogue.cpp
-  src/app.cpp src/backup.cpp src/recovery.cpp src/discordrpc.cpp src/i18n.cpp
+  src/youtubeplaylist.cpp src/youtubeinnertube.cpp src/youtubedownload.cpp src/spotify.cpp src/lyrics.cpp src/directtransfer.cpp src/extraction.cpp src/catalogue.cpp
+  src/app.cpp src/errorlog.cpp src/backup.cpp src/recovery.cpp src/discordrpc.cpp src/i18n.cpp
   src/fontmanager.cpp src/autoeq.cpp src/scrobbler.cpp src/globalhotkeys.cpp
   src/sleeptimer.h src/stablemodel.h)
 target_compile_definitions(sillycore PUBLIC SILLYPLAYER_VERSION="${PROJECT_VERSION}")
@@ -74,7 +115,7 @@ target_include_directories(sillycore PUBLIC src ${MPV_INCLUDE_DIR} ${TAG_INCLUDE
 target_link_libraries(sillycore PUBLIC Qt6::Core Qt6::Gui Qt6::Sql Qt6::Concurrent Qt6::Network Qt6::Widgets ${MPV_LIBRARY} ${TAG_LIBRARY} ${ARCHIVE_LIBRARY} OpenSSL::Crypto ZLIB::ZLIB)
 target_compile_options(sillycore PRIVATE -Wall -Wextra -Wpedantic)
 if(WIN32)
-  target_compile_definitions(sillycore PUBLIC NOMINMAX UNICODE _UNICODE)
+  target_compile_definitions(sillycore PUBLIC NOMINMAX UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(X11 REQUIRED)
@@ -82,13 +123,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_definitions(sillycore PUBLIC SILLYPLAYER_X11)
 endif()
 
-# precompile hot Qt and STL headers once instead of re-parsing them across all translation units
+# precompile hot QtCore and STL headers once while keeping the .gch compact for fast mmap and ccache hits
 set_source_files_properties(src/third_party/qrcodegen.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 target_precompile_headers(sillycore PRIVATE
-  <QByteArray> <QCoreApplication> <QDateTime> <QDir> <QElapsedTimer> <QFile> <QFileInfo>
-  <QHash> <QJsonArray> <QJsonDocument> <QJsonObject> <QList> <QMap> <QObject> <QRegularExpression>
-  <QSet> <QString> <QStringList> <QTimer> <QUrl> <QVariant> <QVariantList> <QVariantMap> <QVector>
-  <algorithm> <cmath> <memory> <vector>)
+  <QByteArray> <QCoreApplication> <QCryptographicHash> <QDateTime> <QDir> <QElapsedTimer>
+  <QFile> <QFileInfo> <QHash> <QJsonArray> <QJsonDocument> <QJsonObject> <QList> <QMap> <QObject>
+  <QPointer> <QProcess> <QRegularExpression> <QSaveFile> <QSet> <QStandardPaths> <QString>
+  <QStringList> <QTimer> <QUrl> <QUrlQuery> <QUuid> <QVariant> <QVariantList> <QVariantMap> <QVector>
+  <algorithm> <atomic> <cmath> <functional> <memory> <stdexcept> <string> <utility> <vector>)
 
 # auto-bundle every i18n/*.json catalog into Qt resources so contributors never edit resources.qrc
 file(GLOB SILLY_I18N_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/i18n/*.json")
@@ -144,6 +186,10 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(desktop_tests tests/desktop.cpp src/updatenotifier.h $<TARGET_OBJECTS:sillyresources>)
   target_link_libraries(desktop_tests PRIVATE sillycore Qt6::Quick Qt6::QuickControls2)
+  # tests/desktop.cpp is one huge test function where GCC O1/O2 takes ~47s, O0 compiles in a few seconds while sillycore stays -O2
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(desktop_tests PRIVATE -O0)
+  endif()
   if(SILLY_FAST_LINKER_FLAGS)
     target_link_options(desktop_tests PRIVATE ${SILLY_FAST_LINKER_FLAGS})
   endif()

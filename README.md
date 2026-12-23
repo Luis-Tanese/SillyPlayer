@@ -5,7 +5,7 @@
 <h1 align="center">SillyPlayer</h1>
 
 <p align="center">
-  A fast, local-first music player for <strong>Linux</strong>, <strong>Windows</strong>, and <strong>Android</strong>.
+  A fast, local-first music player for <strong>linux</strong>, <strong>windows</strong>, and <strong>android</strong>.
 </p>
 
 <p align="center">
@@ -15,6 +15,9 @@
   <a href="https://github.com/Luis-Tanese/SillyPlayer/releases">
     <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows%20%7C%20Android-blue?style=flat-square" alt="Platforms" />
   </a>
+  <a href="https://discord.gg/Nh6yb6fvrU">
+    <img src="https://img.shields.io/badge/Discord-Join%20Server-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord" />
+  </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-GPL%20v3%2B-green?style=flat-square" alt="License: GPL v3+" />
   </a>
@@ -22,108 +25,74 @@
 
 ---
 
-## Installation
+## Stuff it can do
 
-Download the latest release for your platform from the [GitHub Releases](https://github.com/Luis-Tanese/SillyPlayer/releases/latest) page.
-
-### Linux (x86_64)
-
-- **Debian / Ubuntu / Linux Mint / Pop!_OS:** download `SillyPlayer-<version>-linux-amd64.deb` and install it with:
-
-```bash
-sudo apt install ./SillyPlayer-<version>-linux-amd64.deb
-```
-
-- **Arch Linux / EndeavourOS / CachyOS / Manjaro:** download `SillyPlayer-<version>-linux-x86_64.pkg.tar.zst` and install it with:
-
-```bash
-sudo pacman -U SillyPlayer-<version>-linux-x86_64.pkg.tar.zst
-```
-
-- **Other Linux distros / portable install:** download `SillyPlayer-<version>-linux-x86_64.tar.xz`, extract it, and run `./install.sh` (or `./sillyplayer` directly):
-
-```bash
-tar -xf SillyPlayer-<version>-linux-x86_64.tar.xz
-cd SillyPlayer-<version>-linux-x86_64
-./install.sh
-```
-
-> **Migrating from `./install.sh`:** Installing the `.deb` or `.pkg.tar.zst` package automatically cleans up older `~/.local/opt/sillyplayer` installs while preserving your library, playlists, and settings.  
-> **Updating `.tar.xz`:** Exit SillyPlayer first, then run `./install.sh` from the new release folder.  
-> **Uninstalling `.tar.xz`:** Run `~/.local/opt/sillyplayer/uninstall.sh`.
-
-### Windows (x86_64)
-
-1. Download `SillyPlayer-<version>-windows-x86_64-setup.exe`.
-2. Run the installer and follow the prompts.
-
-> **Updating:** Close SillyPlayer and run the newer `setup.exe`, your library and settings are saved.
-
-### Android
-
-1. Download the APK for your device:
-   - **`SillyPlayer-<version>-android-arm64-v8a.apk`** (recommended for almost all modern Android phones and tablets, 64-bit ARM)
-   - **`SillyPlayer-<version>-android-armeabi-v7a.apk`** (for older 32-bit ARM devices)
-2. Open the APK on your phone and allow installation from your browser or file manager if prompted.
-
-### Verifying Downloads
-
-Every release includes `SillyPlayer-<version>-sha256.zip` with SHA-256 checksums for all release files.
-
----
-
-## Silly Features
-
-- **Local Library & Playlists:** Organize songs by folder, artist, generated or custom albums, liked songs, and recently played. Reorder playlists with drag and drop, pin favorites to the top, import/export `.m3u` / `.m3u8` playlists, and batch edit tags, clean up song titles, or remove duplicates.
-- **Audio Controls:** 10-band equalizer with custom presets, per-song playback speed (with Nightcore / Daycore pitch shift), per-song volume boost up to 300%, smart shuffle, pause fades, crossfade between songs, and a sleep timer.
-- **Browse & Downloads:** Search and play from YouTube, SoundCloud, or direct audio links, and download single songs or full YouTube playlists/mixes in original audio or MP3.
-- **Local Wi-Fi Phone Sync** — Pair your phone with a QR code or link, then sync your library or selected music. Wi-Fi discovery is off by default. Enable it in Phone Sync to let paired phones find this computer after its address changes. Both devices need the updated app for discovery. Direct sync still works at the saved address.
-- **Themes & Customization:** 28 color palettes with dark and light modes, square artwork cropping, and instant language switching (community translations live in `i18n/`).
-- **Desktop & Mobile Extras:** Global hotkeys (X11 & Windows) and MPRIS media keys on Linux, Discord Rich Presence with cover art, Android Auto & lockscreen controls, home screen widget, listening stats & insights, and portable ZIP library backups.
-- **Library Tools:** Find and reconnect missing or moved files, detect and clean up exact duplicates, and auto-save a portable database copy in your download folder.
+- Keep your local library organized by folder, artist, albums, liked songs, and recently played. You can drag and drop to reorder playlists, pin favorites to the top, import/export `.m3u` / `.m3u8` playlists, batch edit tags, clean up song titles, reconnect moved files, remove duplicates, and back up your library to a portable zip.
+- View live synced or plain lyrics right in the expanded player (finally a use for it). Click or tap any line to jump to that part of the song, tweak the timing offset (with a "Line is singing now" calibration button), search LRCLIB, paste/edit your own `.lrc` lyrics, auto-fetch them (on by default), save `.lrc` files in `.sillyplayer/lyrics/` on desktop, embed lyrics in audio tags, and sync them between desktop and phone.
+- Tweak audio with a 10-band EQ, bass/treble shelves, stereo balance, mono audio, headphone crossfeed (BS2B), per-device EQ presets, built-in AutoEQ headphone search, replay gain (track or album), per-song playback speed (with nightcore / daycore pitch shift), per-song volume boost up to 300%, smart shuffle (with song and artist exclusions), pause fades, crossfade, and a sleep timer.
+- Search and play from youtube, soundcloud, or direct audio links, and download single songs or full youtube playlists/mixes in original audio or MP3. You can also paste a spotify playlist, album, or track link to pull in the songs automatically, match them from youtube or soundcloud, select only songs missing from your library, swap individual audio URLs, and retry failed downloads.
+- Sync your music between desktop and android over local Wi-Fi or a USB cable (via ADB or USB tethering). Pair with a QR code or link, and pick whether to sync everything or just selected songs/playlists. Wi-Fi discovery is off by default; turn it on in Phone Sync if you want paired phones to find your computer when its IP changes.
+- Scrobble to listenbrainz (including self-hosted servers) and last.fm with an offline queue, or turn on private mode to pause listening history, discord status, and scrobbling.
+- Customize how it looks with 28 color palettes (dark and light modes), square artwork cropping, custom `.ttf` / `.otf` / `.ttc` fonts (Noto Sans is bundled), a borderless desktop window with native snapping and rounded corners in windowed mode, and live language switching (English and Deutsch built in, plus custom `.json` imports).
+- All the extra bits you'd expect: global hotkeys (X11 and windows), MPRIS media keys on linux, discord rich presence with cover art, android auto and lockscreen controls, a home screen widget, listening stats, and a local 7-day error log you can save from Settings if something breaks (it only leaves your device if you send it).
 
 ---
 
 ## Translations (i18n)
 
-SillyPlayer uses a single shared JSON catalog in [`i18n/`](i18n/) for both Desktop (Linux & Windows) and Android, and you can switch languages right inside **Settings → Appearance → Language**.
-
-If you want to translate SillyPlayer into your language:
-
-1. Copy [`i18n/en.json`](i18n/en.json) to `i18n/<code>.json` using a standard language code (like `pt-BR.json`, `es.json`, `de.json`, or `ja.json`).
-2. Update the `_meta` block at the top (`language`, `name`, and `nativeName`).
-3. Translate the string values while keeping `{placeholders}` (like `{count}` or `{version}`) intact, and leave brand/theme names (`SillyPlayer`, `YouTube`, `SoundCloud`, `Catppuccin`, `Tokyo Night`, etc.) as-is.
-4. Add your language entry to [`i18n/languages.json`](i18n/languages.json).
-5. Run `python3 scripts/check-i18n.py` to make sure there are no JSON syntax issues or broken placeholders, then open a pull request.
-
-> **Testing on Desktop without rebuilding:** Drop your `<code>.json` file into `~/.local/share/SillyPlayer/locales/` on Linux or `%LOCALAPPDATA%\SillyPlayer\locales\` on Windows, restart SillyPlayer, and pick it in **Settings → Appearance → Language**.
-
-Both Desktop (CMake) and Android (Gradle) automatically pick up and bundle every `i18n/*.json` file on build. Any missing keys automatically fall back to the base language (e.g. `pt-BR` → `pt`) and then to English. See [`i18n/README.md`](i18n/README.md) for the full guide.
+Want to translate SillyPlayer into your language or test a translation? Read [`i18n/README.md`](i18n/README.md) for everything you need to know about translations.
 
 ---
 
-## Building from Source
+## Building from source
 
-If you want to hack on SillyPlayer or build it yourself instead of grabbing a release, all the build scripts live in [`scripts/`](scripts/).
+If you want to mess around with the code or build SillyPlayer yourself, all the helper scripts are in [`scripts/`](scripts/).
 
-### Linux (Desktop)
+### Build all platforms from Windows
 
-You'll need CMake, Ninja, a C++20 compiler, Qt 6 (Base, Declarative/Quick, SVG), `libmpv`, `taglib`, `libarchive`, OpenSSL, and `libX11`. On Ubuntu 24.04 / Linux Mint 22 you can pull the local dev SDK without `sudo` by running `./scripts/bootstrap-dev.sh` first.
+On x64 Windows 10 or 11, use [WSL 2](https://learn.microsoft.com/en-us/windows/wsl/install) with Ubuntu 24.04. If you don't have it yet, run this once in PowerShell as administrator.
+
+```powershell
+wsl --install -d Ubuntu-24.04
+```
+
+Restart if prompted, then open Ubuntu once to create your Linux user. In a regular PowerShell or Command Prompt window, go to the SillyPlayer folder on your Windows drive and run
+
+```powershell
+.\build.cmd --setup
+```
+
+This installs build tools inside Ubuntu using `sudo`, then builds all three platforms. The first build downloads the SDKs and compiles the audio libraries. Later builds reuse the files under `~/.cache/sillyplayer-build/` inside WSL. If your Ubuntu 24.04 installation has a different name in `wsl -l -v`, set `$env:SILLYPLAYER_WSL_DISTRO` to that name in PowerShell.
+
+| Command | Output in `dist/v<version>/` in your Windows checkout |
+| --- | --- |
+| `.\build.cmd` | All six packages and a checksum ZIP in `SHAs/` |
+| `.\build.cmd windows` | x64 installer in `windows/` |
+| `.\build.cmd linux` | x86-64 portable archive, Debian and Arch packages in `linux/` |
+| `.\build.cmd android` | Release APKs for arm64-v8a and armeabi-v7a in `android/` |
+
+You can also run `.\build.cmd windows --setup` to set up and build just one platform. Use `--setup` again when adding another platform.
+
+The Android bootstrap automatically accepts the Android SDK licenses. Gradle signs the APKs with your local development key in `~/.local/share/SillyPlayer/signing/` inside WSL. Keep that key for future updates to your builds.
+
+### Linux (desktop)
+
+You'll need CMake, Ninja, a C++20 compiler, Qt 6 (Base, Declarative/Quick, SVG), `libmpv`, `taglib`, `libarchive`, OpenSSL, and `libX11`. On Ubuntu 24.04 / Linux Mint 22 you can grab the local dev SDK without `sudo` by running `./scripts/bootstrap-dev.sh` first.
 
 ```bash
 ./scripts/build.sh
 ./scripts/run.sh
 ```
 
-To run the desktop test suite:
+To run the desktop tests:
 
 ```bash
 ./scripts/test.sh
 ```
 
-### Windows (Cross-compile from Linux)
+### Windows (cross-compile from linux)
 
-Windows builds are cross-compiled from Linux with MinGW:
+Windows builds are cross-compiled from linux with MinGW:
 
 ```bash
 python3 scripts/windows-bootstrap.py
@@ -133,13 +102,65 @@ python3 scripts/windows-bootstrap.py
 
 ### Android
 
-You can build the Android app straight with the helper script (it automatically sets up the local Android SDK/Gradle and native audio libs if they aren't there yet):
+You can build the android app with the helper script (it sets up the local android SDK, Gradle, and native audio libs automatically if they aren't there yet):
 
 ```bash
 ./scripts/android-build.sh
 ```
 
 Or pass a specific Gradle task, like `./scripts/android-build.sh :app:testDebugUnitTest :app:assembleRelease`.
+
+---
+
+## Installation
+
+Grab the latest release for your platform from the [GitHub Releases](https://github.com/Luis-Tanese/SillyPlayer/releases/latest) page.
+
+### Linux (x86_64)
+
+- Debian / Ubuntu / Linux Mint / Pop!_OS: download `SillyPlayer-<version>-linux-amd64.deb` and install it (or just double-click it):
+
+```bash
+sudo apt install ./SillyPlayer-<version>-linux-amd64.deb
+```
+
+- Arch Linux / EndeavourOS / CachyOS / Manjaro: download `SillyPlayer-<version>-linux-x86_64.pkg.tar.zst` and install it with:
+
+```bash
+sudo pacman -U SillyPlayer-<version>-linux-x86_64.pkg.tar.zst
+```
+
+- Other distros / portable install: download `SillyPlayer-<version>-linux-x86_64.tar.xz`, extract it, and run `./install.sh` (or run `./sillyplayer` directly):
+
+```bash
+tar -xf SillyPlayer-<version>-linux-x86_64.tar.xz
+cd SillyPlayer-<version>-linux-x86_64
+./install.sh
+```
+
+> Migrating from `./install.sh`: installing the `.deb` or `.pkg.tar.zst` package cleans up older `~/.local/opt/sillyplayer` installs automatically while keeping your library, playlists, and settings.  
+> Updating `.tar.xz`: just run `./install.sh` from the new release folder, it closes any running copy automatically.  
+> Uninstalling `.tar.xz`: run `~/.local/opt/sillyplayer/uninstall.sh`.
+
+### Windows (x86_64)
+
+Download `SillyPlayer-<version>-windows-x86_64-setup.exe` and run the installer. It automatically closes any running SillyPlayer instance when updating, and your library and settings stay untouched.
+
+### Android
+
+Download the APK for your device:
+- `SillyPlayer-<version>-android-arm64-v8a.apk` (recommended for almost all modern 64-bit android phones and tablets)
+- `SillyPlayer-<version>-android-armeabi-v7a.apk` (for older 32-bit android devices)
+
+Open the APK on your phone and allow installs from your browser or file manager if asked. If android blocks direct APK installs on your device (see [Keep Android Open](https://keepandroidopen.org/)), you can still install it over USB with ADB:
+
+```bash
+adb install SillyPlayer-<version>-android-arm64-v8a.apk
+```
+
+### Verifying Downloads
+
+Every release includes `SillyPlayer-<version>-sha256.zip` with SHA-256 checksums for all release files.
 
 ---
 

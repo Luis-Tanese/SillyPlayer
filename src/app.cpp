@@ -42,8 +42,37 @@ static QString uuid() {
 }
 App::App(Store *store, const QString &cacheDir, QObject *parent)
     : QObject(parent), library(store, cacheDir + "/art", this),
-      music(false, this), youtube(false, this), online(store, this), listening(store,&music,this), sleepTimer(this), backup(store,&library,this), recovery(store,this), libraryTools(store,&library,&music,this), sync(store,this), discord(store,this), i18n(QString(), this), fonts(store, QFileInfo(store->db().databaseName()).absolutePath(), this), autoEq(cacheDir, this), scrobbler(store, this), hotkeys(this), lyrics(store, &music, this), s(store),
+      music(false, this), youtube(false, this), online(store, this), listening(store,&music,this), sleepTimer(this), backup(store,&library,this), recovery(store,this), libraryTools(store,&library,&music,this), sync(store,this), discord(store,this), i18n(QString(), this), fonts(store, QFileInfo(store->db().databaseName()).absolutePath(), this), autoEq(cacheDir, this), scrobbler(store, this), hotkeys(this), lyrics(store, &music, this),
+      errorLog(QFileInfo(store->db().databaseName()).absolutePath() + "/errors.log"), s(store),
       cache(cacheDir) {
+  auto *cleanup = new QTimer(this);
+  cleanup->setTimerType(Qt::VeryCoarseTimer);
+  connect(cleanup, &QTimer::timeout, this, [this] { errorLog.clean(); });
+  cleanup->start(24 * 60 * 60 * 1000);
+  errorLog.clean();
+  connect(this, &App::error, this, [this](const QString &message) { errorLog.record("app", message); });
+  connect(&online, &Online::diagnosticError, this, [this](const QString &component, const QString &message) {
+    errorLog.record(component, message);
+  });
+  auto watchPlayer = [this](Player *player, const QString &component) {
+    auto check = [this, player, component, previous = QString()]() mutable {
+      const auto message = player->error();
+      if (message == previous) return;
+      previous = message;
+      if (message.isEmpty()) return;
+      const auto path = player->mediaPath();
+      const bool missing = player == &music && !path.isEmpty() && !QFileInfo::exists(path);
+      errorLog.record(component, missing ? "file not found" : message);
+    };
+    check();
+    connect(player, &Player::changed, this, check);
+    connect(player, &Player::failed, this, check);
+  };
+  watchPlayer(&music, "local playback");
+  watchPlayer(&youtube, "stream playback");
+  connect(&backup, &Backup::changed, this, [this] {
+    if (backup.state() == "Failed") errorLog.record("backup", backup.message());
+  });
   // restore and sync can reuse prepared SQL statements outside Store::exec
   // their structural notifications must also invalidate cached snapshots otherwise it gets messed up
   connect(this,&App::collectionsChanged,this,[this]{collectionSerial=quint64(-1);});
@@ -2090,6 +2119,14 @@ QVariantMap App::diagnostics() const {
       {"dataDir", dbInfo.absolutePath()},
       {"cacheDir", cache},
   };
+}
+
+QString App::exportErrorLog() {
+  const auto path = QFileDialog::getSaveFileName(nullptr, i18n.t("settings.about.exportLog"),
+      QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) + "/SillyPlayer-errors.txt",
+      "Text (*.txt)");
+  if (path.isEmpty()) return {};
+  return i18n.t(errorLog.exportTo(path) ? "settings.about.logSaved" : "settings.about.logFailed");
 }
 
 bool App::copyDiagnostics() const {

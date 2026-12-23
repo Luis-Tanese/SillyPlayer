@@ -6,6 +6,7 @@ import SillyPlayer 1.0
 ColumnLayout {
     id: pane
     required property var shell
+    readonly property var jobs: online.jobs
     spacing: Theme.pageGap
     RowLayout {
         Layout.fillWidth: true
@@ -20,22 +21,23 @@ ColumnLayout {
         }
         FlatButton {
             text: Theme.t("downloads.clearFailed"); glyph: "trash-2"
-            visible: online.jobs.some(j => j.state === "Failed")
+            visible: pane.jobs.some(j => j.state === "Failed")
             onClicked: online.clearFailed()
         }
         FlatButton {
             text: Theme.t("downloads.clearDone")
-            visible: online.jobs.some(j => j.state === "Completed" || j.state === "Cancelled")
+            visible: pane.jobs.some(j => j.state === "Completed" || j.state === "Cancelled")
             onClicked: online.clearCompleted()
         }
     }
     ListView {
         id: jobsView
+        objectName: "downloadsList"
         Layout.fillWidth: true
         Layout.fillHeight: true
         Component.onCompleted: Theme.tuneScroll(this)
         model: StableListModel {
-            rows: pane.shell ? pane.shell.orderedJobs : []
+            rows: pane.jobs
         }
         clip: true
         spacing: 12
@@ -55,7 +57,7 @@ ColumnLayout {
             spacing: 6
             Label {
                 visible: {
-                    const jobs = pane.shell ? pane.shell.orderedJobs : [];
+                    const jobs = pane.jobs;
                     return index === 0 || (index > 0 && index < jobs.length && jobs[index - 1] !== undefined && jobs[index - 1].state !== modelData.state);
                 }
                 text: pane.shell ? pane.shell.displayJobState(modelData.state) : (modelData.state || "")
@@ -75,7 +77,7 @@ ColumnLayout {
                         Layout.fillWidth: true
                     }
                     Label {
-                        text: (modelData.provider === "soundcloud" ? "SoundCloud · " : modelData.provider === "direct" ? Theme.t("browse.directLink") + " · " : "YouTube · ") + modelData.kind + " · " + modelData.destination
+                        text: (modelData.provider === "soundcloud" ? "SoundCloud · " : modelData.provider === "spotify" ? "Spotify · " : modelData.provider === "direct" ? Theme.t("browse.directLink") + " · " : "YouTube · ") + modelData.kind + " · " + modelData.destination
                         color: Theme.muted
                         elide: Text.ElideMiddle
                         font.pixelSize: 11
@@ -120,11 +122,19 @@ ColumnLayout {
             }
             AppProgress {
                 Layout.fillWidth: true
-                visible: ["Active", "Resolving", "Post-processing"].includes(modelData.state)
+                id: downloadLine
+                objectName: "downloadProgress"
+                readonly property double finishedAt: modelData.state === "Completed" ? (modelData.activityAt || 0) : 0
+                Timer {
+                    id: completion
+                    interval: Math.max(1, Math.min(3000, downloadLine.finishedAt + 3000 - Date.now()))
+                    running: downloadLine.finishedAt > Date.now() - 3000
+                }
+                visible: completion.running || ["Active", "Resolving", "Post-processing"].includes(modelData.state)
                 from: 0
                 to: 100
                 value: Math.max(0, modelData.progress)
-                indeterminate: modelData.progress < 0
+                indeterminate: modelData.progress <= 0
             }
             Label {
                 visible: !!modelData.stage
@@ -134,14 +144,17 @@ ColumnLayout {
             }
             RowLayout {
                 Layout.fillWidth: true
+                spacing: 8
                 visible: !!modelData.error || (modelData.kind === "Video" && modelData.state !== "Completed")
                 Label {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     text: modelData.kind === "Video" ? Theme.t("downloads.videoUnsupported") : (modelData.error || "").split("\n").filter(l => l.includes("ERROR:")).slice(-1)[0] || (modelData.error || Theme.t("downloads.failedFallback")).split("\n")[0]
                     color: Theme.danger; elide: Text.ElideRight; font.pixelSize: 11
                 }
                 FlatButton {
                     text: Theme.t("common.details"); glyph: "info"
+                    Layout.minimumWidth: implicitWidth
                     onClicked: if (pane.shell) pane.shell.showTechnicalDetails(modelData.error || Theme.t("downloads.videoHistoryNote"))
                 }
             }

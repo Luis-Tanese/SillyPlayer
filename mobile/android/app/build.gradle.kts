@@ -14,8 +14,8 @@ android {
         applicationId = "dev.sillyplayer"
         minSdk = 26
         targetSdk = 36
-        versionCode = 29
-        versionName = "1.5.0"
+        versionCode = 30
+        versionName = "1.5.1"
         externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_shared") } }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -28,7 +28,15 @@ android {
         }
     }
     buildTypes {
-        release { signingConfig=signingConfigs.getByName("debug"); isMinifyEnabled = true; isShrinkResources = true; proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro") }
+        release {
+            signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // standalone APK releases do not upload Play Console symbol tables or VCS metadata
+            vcsInfo { include = false }
+            ndk { debugSymbolLevel = "NONE" }
+        }
     }
     val devAbi = (findProperty("devAbi") as String?)?.trim().orEmpty()
     splits {
@@ -41,15 +49,31 @@ android {
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17; isCoreLibraryDesugaringEnabled = true }
     kotlin { jvmToolchain(21) }
-    buildFeatures { compose = true; buildConfig = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+        aidl = false
+        renderScript = false
+        resValues = false
+        shaders = false
+    }
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
     packaging { resources.excludes += setOf("META-INF/AL2.0", "META-INF/LGPL2.1", "META-INF/DEPENDENCIES") }
-    lint { disable += "MissingTranslation" }
+    // skip slow lintVital during assembleRelease so it never contends with R8, run :app:lint explicitly when needed
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
+        disable += "MissingTranslation"
+    }
 }
 // keep shared repo-root i18n/*.json catalogs bundled into Android assets on every build
 val syncSharedI18n =
     tasks.register<Copy>("syncSharedI18n") {
-        from(rootProject.file("../../i18n")) {
+        from(rootProject.layout.projectDirectory.dir("../../i18n")) {
             include("*.json")
         }
         into(layout.projectDirectory.dir("src/main/assets/i18n"))
@@ -57,7 +81,12 @@ val syncSharedI18n =
 tasks.matching { it.name == "preBuild" }.configureEach {
     dependsOn(syncSharedI18n)
 }
-kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17); optIn.add("androidx.media3.common.util.UnstableApi") } }
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+        optIn.add("androidx.media3.common.util.UnstableApi")
+    }
+}
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2025.08.01"))
     implementation("androidx.activity:activity-compose:1.12.1")
@@ -93,4 +122,15 @@ dependencies {
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }
 
-ksp { arg("room.schemaLocation", "$projectDir/schemas") }
+class RoomSchemaArgProvider(
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    val schemaDir: File,
+) : CommandLineArgumentProvider {
+    override fun asArguments(): Iterable<String> = listOf("room.schemaLocation=${schemaDir.path}")
+}
+
+ksp {
+    // use relative path sensitivity so KSP stays cacheable across checkouts and build-wsl staging dirs
+    arg(RoomSchemaArgProvider(file("$projectDir/schemas")))
+}

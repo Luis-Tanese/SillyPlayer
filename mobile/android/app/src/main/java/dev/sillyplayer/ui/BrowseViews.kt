@@ -589,34 +589,23 @@ fun openFile(g: Graph, uri: String) {
 @Composable
 fun DownloadsScreen(g: Graph) {
     val jobs by g.online.jobs.collectAsStateWithLifecycle()
+    var detailJob by remember { mutableStateOf<DownloadJob?>(null) }
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(tr("nav.downloads"), Modifier.weight(1f), fontSize = 20.sp)
             Action(tr("downloads.clearFailed"), "trash-2") { g.task { g.online.clearHistory(true) } }
             Action(tr("downloads.clearDone")) { g.task { g.online.clearHistory(false) } }
         }
-        val sorted =
-            remember(jobs) {
-                val order =
-                    listOf(
-                        "Active",
-                        "Resolving",
-                        "Queued",
-                        "Post-processing",
-                        "Paused",
-                        "Interrupted",
-                        "Failed",
-                        "Completed",
-                        "Cancelled",
-                    )
-                jobs.sortedWith(
-                    compareBy<DownloadJob> { order.indexOf(it.state) }.thenByDescending { it.created }
-                )
-            }
-        LazyColumn {
-            itemsIndexed(sorted, key = { _, j -> j.id }) { i, job ->
+        val list = rememberLazyListState()
+        val firstId = jobs.firstOrNull()?.id
+        val following = remember(firstId) { !list.canScrollBackward && !list.isScrollInProgress }
+        LaunchedEffect(firstId) {
+            if (firstId != null && following) list.scrollToItem(0)
+        }
+        LazyColumn(state = list) {
+            itemsIndexed(jobs, key = { _, j -> j.id }) { i, job ->
                 Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
-                    if (i == 0 || sorted[i - 1].state != job.state)
+                    if (i == 0 || jobs[i - 1].state != job.state)
                         Text(
                             when (job.state) {
                                 "Active" -> tr("downloads.state.active")
@@ -641,9 +630,28 @@ fun DownloadsScreen(g: Graph) {
                         overflow = TextOverflow.Ellipsis,
                     )
                     Hint(job.kind + " · " + job.destination)
-                    if (job.state in listOf("Active", "Resolving", "Post-processing"))
-                        Progress(job.stage, if (job.progress >= 0) job.progress / 100 else -1f)
-                    if (job.error.isNotBlank()) Hint(job.error)
+                    if (job.state == "Completed") {
+                        val remaining = remember(job.activityAt) {
+                            (job.activityAt + 3000 - System.currentTimeMillis()).coerceIn(0L, 3000L)
+                        }
+                        if (remaining > 0) {
+                            var recent by remember(job.activityAt) { mutableStateOf(true) }
+                            LaunchedEffect(job.activityAt) {
+                                kotlinx.coroutines.delay(remaining)
+                                recent = false
+                            }
+                            if (recent) Progress("", 1f)
+                        }
+                    } else if (job.state in listOf("Active", "Resolving", "Post-processing"))
+                        Progress(job.stage, if (job.progress > 0) job.progress / 100 else -1f)
+                    if (job.error.isNotBlank())
+                        Text(
+                            job.error,
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     Row {
                         when (job.state) {
                             "Queued",
@@ -664,6 +672,8 @@ fun DownloadsScreen(g: Graph) {
                             "Completed" ->
                                 Action(tr("common.open"), "external-link") { openFile(g, job.output) }
                         }
+                        if (job.error.isNotBlank())
+                            Action(tr("common.details"), "info") { detailJob = job }
                         if (
                             job.state !in listOf("Queued", "Resolving", "Active", "Post-processing")
                         )
@@ -672,6 +682,16 @@ fun DownloadsScreen(g: Graph) {
                 }
             }
             if (jobs.isEmpty()) item { Hint(tr("downloads.empty")) }
+        }
+    }
+    detailJob?.let { job ->
+        AppModalDialog(
+            onDismissRequest = { detailJob = null },
+            title = tr("downloads.detailsTitle"),
+            subtitle = job.title,
+            actions = { ModalTonalButton(tr("common.close")) { detailJob = null } },
+        ) {
+            Text(job.error, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
         }
     }
 }

@@ -31,7 +31,8 @@ class LibraryReset(private val g: Graph) {
                         .build()
                 )
                 .get()
-        check(pending.isEmpty()) { "Finish or cancel background jobs before resetting" }
+        // periodic log cleanup stays enqueued and never touches the library
+        check(pending.all { dev.sillyplayer.LogCleanupWorker.TAG in it.tags }) { "Finish or cancel background jobs before resetting" }
         check(g.resetting.compareAndSet(false, true)) { "A reset is already running" }
         try {
             withTimeout(30000) {

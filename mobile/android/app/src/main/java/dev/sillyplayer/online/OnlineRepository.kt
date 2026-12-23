@@ -108,8 +108,8 @@ data class CollectionState(
 class OnlineRepository(private val g: Graph) {
     val http =
         OkHttpClient.Builder()
-            .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 32; maxRequestsPerHost = 12 })
-            .connectionPool(okhttp3.ConnectionPool(12, 5, TimeUnit.MINUTES))
+            .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 48; maxRequestsPerHost = 16 })
+            .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .callTimeout(60, TimeUnit.SECONDS)
@@ -139,6 +139,7 @@ class OnlineRepository(private val g: Graph) {
     private var collectionRequest: Job? = null
     private val cache = StreamCache()
     private val transport = ExtractorTransport(http)
+    internal val innerTube = YouTubeInnerTube(http)
     private val catalogue = Mutex()
 
     @Volatile private var newPipeReady = false
@@ -238,6 +239,7 @@ class OnlineRepository(private val g: Graph) {
                     g.message.value = "Use an HTTP or HTTPS link"
                     return@launch
                 }
+                if (provider == "youtube") innerTube.warmUp(g.scope)
                 val previous = searches.value[provider] ?: SearchState()
                 set(provider) {
                     if (more) it.copy(loading = true, message = "")
@@ -273,6 +275,7 @@ class OnlineRepository(private val g: Graph) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    g.errorLog.record("search", e)
                     set(provider) {
                         it.copy(loading = false, message = e.message ?: "Search failed")
                     }
@@ -308,6 +311,10 @@ class OnlineRepository(private val g: Graph) {
                     mime,
                     audioSuffix(source.url).takeIf { it.length in 1..5 } ?: "audio",
                 )
+            }
+            if (source.provider == "youtube" && !video) {
+                // try direct visionos innertube first so playback and downloads resolve in ~0.3s without js challenges
+                innerTube.extractAudio(source, transport)?.let { return@lookup it }
             }
             val extractor = service(source.provider).getStreamExtractor(source.url)
             extractor.fetchPage()
@@ -372,7 +379,7 @@ class OnlineRepository(private val g: Graph) {
     private fun streamExpiry(url: String): Long {
         val now = System.currentTimeMillis()
         val seconds = Uri.parse(url).getQueryParameter("expire")?.toLongOrNull() ?: return now + 30_000
-        return minOf(now + 120_000, seconds.coerceIn(0, Long.MAX_VALUE / 1000) * 1000 - 60_000)
+        return minOf(now + 300_000, seconds.coerceIn(0, Long.MAX_VALUE / 1000) * 1000 - 60_000)
     }
 
     fun play(
@@ -426,6 +433,7 @@ class OnlineRepository(private val g: Graph) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    g.errorLog.record("stream lookup", e)
                     g.message.value = e.message ?: "Could not load audio"
                 } finally {
                     if (isActive) resolving.value = false
@@ -497,6 +505,7 @@ class OnlineRepository(private val g: Graph) {
                     else CollectionState(url = targetUrl, loading = true)
                 try {
                     if (isSpotify) {
+                        innerTube.warmUp(g.scope)
                         val fetched = SpotifyFetcher.fetch(http, targetUrl)
                         ensureActive()
                         val existingIds =
@@ -526,6 +535,7 @@ class OnlineRepository(private val g: Graph) {
                         return@launch
                     }
                     require(provider(targetUrl) == "youtube") { "Use a YouTube or Spotify playlist link" }
+                    innerTube.warmUp(g.scope)
                     val svc = service("youtube")
                     val info = if (!more) transport.lookup { PlaylistInfo.getInfo(svc, targetUrl) } else null
                     val page =
@@ -551,6 +561,7 @@ class OnlineRepository(private val g: Graph) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    g.errorLog.record("playlist lookup", e)
                     collection.value =
                         collection.value?.copy(
                             loading = false,
@@ -778,14 +789,14 @@ class OnlineRepository(private val g: Graph) {
 
     suspend fun stop(id: String, pause: Boolean) {
         val job = g.dao.job(id) ?: return
-        g.dao.putJob(job.copy(state = if (pause) "Paused" else "Cancelled"))
+        g.dao.putJob(job.copy(state = if (pause) "Paused" else "Cancelled", activityAt = System.currentTimeMillis()))
         WorkManager.getInstance(g.context).cancelAllWorkByTag("download:" + id)
         if (!pause) File(g.context.filesDir, "downloads/" + id).deleteRecursively()
     }
 
     suspend fun retry(id: String) {
         val job = g.dao.job(id) ?: return
-        g.dao.putJob(job.copy(state = "Queued", error = ""))
+        g.dao.putJob(job.copy(state = "Queued", error = "", stage = "", progress = -1f, activityAt = System.currentTimeMillis()))
         schedule(id)
     }
 

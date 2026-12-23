@@ -934,6 +934,7 @@ Item {
             spacing: Theme.pageGap
             property string resetStatus: ""
             property string devHint: ""
+            property string logStatus: ""
             property int logoTaps: 0
             property var diag: app.settings.developerMode ? app.diagnostics() : ({})
             function refreshDiagnostics() {
@@ -1049,6 +1050,28 @@ Item {
                             danger: true
                             onClicked: Qt.quit()
                         }
+                    }
+                    Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.separator }
+                    Label {
+                        Layout.fillWidth: true
+                        text: Theme.t("settings.about.logInfo")
+                        color: Theme.muted
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                    FlatButton {
+                        objectName: "exportLogButton"
+                        text: Theme.t("settings.about.exportLog")
+                        glyph: "download"
+                        outlined: true
+                        onClicked: aboutSection.logStatus = app.exportErrorLog()
+                    }
+                    Label {
+                        visible: text.length > 0
+                        text: aboutSection.logStatus
+                        color: text === Theme.t("settings.about.logFailed") ? Theme.danger : Theme.muted
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
                     }
                 }
             }

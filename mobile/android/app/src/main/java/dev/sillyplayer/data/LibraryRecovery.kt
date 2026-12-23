@@ -439,7 +439,8 @@ class LibraryRecovery(private val g: Graph) {
             val jobs = mutableListOf<DownloadJob>()
             runCatching {
                 db.rawQuery(
-                    "SELECT id,provider,sourceId,url,title,uploader,artist,art,kind,destination,state,bytes,total,progress,error,output,stage,created,refreshes FROM jobs",
+                    "SELECT id,provider,sourceId,url,title,uploader,artist,art,kind,destination,state,bytes,total,progress,error,output,stage,created,refreshes," +
+                        (if (db.version >= 4) "activityAt" else "created") + " FROM jobs",
                     null,
                 ).use { c ->
                     while (c.moveToNext()) {
@@ -468,6 +469,7 @@ class LibraryRecovery(private val g: Graph) {
                                 stage = c.getString(16),
                                 created = c.getLong(17),
                                 refreshes = c.getInt(18),
+                                activityAt = c.getLong(19),
                             )
                     }
                 }

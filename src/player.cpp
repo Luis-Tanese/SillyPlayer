@@ -499,15 +499,28 @@ void Player::load(const QString &path, const QString &audio,
   loadMediaFile(path, audio, headers);
 }
 void Player::loadMediaFile(const QString &path, const QString &audio, const QVariantMap &headers) {
+  const bool remote = path.startsWith("http://", Qt::CaseInsensitive) ||
+                      path.startsWith("https://", Qt::CaseInsensitive);
   if (!videoEnabled) {
-    // keep remote stream readahead tight for bandwidth while letting local files cache completely in RAM
-    const bool remote = path.startsWith("http://", Qt::CaseInsensitive) ||
-                        path.startsWith("https://", Qt::CaseInsensitive);
+    // keep remote stream probe and readahead tight so online audio starts immediately without holding huge RAM
     mpv_set_property_string(m, "cache-secs", remote ? "15" : "300");
+    mpv_set_property_string(m, "demuxer-lavf-probesize", remote ? "65536" : "524288");
+    mpv_set_property_string(m, "demuxer-lavf-analyzeduration", remote ? "1" : "5");
+    mpv_set_property_string(
+        m, "stream-lavf-o",
+        remote ? "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,seekable=1" : "");
   }
+  QString ua;
   QList<QByteArray> h;
-  for (auto i = headers.begin(); i != headers.end(); ++i)
+  for (auto i = headers.begin(); i != headers.end(); ++i) {
+    if (i.key().compare("User-Agent", Qt::CaseInsensitive) == 0) {
+      ua = i.value().toString();
+      continue;
+    }
     h << (i.key() + ": " + i.value().toString()).toUtf8();
+  }
+  const QByteArray uaBytes = ua.toUtf8();
+  mpv_set_property_string(m, "user-agent", uaBytes.isEmpty() ? "SillyPlayer" : uaBytes.constData());
   QVector<mpv_node> headerValues(h.size());
   for (int i = 0; i < h.size(); ++i) {
     headerValues[i].format = MPV_FORMAT_STRING;

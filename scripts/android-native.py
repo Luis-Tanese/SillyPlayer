@@ -49,20 +49,21 @@ if 'SillyPlayer: verify both' not in (ff/'libavformat/tls_openssl.c').read_text(
  subprocess.run(['patch','-p1','--input',str(patch)],cwd=ff,check=True)
 elif '"icy", "tls_verify"' not in (ff/'libavformat/aviobuf.c').read_text():
  source_file=ff/'libavformat/aviobuf.c';source_file.write_text(source_file.read_text().replace('"rw_timeout", "icy", NULL','"rw_timeout", "icy", "tls_verify", "ca_file", NULL'))
+jobs=str(int(os.environ.get('BUILD_JOBS') or max(2, os.cpu_count() or 4)))
 for abi,target,cpu,arch,sslarch in [('arm64-v8a','aarch64-linux-android','armv8-a','aarch64','android-arm64'),('armeabi-v7a','armv7a-linux-androideabi','armv7-a','arm','android-arm')]:
  prefix=base/abi;prefix.mkdir(exist_ok=True);work=base/'build'/abi;work.mkdir(parents=True,exist_ok=True)
  env=dict(os.environ,PATH=str(tools)+':'+os.environ['PATH'],ANDROID_NDK_ROOT=str(ndk),ANDROID_NDK_HOME=str(ndk),CC=str(tools/(target+'26-clang')),CXX=str(tools/(target+'26-clang++')),AR=str(tools/'llvm-ar'),RANLIB=str(tools/'llvm-ranlib'),STRIP=str(tools/'llvm-strip'),CFLAGS='-O2 -fPIC -D_FILE_OFFSET_BITS=64',LDFLAGS='-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384')
  if not (prefix/'lib/libmp3lame.a').exists():
   path=work/'lame';path.mkdir(exist_ok=True)
-  run([lame/'configure','--host='+target,'--prefix='+str(prefix),'--disable-shared','--enable-static','--with-pic','--disable-frontend','--disable-analyzer-hooks','--disable-decoder','--disable-debug'],path,env);run(['make','-j3'],path,env);run(['make','install'],path,env)
+  run([lame/'configure','--host='+target,'--prefix='+str(prefix),'--disable-shared','--enable-static','--with-pic','--disable-frontend','--disable-analyzer-hooks','--disable-decoder','--disable-debug'],path,env);run(['make','-j'+jobs],path,env);run(['make','install'],path,env)
  if not (prefix/'lib/libcrypto.a').exists():
   path=work/'openssl';path.mkdir(exist_ok=True)
-  run(['perl',ssl/'Configure',sslarch,'-D__ANDROID_API__=26','--prefix='+str(prefix),'--libdir=lib','no-shared','no-tests','no-apps','no-docs','no-module','no-engine'],path,env);run(['make','-j3','build_libs'],path,env);run(['make','install_dev'],path,env)
+  run(['perl',ssl/'Configure',sslarch,'-D__ANDROID_API__=26','--prefix='+str(prefix),'--libdir=lib','no-shared','no-tests','no-apps','no-docs','no-module','no-engine'],path,env);run(['make','-j'+jobs,'build_libs'],path,env);run(['make','install_dev'],path,env)
  if not (prefix/'lib/libtag.a').exists():
   path=work/'taglib'
-  run(['cmake','-S',tag,'-B',path,'-G','Ninja','-DCMAKE_TOOLCHAIN_FILE='+str(ndk/'build/cmake/android.toolchain.cmake'),'-DANDROID_ABI='+abi,'-DANDROID_PLATFORM=android-26','-DCMAKE_BUILD_TYPE=Release','-DCMAKE_INSTALL_PREFIX='+str(prefix),'-DBUILD_SHARED_LIBS=OFF','-DBUILD_TESTING=OFF','-DBUILD_EXAMPLES=OFF','-DWITH_ZLIB=OFF','-DCMAKE_POSITION_INDEPENDENT_CODE=ON'],work,env);run(['cmake','--build',path,'--parallel','3'],work,env);run(['cmake','--install',path],work,env)
+  run(['cmake','-S',tag,'-B',path,'-G','Ninja','-DCMAKE_TOOLCHAIN_FILE='+str(ndk/'build/cmake/android.toolchain.cmake'),'-DANDROID_ABI='+abi,'-DANDROID_PLATFORM=android-26','-DCMAKE_BUILD_TYPE=Release','-DCMAKE_INSTALL_PREFIX='+str(prefix),'-DBUILD_SHARED_LIBS=OFF','-DBUILD_TESTING=OFF','-DBUILD_EXAMPLES=OFF','-DWITH_ZLIB=OFF','-DCMAKE_POSITION_INDEPENDENT_CODE=ON'],work,env);run(['cmake','--build',path,'--parallel',jobs],work,env);run(['cmake','--install',path],work,env)
  if not (prefix/'lib/libavformat.a').exists() or not (prefix/'.revision-3').exists():
   path=work/'ffmpeg';path.mkdir(exist_ok=True)
   args=[ff/'configure','--prefix='+str(prefix),'--target-os=android','--arch='+arch,'--cpu='+cpu,'--enable-cross-compile','--cc='+env['CC'],'--cxx='+env['CXX'],'--ar='+env['AR'],'--ranlib='+env['RANLIB'],'--strip='+env['STRIP'],'--sysroot='+str(tools.parent/'sysroot'),'--disable-autodetect','--disable-everything','--disable-programs','--disable-doc','--disable-debug','--disable-shared','--enable-static','--enable-pic','--enable-small','--disable-avdevice','--disable-avfilter','--disable-postproc','--disable-swscale','--enable-avformat','--enable-avcodec','--enable-swresample','--enable-libmp3lame','--enable-openssl','--enable-decoder=mp3,mp3float,aac,aac_fixed,aac_latm,flac,vorbis,opus,alac,pcm_s16le,pcm_s24le,pcm_s32le,pcm_u8,pcm_f32le,pcm_s16be','--enable-parser=mpegaudio,aac,aac_latm,flac,vorbis,opus','--enable-demuxer=mp3,aac,flac,ogg,mov,wav,matroska,hls','--enable-muxer=mp3,ipod,ogg,opus,flac,wav,matroska,adts','--enable-encoder=libmp3lame','--enable-protocol=file,http,https,tcp,tls,crypto','--enable-bsf=aac_adtstoasc','--extra-cflags=-O2 -fPIC -I'+str(prefix/'include'),'--extra-ldflags=-L'+str(prefix/'lib')+' -Wl,-z,max-page-size=16384','--extra-libs=-ldl']
-  run(args,path,env);run(['make','-j3'],path,env);run(['make','install'],path,env);(prefix/'.revision-3').touch()
+  run(args,path,env);run(['make','-j'+jobs],path,env);run(['make','install'],path,env);(prefix/'.revision-3').touch()
  print('Native dependencies ready:',abi,flush=True)

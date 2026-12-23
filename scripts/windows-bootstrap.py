@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Fetch the Windows build SDK locally; none of this SDK is shipped wholesale."""
 from pathlib import Path
-import concurrent.futures, hashlib, json, subprocess, urllib.request, xml.etree.ElementTree as ET
+import argparse, concurrent.futures, hashlib, json, subprocess, urllib.request, xml.etree.ElementTree as ET
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--source-mpv', action='store_true', help='Skip the prebuilt mpv SDK when building mpv from source')
+args = parser.parse_args()
 root=Path(__file__).resolve().parents[1]; sdk=root/'.deps/windows'; downloads=sdk/'downloads';downloads.mkdir(parents=True,exist_ok=True)
 manifest={}
 def fetch(url,name=None):
@@ -30,13 +33,14 @@ if not (qt/'.ready').exists():
  for archive in archives:
   subprocess.run(['7z','x','-y','-o'+str(qt),str(archive)],stdout=subprocess.DEVNULL,check=True)
  (qt/'.ready').touch()
-mpv=fetch('https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261021/mpv-dev-x86_64-20261021-git-e471496c56.7z')
-if not (sdk/'mpv/.ready').exists():
- (sdk/'mpv').mkdir(exist_ok=True)
- subprocess.run(['7z','x','-y','-o'+str(sdk/'mpv'),str(mpv)],stdout=subprocess.DEVNULL,check=True)
- (sdk/'mpv/.ready').touch()
+if not args.source_mpv:
+ mpv=fetch('https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261021/mpv-dev-x86_64-20261021-git-e471496c56.7z')
+ if not (sdk/'mpv/.ready').exists():
+  (sdk/'mpv').mkdir(exist_ok=True)
+  subprocess.run(['7z','x','-y','-o'+str(sdk/'mpv'),str(mpv)],stdout=subprocess.DEVNULL,check=True)
+  (sdk/'mpv/.ready').touch()
 for name,url in {
- 'lame-3.100.tar.gz':'https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz',
+ 'lame-3.100.tar.gz':'https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz',
  'ffmpeg-6.1.5.tar.xz':'https://ffmpeg.org/releases/ffmpeg-6.1.5.tar.xz',
  'libwebp-1.6.0.tar.gz':'https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz',
  'taglib-1.13.1.tar.gz':'https://taglib.org/releases/taglib-1.13.1.tar.gz',

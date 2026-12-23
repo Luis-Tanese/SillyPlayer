@@ -111,11 +111,13 @@ interface LibraryDao {
 
     @Query("DELETE FROM roots WHERE id=:id") suspend fun deleteRoot(id: String)
 
-    @Query("SELECT * FROM jobs ORDER BY created DESC") fun observeJobs(): Flow<List<DownloadJob>>
+    @Query("SELECT * FROM jobs ORDER BY activityAt DESC, rowid DESC") fun observeJobs(): Flow<List<DownloadJob>>
 
     @Query("SELECT * FROM jobs ORDER BY created") suspend fun jobs(): List<DownloadJob>
 
     @Query("SELECT * FROM jobs WHERE id=:id") suspend fun job(id: String): DownloadJob?
+
+    @Query("SELECT COALESCE(MAX(activityAt), 0) FROM jobs") suspend fun latestJobActivity(): Long
 
     @Upsert suspend fun putJob(job: DownloadJob)
 
@@ -300,7 +302,7 @@ interface LibraryDao {
             SyncConflict::class,
             RestoreId::class,
         ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 abstract class LibraryDatabase : RoomDatabase() {
@@ -319,6 +321,15 @@ abstract class LibraryDatabase : RoomDatabase() {
             object : Migration(2, 3) {
                 override fun migrate(db: SupportSQLiteDatabase) {
                     for (sql in MIGRATION_2_3_STATEMENTS) db.execSQL(sql)
+                }
+            }
+
+        val MIGRATION_3_4 =
+            object : Migration(3, 4) {
+                override fun migrate(db: SupportSQLiteDatabase) {
+                    db.execSQL("ALTER TABLE jobs ADD COLUMN activityAt INTEGER NOT NULL DEFAULT 0")
+                    db.execSQL("UPDATE jobs SET activityAt = created")
+                    db.execSQL("CREATE INDEX index_jobs_activityAt ON jobs(activityAt)")
                 }
             }
 

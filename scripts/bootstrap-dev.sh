@@ -21,4 +21,5 @@ for p in [p for pattern in ('libQt6*', 'libX11.so*', 'libarchive.so*') for p in 
         if dest.is_symlink(): dest.unlink()
         dest.symlink_to(p)
 PY
+bash scripts/ensure-fast-tools.sh
 printf 'Local SDK ready. Run ./scripts/build.sh\n'

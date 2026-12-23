@@ -40,12 +40,13 @@ suspend fun transferAudio(
     headers: Map<String, String>,
     file: File,
     youtube: Boolean,
+    knownLength: Long = -1L,
     progress: suspend (Long, Long) -> Unit,
 ) {
     check(!file.exists() || file.isFile) { "The download destination is not a file" }
     val probeBytes = 256L * 1024L
     val sliceBytes = 512L * 1024L
-    val parallelWorkers = if (youtube) 4 else 3
+    val parallelWorkers = if (youtube) 6 else 4
     val validator = File(file.parentFile, file.name + ".etag")
     val source = File(file.parentFile, file.name + ".source")
     val fingerprint = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
@@ -80,9 +81,9 @@ suspend fun transferAudio(
     }
 
     try {
-        // fast 256 KiB probe discovers total size and range support while ticking progress immediately
+        // skip the serial probe round-trip when innertube already supplied the exact youtube byte length
         val existingLen = file.takeIf { it.isFile }?.length() ?: 0L
-        var probeTotal = -1L
+        var probeTotal = if (youtube && knownLength > 0L) knownLength else -1L
         var probeEnd = -1L
         var probeTag: String? = null
         var rangeRejected = false
@@ -91,7 +92,7 @@ suspend fun transferAudio(
         val initialStart = if (!youtube && existingLen > 0L && savedValidator() != null) existingLen else 0L
         if (initialStart == 0L) reset()
 
-        retrySyncNetwork {
+        if (probeTotal <= 0L) retrySyncNetwork {
             currentCoroutineContext().ensureActive()
             val req =
                 if (initialStart > 0L) buildRequest("bytes=$initialStart-", savedValidator())
@@ -222,7 +223,7 @@ suspend fun transferAudio(
             slices += ByteSlice(cursor, end)
             cursor = end + 1
         }
-        val totalDone = AtomicLong(probeEnd + 1)
+        val totalDone = AtomicLong((probeEnd + 1).coerceAtLeast(0L))
         val nextSlice = AtomicInteger(0)
         val writeLock = Any()
         val raf = audioStorage { RandomAccessFile(file, "rw").apply { setLength(probeTotal) } }

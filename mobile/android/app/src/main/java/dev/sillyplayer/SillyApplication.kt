@@ -34,26 +34,27 @@ class SillyApplication : Application(), SingletonImageLoader.Factory {
 }
 
 class Graph(val context: Context) {
+    internal val errorLog = ErrorLog(File(context.noBackupFilesDir, "errors.log"), BuildConfig.VERSION_NAME)
     val fileGate = kotlinx.coroutines.sync.Mutex()
     val resetting = MutableStateFlow(false)
     val foreground = MutableStateFlow(false)
     val syncGate = kotlinx.coroutines.sync.Mutex()
     val downloadMutex = kotlinx.coroutines.sync.Mutex()
-    val downloadSlots = kotlinx.coroutines.sync.Semaphore(3)
+    val downloadSlots = kotlinx.coroutines.sync.Semaphore(4)
 
     suspend fun <T> withExclusiveDownloads(block: suspend () -> T): T =
         downloadMutex.withLock {
-            repeat(3) { downloadSlots.acquire() }
+            repeat(4) { downloadSlots.acquire() }
             try {
                 block()
             } finally {
-                repeat(3) { downloadSlots.release() }
+                repeat(4) { downloadSlots.release() }
             }
         }
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val db =
         Room.databaseBuilder(context, LibraryDatabase::class.java, "library.sqlite3")
-            .addMigrations(LibraryDatabase.MIGRATION_1_2, LibraryDatabase.MIGRATION_2_3)
+            .addMigrations(LibraryDatabase.MIGRATION_1_2, LibraryDatabase.MIGRATION_2_3, LibraryDatabase.MIGRATION_3_4)
             .build()
     val dao = db.dao()
     val prefs = PreferenceStore(context, scope)
@@ -76,6 +77,8 @@ class Graph(val context: Context) {
         library.observeRecovery()
         // keep cold-start disk I/O and one-time legacy WorkManager cleanup off the main thread
         scope.launch {
+            errorLog.clean()
+            runCatching { LogCleanupWorker.schedule(context) }.onFailure { errorLog.record("log schedule", it) }
             val savedError =
                 runCatching { File(context.filesDir, "last-playback-error.txt").readText().take(16000) }
                     .getOrDefault("")
@@ -130,6 +133,8 @@ class Graph(val context: Context) {
             if (resetting.value) return@launch
             runCatching { block() }
                 .onFailure {
+                    if (it is CancellationException) throw it
+                    errorLog.record("app", it)
                     message.value = it.message ?: "Operation failed"
                     android.util.Log.e("SillyPlayer", it.message, it)
                 }

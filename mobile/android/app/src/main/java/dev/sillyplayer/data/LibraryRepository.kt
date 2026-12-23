@@ -315,6 +315,7 @@ class LibraryRepository(private val g: Graph) {
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: Exception) {
+                                    g.errorLog.record("index track", e)
                                     errors += "$name: ${e.message}"
                                 }
                                 ++count
@@ -350,6 +351,7 @@ class LibraryRepository(private val g: Graph) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    g.errorLog.record("scan folder", e)
                     errors += "${root.name}: ${e.message}"
                     unavailable()
                 }
@@ -1148,7 +1150,15 @@ class LibraryRepository(private val g: Graph) {
         folder: String = g.prefs.state.value.musicDir,
     ): DocumentFile {
         val root = requireMusicFolder(folder)
-        val clean = safeName(name)
+        // preserve file extension if a long song title gets trimmed down to 150 chars
+        val rawDot = name.lastIndexOf('.')
+        val rawExt = if (rawDot in 1 until name.length - 1) name.substring(rawDot + 1) else ""
+        val cleanExt = rawExt.replace(Regex("[^A-Za-z0-9]"), "").take(8).lowercase()
+        val clean =
+            if (cleanExt.isNotEmpty()) {
+                val base = safeName(name.substring(0, rawDot)).take(150 - cleanExt.length - 1).trimEnd('.', ' ').ifBlank { "Audio" }
+                "$base.$cleanExt"
+            } else safeName(name)
         // match mime to extension so Android SAF doesn't append a duplicate extension on createFile
         val ext = clean.substringAfterLast('.', "").lowercase()
         val resolvedMime =
