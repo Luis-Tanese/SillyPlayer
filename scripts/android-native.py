@@ -22,7 +22,8 @@ PINNED={'lame-3.100': 'ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e17
 def source(name,url):
  target=base/'sources'/name
  if target.exists():return target
- file=downloads/(name+'.tar.gz');file.parent.mkdir(parents=True,exist_ok=True)
+ ext='.tar.xz' if url.endswith('.tar.xz') else '.tar.gz'
+ file=downloads/(name+ext);file.parent.mkdir(parents=True,exist_ok=True)
  if not file.exists():
   print('Downloading',name,flush=True)
   with urllib.request.urlopen(url,timeout=120) as response,file.with_suffix('.part').open('wb') as output:shutil.copyfileobj(response,output,1024*1024)

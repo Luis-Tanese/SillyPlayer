@@ -1,4 +1,5 @@
 #pragma once
+#include <QElapsedTimer>
 #include <QHash>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
@@ -32,6 +33,7 @@ public:
   void warmUp();
   void invalidateVisitor(const QString &expected = {});
   void setEndpoints(const QString &visitorUrl, const QString &playerUrl);
+  void setTimeouts(int visitorMs, int playerMs, int probeMs, int totalBudgetMs);
   quint64 extract(const QString &videoId, Callback callback);
   void cancel(quint64 token);
   void shutdown();
@@ -44,11 +46,14 @@ private:
     QVariantMap pendingDetails;
     QString visitorUsed;
     QSet<QString> rejectedVisitors;
+    QElapsedTimer started;
     int attempts = 0;
   };
 
   QNetworkAccessManager *ensureNetwork();
-  void fetchVisitor();
+  int remainingBudgetMs(const Request &req) const;
+  void clearConnectionsOnTimeout(QNetworkReply *reply);
+  void fetchVisitor(int timeoutMs = -1);
   void startPlayerRequest(quint64 token);
   void startProbeRequest(quint64 token);
   void retryWithFreshVisitor(quint64 token, const QString &failedVisitor);
@@ -58,6 +63,10 @@ private:
   QNetworkReply *visitorReply = nullptr;
   QString visitorEndpoint;
   QString playerEndpoint;
+  int visitorTimeoutMs = 4000;
+  int playerTimeoutMs = 6000;
+  int probeTimeoutMs = 4000;
+  int totalBudgetMs = 12000;
   QString cachedVisitor;
   qint64 visitorFetchedAt = 0;
   quint64 nextToken = 0;

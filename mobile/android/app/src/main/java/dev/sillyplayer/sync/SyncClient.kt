@@ -202,7 +202,7 @@ class SyncClient(private val g: Graph) {
                     CipherSuite.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
                 ).build()))
             .dispatcher(dispatcher)
-            .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
+            .connectionPool(ConnectionPool(12, 35, TimeUnit.SECONDS))
             .sslSocketFactory(ssl.socketFactory, trust)
             .hostnameVerifier { _, session ->
                 val certificate = session.peerCertificates.firstOrNull() as? X509Certificate
@@ -258,11 +258,16 @@ class SyncClient(private val g: Graph) {
                 Request.Builder().url("https://$host/sync/v1/pair")
                     .post(body.toString().toRequestBody("application/json".toMediaType())).build(),
             ) { syncJson(it) }
+            // preserve a saved wifi host when re-pairing over adb loopback
+            val savedHost =
+                if (host.startsWith("127.0.0.1:") && previous != null && !previous.host.startsWith("127.0.0.1:"))
+                    previous.host
+                else host
             val peer =
                 Peer(
                     response.getValue("deviceId").jsonPrimitive.content,
                     response.getValue("name").jsonPrimitive.content,
-                    host,
+                    savedHost,
                     fingerprint,
                     protect(response.getValue("credential").jsonPrimitive.content),
                     allMedia = previous?.allMedia ?: false,
@@ -414,7 +419,7 @@ class SyncClient(private val g: Graph) {
         }
     }
 
-    private suspend fun seedSelected(peer: Peer, selection: Set<String>) {
+    private suspend fun seedSelected(peer: Peer, selection: Set<String>, pruneOutbox: Boolean = true) {
         val rawSelected = JsonArray(selection.map { JsonPrimitive(it) }).toString()
         val scope = parseSelectedScope(rawSelected)
         val localCollections = g.dao.collections().filter { it.id in scope.collectionIds }
@@ -436,16 +441,35 @@ class SyncClient(private val g: Graph) {
         }
         val allowedMemberIds = localMembers.map { it.id }.toSet()
         g.db.withTransaction {
-            // drop stale outbox rows outside the selected scope so unselected phone songs are never pushed
-            for (row in g.dao.outbox(peer.id)) {
-                val keep =
-                    when (row.entity) {
-                        "tracks", "likes", "lyrics" -> row.key in trackIds
-                        "collections", "orders" -> row.key in scope.collectionIds
-                        "members" -> row.key in allowedMemberIds
-                        else -> false
-                    }
-                if (!keep) g.dao.deleteOutbox(row.opId)
+            if (pruneOutbox) {
+                // drop stale outbox rows outside the selected scope while keeping member tombstones and in-scope listening rows
+                for (row in g.dao.outbox(peer.id)) {
+                    val keep =
+                        when (row.entity) {
+                            "tracks", "likes", "lyrics" -> row.key in trackIds
+                            "collections", "orders" -> row.key in scope.collectionIds
+                            "members" -> row.key in allowedMemberIds || row.payload == null
+                            "counters" -> {
+                                val obj = row.payload?.let {
+                                    runCatching { JsonCodec.parseToJsonElement(it) as? JsonObject }.getOrNull()
+                                }
+                                val component = obj?.get("component")?.jsonPrimitive?.contentOrNull
+                                val track = obj?.get("track")?.jsonPrimitive?.contentOrNull
+                                component == "" || (component == null && row.key.endsWith(":")) ||
+                                    (track != null && track in trackIds) ||
+                                    (track == null && row.key.substringAfter(':', "") in trackIds)
+                            }
+                            "plays" -> {
+                                val obj = row.payload?.let {
+                                    runCatching { JsonCodec.parseToJsonElement(it) as? JsonObject }.getOrNull()
+                                }
+                                val track = obj?.get("track")?.jsonPrimitive?.contentOrNull
+                                track != null && track in trackIds
+                            }
+                            else -> false
+                        }
+                    if (!keep) g.dao.deleteOutbox(row.opId)
+                }
             }
             for ((id, payload) in trackPayloads)
                 if (g.dao.replica(peer.id, "tracks", id) == null && g.dao.pending(peer.id, "tracks", id) == null)
@@ -536,7 +560,7 @@ class SyncClient(private val g: Graph) {
                     selected = JsonArray(selection.map { JsonPrimitive(it) }).toString(),
                 )
         g.dao.putPeer(updated)
-        if (all) seed(updated) else seedSelected(updated, selection)
+        if (all) seed(updated) else seedSelected(updated, selection, pruneOutbox = true)
     }
 
     fun start(peer: Peer) {
@@ -568,7 +592,9 @@ class SyncClient(private val g: Graph) {
         }
         val remainingPeers = g.dao.peers()
         if (remainingPeers.none { it.fingerprint == peer.fingerprint }) {
-            clients.remove(peer.fingerprint)?.connectionPool?.evictAll()
+            clients.remove(peer.fingerprint)?.let { client ->
+                withContext(Dispatchers.IO) { client.connectionPool.evictAll() }
+            }
         }
     }
 
@@ -649,7 +675,7 @@ class SyncClient(private val g: Graph) {
     ): Pair<Peer, String> {
         val usbHost = usbLoopbackHost(peer.host)
         val alreadyUsb = peer.host == usbHost
-        val usbCaps = probeCaps(peer.copy(host = usbHost), http, if (alreadyUsb) 900L else 350L)
+        val usbCaps = probeCaps(peer.copy(host = usbHost), http, if (alreadyUsb) 1200L else 500L)
         if (usbCaps != null) {
             peerCaps[peer.id] = usbCaps
             return peer.copy(host = usbHost) to "USB"
@@ -784,8 +810,8 @@ class SyncClient(private val g: Graph) {
             var usedScopedPull = false
             if (selective) {
                 val scope = parseSelectedScope(peer.selected)
-                // ensure local phone items in the selection are seeded into outbox before pushing
-                seedSelected(peer, scope.trackIds.map { "track:$it" }.toSet() + scope.collectionIds.map { "collection:$it" })
+                // ensure local phone items in the selection are seeded into outbox without wiping pending tombstones or history
+                seedSelected(peer, scope.trackIds.map { "track:$it" }.toSet() + scope.collectionIds.map { "collection:$it" }, pruneOutbox = false)
                 usedScopedPull = scopedReceiveChanges(peer, http, scope, reportProgress = true)
                 if (!usedScopedPull) {
                     cursor = receiveChanges(peer, http, cursor, reportProgress = true)
@@ -810,19 +836,24 @@ class SyncClient(private val g: Graph) {
                     progress = if (totalToSend > 0) (sentOutbox.toFloat() / totalToSend).coerceIn(0f, 1f) else -1f,
                 )
                 val response = exchange(peer, http, "POST", "/changes", batch.body)
+                val results = response["results"] as? JsonArray
+                    ?: error("Desktop returned no sync results; pending changes are kept")
+                val hasError = results.any { it.jsonObject["status"]?.jsonPrimitive?.contentOrNull == "error" }
                 val aliases = response["aliases"]?.jsonArray ?: JsonArray(emptyList())
+                val alreadyRemapped = mutableSetOf<Triple<String, String, String>>()
                 for (v in aliases) {
                     val a = v.jsonObject
-                    remap(
+                    val triple = Triple(
                         a.getValue("entity").jsonPrimitive.content,
                         a.getValue("remote").jsonPrimitive.content,
                         a.getValue("canonical").jsonPrimitive.content,
                     )
+                    if (alreadyRemapped.add(triple)) {
+                        remap(triple.first, triple.second, triple.third, peerId = peer.id, cleanupOutbox = !hasError)
+                    }
                 }
                 // refresh peer in case remap updated its selection while keeping the active USB sessionHost intact
                 peer = (g.dao.peers().firstOrNull { it.id == peer.id } ?: peer).copy(host = sessionHost)
-                val results = response["results"] as? JsonArray
-                    ?: error("Desktop returned no sync results; pending changes are kept")
                 val pendingById = pending.associateBy { it.opId }
                 require(results.isNotEmpty()) { "Desktop acknowledged no changes; pending changes are kept" }
                 val acknowledged = mutableSetOf<String>()
@@ -837,7 +868,8 @@ class SyncClient(private val g: Graph) {
                         val sent = pendingById[op] ?: error("Desktop acknowledged an unknown change")
                         val canonical = r["key"]?.jsonPrimitive?.content
                         if (canonical != null && canonical != sent.key && sent.entity in listOf("tracks", "collections")) {
-                            remapsAfter += Triple(sent.entity, sent.key, canonical)
+                            val triple = Triple(sent.entity, sent.key, canonical)
+                            if (triple !in alreadyRemapped) remapsAfter += triple
                         }
                         when (r.getValue("status").jsonPrimitive.content) {
                             "error" ->
@@ -875,7 +907,9 @@ class SyncClient(private val g: Graph) {
                     }
                 }
                 for ((entity, remoteKey, canonKey) in remapsAfter) {
-                    remap(entity, remoteKey, canonKey)
+                    if (alreadyRemapped.add(Triple(entity, remoteKey, canonKey))) {
+                        remap(entity, remoteKey, canonKey, peerId = peer.id, cleanupOutbox = true)
+                    }
                 }
                 if (remapsAfter.isNotEmpty()) {
                     peer = (g.dao.peers().firstOrNull { it.id == peer.id } ?: peer).copy(host = sessionHost)
@@ -1148,7 +1182,7 @@ class SyncClient(private val g: Graph) {
             }
             flushTrackWrites(force = true)
 
-            val pendingCollectionWrites = java.util.Collections.synchronizedList(mutableListOf<dev.sillyplayer.data.Collection>())
+            val pendingCollectionWrites = ConcurrentHashMap<String, Pair<String, String>>()
             coroutineScope {
                 selectedCollections.map { c ->
                     async(Dispatchers.IO) {
@@ -1163,7 +1197,7 @@ class SyncClient(private val g: Graph) {
                                         else -> null
                                     }
                                 if (localArt != null) {
-                                    if (c.art.isBlank()) pendingCollectionWrites += c.copy(art = localArt)
+                                    if (localArt != c.art) pendingCollectionWrites[c.id] = c.artHash to localArt
                                     if ((missingOnDesktop == null || c.artHash in missingOnDesktop) && uploadedHashes.add(c.artHash)) {
                                         val skipHead = missingOnDesktop != null && c.artHash in missingOnDesktop
                                         hashLock(c.artHash).withLock {
@@ -1181,7 +1215,8 @@ class SyncClient(private val g: Graph) {
                                                 published
                                             }
                                         }
-                                    pendingCollectionWrites += c.copy(art = target.toURI().toString())
+                                    val targetUri = target.toURI().toString()
+                                    if (targetUri != c.art) pendingCollectionWrites[c.id] = c.artHash to targetUri
                                 }
                                 val doneCount = completed.incrementAndGet()
                                 publishMediaProgress("Syncing artwork $doneCount/$totalMedia: ${c.name}", force = doneCount == totalMedia)
@@ -1199,7 +1234,13 @@ class SyncClient(private val g: Graph) {
             }
             if (pendingCollectionWrites.isNotEmpty()) {
                 g.db.withTransaction {
-                    for (c in pendingCollectionWrites) g.dao.putCollection(c)
+                    for ((id, entry) in pendingCollectionWrites) {
+                        val (expectedArtHash, art) = entry
+                        val current = g.dao.collection(id) ?: continue
+                        if (current.artHash == expectedArtHash && art != current.art) {
+                            g.dao.putCollection(current.copy(art = art))
+                        }
+                    }
                 }
             }
             if (missingAudio.get() > 0)
@@ -1280,6 +1321,7 @@ class SyncClient(private val g: Graph) {
         val removals = mutableSetOf<String>()
         val returnedCollections = mutableSetOf<String>()
         val returnedMembersByCollection = mutableMapOf<String, MutableSet<String>>()
+        val newlyCreatedTracks = mutableSetOf<String>()
         try {
             var received = 0
             val total = pageChanges.size
@@ -1289,7 +1331,9 @@ class SyncClient(private val g: Graph) {
                     val row = value.jsonObject
                     val key = row.getValue("key").jsonPrimitive.content
                     row.getValue("entity").jsonPrimitive.content == "tracks" &&
-                        ("tracks" to key) !in acceptedChanges && g.dao.track(key) != null
+                        ("tracks" to key) !in acceptedChanges &&
+                        key !in newlyCreatedTracks &&
+                        g.dao.track(key) != null
                 }
                 val chunkUpdates = mutableMapOf<String, Track>()
                 val chunkRemovals = mutableSetOf<String>()
@@ -1299,6 +1343,9 @@ class SyncClient(private val g: Graph) {
                         val entity = row.getValue("entity").jsonPrimitive.content
                         val key = row.getValue("key").jsonPrimitive.content
                         val payload = row["payload"]
+                        if (entity == "tracks" && key !in newlyCreatedTracks && g.dao.track(key) == null) {
+                            newlyCreatedTracks += key
+                        }
                         if (entity == "collections" && payload != null && payload != JsonNull) {
                             returnedCollections += key
                         } else if (entity == "members" && payload is JsonObject) {
@@ -1307,13 +1354,16 @@ class SyncClient(private val g: Graph) {
                                 returnedMembersByCollection.getOrPut(col) { mutableSetOf() }.add(key)
                             }
                         }
+                        val shouldReview =
+                            (entity to key) !in acceptedChanges &&
+                                !(entity == "tracks" && key in newlyCreatedTracks)
                         apply(
                             peer,
                             entity,
                             key,
                             payload,
                             row.getValue("revision").jsonPrimitive.long,
-                            reviewDesktop = (entity to key) !in acceptedChanges,
+                            reviewDesktop = shouldReview,
                             updates = if (batched) chunkUpdates else updates,
                             removals = if (batched) chunkRemovals else removals,
                             deferReview = batched,
@@ -1422,7 +1472,26 @@ class SyncClient(private val g: Graph) {
                         g.dao.track(key)?.let {
                             g.dao.putTrack(it.removedFromLibrary())
                         }
-                    "collections" -> g.dao.deleteCollection(key)
+                    "collections" -> {
+                        for (m in g.dao.members(key)) g.dao.deleteMember(m.id)
+                        g.dao.deleteCollection(key)
+                        if (pending?.payload == null && g.dao.pending("", "collections", key)?.payload == null) {
+                            val currentPeer = g.dao.peers().firstOrNull { it.id == peer.id }
+                            if (currentPeer != null) {
+                                val entries =
+                                    runCatching {
+                                        JsonCodec.parseToJsonElement(currentPeer.selected).jsonArray
+                                            .mapNotNull { it.jsonPrimitive.contentOrNull }
+                                    }.getOrNull()
+                                val target = "collection:$key"
+                                if (entries != null && target in entries) {
+                                    val updated =
+                                        JsonArray(entries.filter { it != target }.map { JsonPrimitive(it) }).toString()
+                                    g.dao.putPeer(currentPeer.copy(selected = updated))
+                                }
+                            }
+                        }
+                    }
                     "members" -> g.dao.deleteMember(key)
                     "likes" -> g.dao.deleteLike(key)
                     "lyrics" -> g.dao.deleteLyrics(key)
@@ -1557,14 +1626,22 @@ class SyncClient(private val g: Graph) {
         } else if (entity == "tracks") removals?.remove(key)
     }
 
-    private suspend fun remap(entity: String, remote: String, canonical: String) {
+    private suspend fun remap(
+        entity: String,
+        remote: String,
+        canonical: String,
+        peerId: String? = null,
+        cleanupOutbox: Boolean = true,
+    ) {
         if (remote == canonical) return
         var remappedTrack: Track? = null
         var remappedCollection = false
+        var lyricsChanged = false
         g.db.withTransaction {
             if (entity == "tracks") {
                 val old = g.dao.track(remote)
-                if (old != null) {
+                val alreadyTombstoned = old != null && old.deleted && old.mergedInto == canonical
+                if (old != null && !alreadyTombstoned) {
                     val existing = g.dao.track(canonical)
                     val merged =
                         old.copy(
@@ -1583,6 +1660,54 @@ class SyncClient(private val g: Graph) {
                     for (c in g.dao.countersForTrack(remote)) g.dao.putCounter(c.copy(track = canonical))
                     for (play in g.dao.playsForTrack(remote)) g.dao.putPlay(play.copy(track = canonical))
                     remappedTrack = g.dao.track(canonical) ?: merged
+                }
+                g.dao.lyrics(remote)?.let { oldLyrics ->
+                    val existingLyrics = g.dao.lyrics(canonical)
+                    val keepExisting =
+                        existingLyrics != null &&
+                            ((existingLyrics.picked && !oldLyrics.picked) ||
+                                (existingLyrics.picked == oldLyrics.picked && existingLyrics.updatedAt >= oldLyrics.updatedAt))
+                    if (!keepExisting) {
+                        g.dao.putLyrics(oldLyrics.copy(track = canonical))
+                        lyricsChanged = true
+                    }
+                    g.dao.deleteLyrics(remote)
+                }
+                g.dao.trash().firstOrNull { it.track == remote }?.let { oldTrash ->
+                    g.dao.deleteTrash(remote)
+                    if (g.dao.trash().none { it.track == canonical }) {
+                        g.dao.putTrash(oldTrash.copy(track = canonical))
+                    }
+                }
+                if (peerId != null) {
+                    val db = g.db.openHelper.writableDatabase
+                    db.execSQL(
+                        "DELETE FROM replicas WHERE peer=? AND entity IN ('tracks','likes','lyrics') AND `key`=?",
+                        arrayOf<Any>(peerId, remote),
+                    )
+                    db.execSQL(
+                        "DELETE FROM conflicts WHERE peer=? AND entity IN ('tracks','likes','lyrics') AND `key`=?",
+                        arrayOf<Any>(peerId, remote),
+                    )
+                    if (cleanupOutbox) {
+                        db.execSQL(
+                            "DELETE FROM outbox WHERE (peer=? OR peer='') AND entity='tracks' AND `key`=?",
+                            arrayOf<Any>(peerId, remote),
+                        )
+                        for (childEntity in listOf("likes", "lyrics")) {
+                            if (g.dao.pending(peerId, childEntity, canonical) != null) {
+                                db.execSQL(
+                                    "DELETE FROM outbox WHERE (peer=? OR peer='') AND entity=? AND `key`=?",
+                                    arrayOf<Any>(peerId, childEntity, remote),
+                                )
+                            } else {
+                                db.execSQL(
+                                    "UPDATE outbox SET `key`=? WHERE (peer=? OR peer='') AND entity=? AND `key`=?",
+                                    arrayOf<Any>(canonical, peerId, childEntity, remote),
+                                )
+                            }
+                        }
+                    }
                 }
             } else if (entity == "members") {
                 g.dao.member(remote)?.let { old ->
@@ -1606,12 +1731,19 @@ class SyncClient(private val g: Graph) {
                 }
             }
         }
+        if (lyricsChanged && g.lyrics.state.value.trackId == canonical) {
+            g.lyrics.reloadCurrent()
+        }
         // update PlaybackEngine and DataStore outside the SQLite write transaction
         remappedTrack?.let { merged ->
             withContext(Dispatchers.Main) {
                 g.engine.value?.remapTracks(mapOf(remote to merged))
             }
             g.prefs.update {
+                val remappedExcluded =
+                    if (remote in it.excludedShuffleTracks)
+                        it.excludedShuffleTracks.map { id -> if (id == remote) canonical else id }.distinct()
+                    else it.excludedShuffleTracks
                 it.copy(
                     queue =
                         it.queue.copy(
@@ -1624,7 +1756,8 @@ class SyncClient(private val g: Graph) {
                                         )
                                     else e
                                 }
-                        )
+                        ),
+                    excludedShuffleTracks = remappedExcluded,
                 )
             }
         }
@@ -1659,6 +1792,18 @@ class SyncClient(private val g: Graph) {
                     buildJsonObject {
                         put("eqPresets", JsonCodec.encodeToJsonElement(snap.eqPresets))
                         put("eqState", JsonCodec.encodeToJsonElement(localState))
+                        if (snap.syncShuffleBlacklist) {
+                            put(
+                                "shuffleBlacklist",
+                                JsonCodec.encodeToJsonElement(
+                                    ShuffleBlacklistSync(
+                                        tracks = snap.excludedShuffleTracks,
+                                        artists = snap.excludedShuffleArtists,
+                                        updatedAt = snap.shuffleBlacklistUpdatedAt,
+                                    )
+                                ),
+                            )
+                        }
                     },
                 )
             } catch (error: SyncHttpException) {
@@ -1674,6 +1819,10 @@ class SyncClient(private val g: Graph) {
             response["eqState"]?.let { elem ->
                 runCatching { JsonCodec.decodeFromJsonElement<EqStateSync>(elem) }.getOrNull()
             }
+        val remoteBlacklist =
+            response["shuffleBlacklist"]?.let { elem ->
+                runCatching { JsonCodec.decodeFromJsonElement<ShuffleBlacklistSync>(elem) }.getOrNull()
+            }
         g.prefs.update { prefs ->
             val merged = mergeEqPresets(prefs.eqPresets, remote)
             val currentState =
@@ -1684,13 +1833,26 @@ class SyncClient(private val g: Graph) {
                     updatedAt = prefs.eqStateUpdatedAt,
                 )
             val mergedState = mergeEqState(currentState, remoteState, merged)
-            if (merged == prefs.eqPresets && mergedState == currentState) prefs
+            val currentBlacklist =
+                ShuffleBlacklistSync(
+                    tracks = prefs.excludedShuffleTracks,
+                    artists = prefs.excludedShuffleArtists,
+                    updatedAt = prefs.shuffleBlacklistUpdatedAt,
+                )
+            val mergedBlacklist =
+                if (prefs.syncShuffleBlacklist && remoteBlacklist != null)
+                    mergeShuffleBlacklist(currentBlacklist, remoteBlacklist, preferRemoteOnTie = true)
+                else currentBlacklist
+            if (merged == prefs.eqPresets && mergedState == currentState && mergedBlacklist == currentBlacklist) prefs
             else prefs.copy(
                 eqPresets = merged,
                 eqEnabled = mergedState.enabled,
                 eqPreset = mergedState.preset,
                 eq = mergedState.gains,
                 eqStateUpdatedAt = mergedState.updatedAt,
+                excludedShuffleTracks = mergedBlacklist.tracks,
+                excludedShuffleArtists = mergedBlacklist.artists,
+                shuffleBlacklistUpdatedAt = mergedBlacklist.updatedAt,
             )
         }
     }
@@ -1759,6 +1921,8 @@ class SyncClient(private val g: Graph) {
         var offset = 0L
         var sent = 0L
         var conflictResets = 0
+        var resetStage = false
+        var restartedForShortSource = false
         var stream = g.input(uri)
         var position = 0L
         var data = ByteArray(256 * 1024)
@@ -1770,12 +1934,27 @@ class SyncClient(private val g: Graph) {
                     stream = g.input(uri)
                     position = 0
                 }
-                while (position < offset) {
-                    val skipped = stream.skip(offset - position)
-                    if (skipped > 0) position += skipped
-                    else {
-                        require(stream.read() != -1) { "Source ended before resume position" }
-                        position++
+                if (position < offset) {
+                    var sourceEnded = false
+                    while (position < offset) {
+                        val skipped = stream.skip(offset - position)
+                        if (skipped > 0) position += skipped
+                        else {
+                            if (stream.read() == -1) {
+                                sourceEnded = true
+                                break
+                            }
+                            position++
+                        }
+                    }
+                    if (sourceEnded) {
+                        // handle oversized desktop stage when caller did not know expectedSize (like art)
+                        require(!restartedForShortSource) { "Source ended before resume position" }
+                        restartedForShortSource = true
+                        require(++conflictResets <= 5) { "Upload resume conflicted repeatedly; tap Sync to retry" }
+                        offset = 0L
+                        resetStage = true
+                        continue
                     }
                 }
                 val chunkLimit = (pacer?.uploadChunkBytes() ?: (1024 * 1024)).coerceIn(64 * 1024, 4 * 1024 * 1024)
@@ -1795,6 +1974,7 @@ class SyncClient(private val g: Graph) {
                         .put(data.toRequestBody("application/octet-stream".toMediaType(), 0, n))
                         .header("X-Offset", offset.toString())
                         .header("X-Complete", if (complete) "1" else "0")
+                        .apply { if (offset == 0L && resetStage) header("X-Reset", "1") }
                         .build()
                 var retryingCompletion = false
                 val chunkStartNs = System.nanoTime()
@@ -1825,10 +2005,19 @@ class SyncClient(private val g: Graph) {
                 val (body, accepted) = result
                 if (!accepted) {
                     require(++conflictResets <= 5) { "Upload resume conflicted repeatedly; tap Sync to retry" }
-                    offset = body.getValue("offset").jsonPrimitive.long
-                    require(offset >= 0) { "Invalid resume position" }
+                    val serverOffset = body.getValue("offset").jsonPrimitive.long
+                    require(serverOffset >= 0) { "Invalid resume position" }
+                    if (expectedSize > 0L && serverOffset > expectedSize) {
+                        // ask desktop to truncate the oversized stage and restart cleanly from byte 0
+                        offset = 0L
+                        resetStage = true
+                    } else {
+                        offset = serverOffset
+                        resetStage = false
+                    }
                 } else {
                     conflictResets = 0
+                    resetStage = false
                     val next = body["offset"]?.jsonPrimitive?.long ?: offset + n
                     require(next == offset + n) { "Desktop returned an invalid upload offset" }
                     pacer?.recordTransfer(n.toLong(), (System.nanoTime() - chunkStartNs).coerceAtLeast(1L))
@@ -1888,6 +2077,7 @@ class SyncClient(private val g: Graph) {
     ): Long {
         var cursor = initial
         var received = 0
+        val newlyCreatedTracks = mutableSetOf<String>()
         do {
             val response = exchange(peer, http, "GET", "/changes?cursor=$cursor")
             val latest = response["latest"]?.jsonPrimitive?.longOrNull ?: -1L
@@ -1902,7 +2092,9 @@ class SyncClient(private val g: Graph) {
                         val row = value.jsonObject
                         val key = row.getValue("key").jsonPrimitive.content
                         row.getValue("entity").jsonPrimitive.content == "tracks" &&
-                            ("tracks" to key) !in acceptedChanges && g.dao.track(key) != null
+                            ("tracks" to key) !in acceptedChanges &&
+                            key !in newlyCreatedTracks &&
+                            g.dao.track(key) != null
                     }
                     val chunkUpdates = mutableMapOf<String, Track>()
                     val chunkRemovals = mutableSetOf<String>()
@@ -1911,8 +2103,14 @@ class SyncClient(private val g: Graph) {
                             val row = value.jsonObject
                             val entity = row.getValue("entity").jsonPrimitive.content
                             val key = row.getValue("key").jsonPrimitive.content
+                            if (entity == "tracks" && key !in newlyCreatedTracks && g.dao.track(key) == null) {
+                                newlyCreatedTracks += key
+                            }
+                            val shouldReview =
+                                (entity to key) !in acceptedChanges &&
+                                    !(entity == "tracks" && key in newlyCreatedTracks)
                             apply(peer, entity, key, row["payload"], row.getValue("revision").jsonPrimitive.long,
-                                reviewDesktop = (entity to key) !in acceptedChanges,
+                                reviewDesktop = shouldReview,
                                 updates = if (batched) chunkUpdates else updates,
                                 removals = if (batched) chunkRemovals else removals,
                                 deferReview = batched)

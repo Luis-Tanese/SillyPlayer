@@ -79,15 +79,21 @@ AppDialog {
         RowLayout {
             Layout.fillWidth: true
             AppField {
+                id: volumeInput
                 objectName: "songVolumeInput"
-                text: Math.round(level.value).toString()
                 validator: IntValidator { bottom: 0; top: 300 }
                 Layout.preferredWidth: 85
                 Accessible.name: Theme.t("player.songVolume.percent")
+                Binding {
+                    target: volumeInput
+                    property: "text"
+                    value: Math.round(level.value).toString()
+                    when: !volumeInput.activeFocus
+                    restoreMode: Binding.RestoreNone
+                }
                 onEditingFinished: {
                     const n = Number(text);
                     if (text.trim() && Number.isInteger(n) && n >= 0 && n <= 300) dialog.choose(n);
-                    else text = Math.round(level.value).toString();
                 }
             }
             Label { text: "%"; color: Theme.muted }

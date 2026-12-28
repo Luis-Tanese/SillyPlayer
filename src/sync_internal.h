@@ -15,6 +15,7 @@ QString randomToken();
 QString hashToken(const QString &value);
 QString hashFile(const QString &path);
 bool validHash(const QString &hash);
+bool syncValuesEqual(const QVariant &a, const QVariant &b);
 QString filePath(QString path);
 QString uuid();
 QVariantMap hashPrepareBatch(const QVariantList &items, const QVariantMap &byPath,

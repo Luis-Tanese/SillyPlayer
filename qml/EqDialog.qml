@@ -41,7 +41,7 @@ AppDialog {
     Connections {
         target: app
         function onSettingsChanged() {
-            if (eqDialog.opened && !eqDialog.savingPreset) {
+            if (eqDialog.opened && !eqDialog.savingPreset && !eqDialog.eqCommitPending) {
                 eqDialog.gains = (app.settings.eqGains || [0,0,0,0,0,0,0,0,0,0]).slice();
                 eqDialog.syncCombo();
             }

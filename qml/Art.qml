@@ -12,11 +12,15 @@ Rectangle {
         return px <= 44 ? 48 : px <= 84 ? 88 : px <= 140 ? 144 : px <= 280 ? 288 : 448;
     }
     readonly property bool isLocalSource: !!art.source && !art.source.startsWith("http://") && !art.source.startsWith("https://") && !art.source.startsWith("image://") && !art.source.startsWith("qrc:/")
-    readonly property real radiusFraction: Math.min(0.5, art.radius / Math.max(1, Math.min(art.width > 0 ? art.width : art.implicitWidth, art.height > 0 ? art.height : art.implicitHeight)))
+    // quantize radius fraction to 0.02 steps so resizing a window does not re-decode art every pixel
+    readonly property real radiusFraction: {
+        const raw = Math.min(0.5, art.radius / Math.max(1, Math.min(art.width > 0 ? art.width : art.implicitWidth, art.height > 0 ? art.height : art.implicitHeight)));
+        return Math.round(raw * 50) / 50;
+    }
     readonly property string resolvedSource: {
         if (!art.source) return "";
         if (art.isLocalSource && typeof artProviderReady !== "undefined" && artProviderReady) {
-            return "image://art/" + (art.fillSquare ? "1" : "0") + "/" + art.radiusFraction.toFixed(4) + "/" + encodeURIComponent(art.source);
+            return "image://art/" + (art.fillSquare ? "1" : "0") + "/" + art.radiusFraction.toFixed(2) + "/" + encodeURIComponent(art.source);
         }
         return art.source;
     }

@@ -42,7 +42,8 @@ private:
   quint64 nextToken = 0;
   bool closing = false;
   QTimer expiry;
-  void startYtDlp(const QString &k, const QString &identity, const QString &url, bool verifyFormats);
+  void startYtDlp(const QString &k, const QString &identity, const QString &url,
+                  bool verifyFormats, bool skipVisionOs = false);
   void pruneExpired();
   void finish(const QString &key, const QVariantMap &details, const QString &error);
   void deliver(quint64 token, const QVariantMap &details, const QString &error, bool hit);

@@ -67,6 +67,8 @@ class LibraryReset(private val g: Graph) {
             }
             g.message.value =
                 "Phone library reset. Original files and Trash kept; desktop unchanged. Choose music and Sync to import again."
+        } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+            error("Library reset timed out while waiting for active tasks. Try again.")
         } finally {
             g.resetting.value = false
         }

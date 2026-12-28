@@ -33,6 +33,22 @@ private inline fun <T> audioStorage(action: () -> T): T = try {
 
 private data class ByteSlice(val start: Long, val end: Long)
 
+private fun validateAudioResponse(response: okhttp3.Response) {
+    val type = response.header("Content-Type").orEmpty().lowercase()
+    require(
+        !type.startsWith("text/") &&
+            !type.contains("html") &&
+            !type.contains("json") &&
+            !type.contains("mpegurl") &&
+            !type.contains("dash+xml") &&
+            !type.contains("scpls") &&
+            response.header("icy-name") == null &&
+            response.header("icy-metaint") == null
+    ) {
+        "Use a finite audio file URL; web pages, playlists and radio streams are unsupported"
+    }
+}
+
 // parallel 512 KiB ranged chunks bypass youtube single-stream throttling and get progress moving fast on flaky mobile data
 suspend fun transferAudio(
     http: OkHttpClient,
@@ -49,6 +65,7 @@ suspend fun transferAudio(
     val parallelWorkers = if (youtube) 6 else 4
     val validator = File(file.parentFile, file.name + ".etag")
     val source = File(file.parentFile, file.name + ".source")
+    val slicesFile = File(file.parentFile, file.name + ".slices")
     val fingerprint = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
         .joinToString("") { "%02x".format(it) }
 
@@ -58,18 +75,24 @@ suspend fun transferAudio(
     fun reset() = audioStorage {
         if (file.exists()) FileOutputStream(file, false).close()
         if (validator.exists()) check(validator.delete()) { "Cannot reset the download validator" }
+        if (slicesFile.exists()) check(slicesFile.delete()) { "Cannot reset the download staging file" }
     }
 
     val previousSource = audioStorage { source.takeIf { it.isFile }?.readText() }
-    if (file.length() > 0 && (previousSource != null && previousSource != fingerprint ||
-            previousSource == null && savedValidator() == null)) reset()
+    // wipe any leftover sparse staging file so resume never treats incomplete pre-allocated bytes as finished
+    if (slicesFile.exists() ||
+        (file.length() > 0 && (previousSource != null && previousSource != fingerprint ||
+            previousSource == null && savedValidator() == null))
+    ) reset()
     audioStorage { source.writeText(fingerprint) } // no signed URL or request credentials on disk
 
+    val signedFamily = if (youtube) extractSignedIpFamily(url) else 0
     val transport = http.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .callTimeout(0, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
+        .apply { if (signedFamily != 0) dns(GoogleVideoFamilyDns { signedFamily }) }
         .build()
 
     fun buildRequest(rangeHeader: String?, ifRange: String? = null): Request {
@@ -91,94 +114,139 @@ suspend fun transferAudio(
 
         val initialStart = if (!youtube && existingLen > 0L && savedValidator() != null) existingLen else 0L
         if (initialStart == 0L) reset()
+        var currentStart = initialStart
+        var probeRestarted = false
 
-        if (probeTotal <= 0L) retrySyncNetwork {
-            currentCoroutineContext().ensureActive()
-            val req =
-                if (initialStart > 0L) buildRequest("bytes=$initialStart-", savedValidator())
-                else buildRequest("bytes=0-${probeBytes - 1}")
-            syncResponse(transport, req) { response ->
-                if (response.code == 416 && initialStart == 0L) {
-                    rangeRejected = true
-                    return@syncResponse
-                }
-                if (response.code == 416 && initialStart > 0L) {
-                    val size = Regex("bytes \\*/(\\d+)")
-                        .matchEntire(response.header("Content-Range").orEmpty())
-                        ?.groupValues?.get(1)?.toLongOrNull()
-                    if (size == initialStart) {
-                        finishedInProbe = true
-                        progress(initialStart, initialStart)
+        while (probeTotal <= 0L && !rangeRejected && !finishedInProbe) {
+            var restartProbe = false
+            val expectedSavedTag = if (currentStart > 0L) savedValidator() else null
+            retrySyncNetwork(
+                onRetry = {
+                    probeTotal = -1L
+                    probeEnd = -1L
+                    // truncate back to resume offset before retrying so mid-probe failures never duplicate bytes
+                    if (currentStart > 0L) {
+                        audioStorage { RandomAccessFile(file, "rw").use { it.setLength(currentStart) } }
+                    } else {
+                        reset()
+                    }
+                },
+            ) {
+                currentCoroutineContext().ensureActive()
+                val reqStart = currentStart
+                val req =
+                    if (reqStart > 0L) buildRequest("bytes=$reqStart-", expectedSavedTag)
+                    else buildRequest("bytes=0-${probeBytes - 1}")
+                syncResponse(transport, req) { response ->
+                    if (response.code == 416 && reqStart == 0L) {
+                        rangeRejected = true
                         return@syncResponse
                     }
-                    reset()
-                    rangeRejected = true
-                    return@syncResponse
-                }
-                if (!response.isSuccessful) throw SyncHttpException(response.code, "HTTP ${response.code}")
-                val body = response.body ?: error("Empty audio response")
-                val eTag = response.header("ETag")?.takeIf { !it.startsWith("W/") }
-                probeTag = eTag
-                audioStorage {
-                    if (eTag != null) validator.writeText(eTag)
-                    else if (response.code != 206 && validator.exists()) validator.delete()
-                }
+                    if (response.code == 416 && reqStart > 0L) {
+                        val size = Regex("bytes \\*/(\\d+)")
+                            .matchEntire(response.header("Content-Range").orEmpty())
+                            ?.groupValues?.get(1)?.toLongOrNull()
+                        val eTag = response.header("ETag")?.takeIf { !it.startsWith("W/") }
+                        val tagMatches = expectedSavedTag == null || eTag == null || eTag == expectedSavedTag
+                        if (size == reqStart && tagMatches) {
+                            finishedInProbe = true
+                            progress(reqStart, reqStart)
+                            return@syncResponse
+                        }
+                        reset()
+                        currentStart = 0L
+                        rangeRejected = true
+                        return@syncResponse
+                    }
+                    if (!response.isSuccessful) throw SyncHttpException(response.code, "HTTP ${response.code}")
+                    val body = response.body ?: error("Empty audio response")
+                    val eTag = response.header("ETag")?.takeIf { !it.startsWith("W/") }
 
-                if (response.code == 206) {
-                    val m = Regex("bytes (\\d+)-(\\d+)/(\\d+)")
-                        .matchEntire(response.header("Content-Range").orEmpty())
-                    require(m != null && m.groupValues[1].toLong() == initialStart) { "Invalid audio byte range" }
-                    val end = m.groupValues[2].toLong()
-                    val total = m.groupValues[3].toLong()
-                    require(end >= initialStart && end < total) { "Invalid audio byte range" }
-                    probeTotal = total
-                    probeEnd = end
-                    var done = initialStart
-                    body.byteStream().use { input ->
-                        val out = audioStorage { FileOutputStream(file, initialStart > 0L) }
-                        try {
-                            val buf = ByteArray(32 * 1024)
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                require(done + n <= end + 1) { "Audio exceeded its byte range" }
-                                audioStorage { out.write(buf, 0, n) }
-                                done += n
-                                progress(done, total)
-                            }
-                            if (done == total) audioStorage { out.fd.sync() }
-                        } finally {
-                            audioStorage { out.close() }
+                    if (response.code == 206) {
+                        if (reqStart > 0L && expectedSavedTag != null && eTag != expectedSavedTag) {
+                            // server ignored If-Range and returned partial bytes from a changed resource
+                            require(!probeRestarted) { "Server returned an unsafe partial audio response" }
+                            probeRestarted = true
+                            currentStart = 0L
+                            reset()
+                            restartProbe = true
+                            return@syncResponse
                         }
-                    }
-                    if (done != end + 1) throw EOFException("Initial audio chunk ended early")
-                    if (done == total) finishedInProbe = true
-                } else {
-                    // server returned 200 OK; stream full response cleanly in one pass
-                    var done = 0L
-                    val total = body.contentLength()
-                    body.byteStream().use { input ->
-                        val out = audioStorage { FileOutputStream(file, false) }
-                        try {
-                            val buf = ByteArray(32 * 1024)
-                            while (true) {
-                                currentCoroutineContext().ensureActive()
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                audioStorage { out.write(buf, 0, n) }
-                                done += n
-                                progress(done, total)
-                            }
-                            audioStorage { out.fd.sync() }
-                        } finally {
-                            audioStorage { out.close() }
+                        validateAudioResponse(response)
+                        val m = Regex("bytes (\\d+)-(\\d+)/(\\d+)")
+                            .matchEntire(response.header("Content-Range").orEmpty())
+                        val start = m?.groupValues?.get(1)?.toLongOrNull()
+                        val end = m?.groupValues?.get(2)?.toLongOrNull()
+                        val total = m?.groupValues?.get(3)?.toLongOrNull()
+                        require(start == reqStart && end != null && total != null && end >= reqStart && end < total) {
+                            "Invalid audio byte range"
                         }
+                        probeTag = eTag
+                        audioStorage {
+                            if (eTag != null) validator.writeText(eTag)
+                        }
+                        probeTotal = total
+                        probeEnd = end
+                        var done = reqStart
+                        body.byteStream().use { input ->
+                            val out = audioStorage { FileOutputStream(file, reqStart > 0L) }
+                            try {
+                                val buf = ByteArray(32 * 1024)
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    require(done + n <= end + 1) { "Audio exceeded its byte range" }
+                                    audioStorage { out.write(buf, 0, n) }
+                                    done += n
+                                    progress(done, total)
+                                }
+                                if (done == total) audioStorage { out.fd.sync() }
+                            } finally {
+                                audioStorage { out.close() }
+                            }
+                        }
+                        if (done != end + 1) throw EOFException("Initial audio chunk ended early")
+                        if (done == total) finishedInProbe = true
+                    } else if (response.code == 200) {
+                        // server returned 200 OK; stream full response cleanly in one pass
+                        validateAudioResponse(response)
+                        val total = body.contentLength()
+                        require(total != 0L) { "Server returned an empty audio response" }
+                        currentStart = 0L
+                        probeTag = eTag
+                        audioStorage {
+                            if (eTag != null) validator.writeText(eTag)
+                            else if (validator.exists()) validator.delete()
+                        }
+                        var done = 0L
+                        body.byteStream().use { input ->
+                            val out = audioStorage { FileOutputStream(file, false) }
+                            try {
+                                val buf = ByteArray(32 * 1024)
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    if (total > 0L) require(done + n <= total) { "Server sent more audio bytes than declared" }
+                                    audioStorage { out.write(buf, 0, n) }
+                                    done += n
+                                    progress(done, total)
+                                }
+                                audioStorage { out.fd.sync() }
+                            } finally {
+                                audioStorage { out.close() }
+                            }
+                        }
+                        if (total >= 0 && done != total) throw EOFException("The audio transfer ended early")
+                        require(done > 0L) { "Server returned an empty audio response" }
+                        finishedInProbe = true
+                    } else {
+                        throw SyncHttpException(response.code, "HTTP ${response.code}")
                     }
-                    if (total >= 0 && done != total) throw EOFException("The audio transfer ended early")
-                    finishedInProbe = true
                 }
             }
+            if (!restartProbe) break
         }
 
         if (finishedInProbe) return
@@ -188,9 +256,11 @@ suspend fun transferAudio(
             retrySyncNetwork(onRetry = { reset() }) {
                 currentCoroutineContext().ensureActive()
                 syncResponse(transport, buildRequest(null)) { response ->
-                    if (!response.isSuccessful) throw SyncHttpException(response.code, "HTTP ${response.code}")
+                    if (!response.isSuccessful || response.code != 200) throw SyncHttpException(response.code, "HTTP ${response.code}")
+                    validateAudioResponse(response)
                     val body = response.body ?: error("Empty audio response")
                     val total = body.contentLength()
+                    require(total != 0L) { "Server returned an empty audio response" }
                     var done = 0L
                     body.byteStream().use { input ->
                         val out = audioStorage { FileOutputStream(file, false) }
@@ -200,6 +270,7 @@ suspend fun transferAudio(
                                 currentCoroutineContext().ensureActive()
                                 val n = input.read(buf)
                                 if (n < 0) break
+                                if (total > 0L) require(done + n <= total) { "Server sent more audio bytes than declared" }
                                 audioStorage { out.write(buf, 0, n) }
                                 done += n
                                 progress(done, total)
@@ -210,12 +281,13 @@ suspend fun transferAudio(
                         }
                     }
                     if (total >= 0 && done != total) throw EOFException("The audio transfer ended early")
+                    require(done > 0L) { "Server returned an empty audio response" }
                 }
             }
             return
         }
 
-        // fan out remaining slices across parallel workers writing at exact offsets
+        // fan out remaining slices across parallel workers writing into a staging file
         val slices = ArrayList<ByteSlice>()
         var cursor = probeEnd + 1
         while (cursor < probeTotal) {
@@ -226,7 +298,17 @@ suspend fun transferAudio(
         val totalDone = AtomicLong((probeEnd + 1).coerceAtLeast(0L))
         val nextSlice = AtomicInteger(0)
         val writeLock = Any()
-        val raf = audioStorage { RandomAccessFile(file, "rw").apply { setLength(probeTotal) } }
+        // keep parallel pre-allocation off the destination file until every slice finishes and fsyncs
+        audioStorage {
+            if (slicesFile.exists()) check(slicesFile.delete()) { "Cannot reset the download staging file" }
+            if (probeEnd >= 0L && file.isFile && file.length() > 0L) {
+                file.inputStream().use { input ->
+                    FileOutputStream(slicesFile, false).use { output -> input.copyTo(output) }
+                }
+            }
+        }
+        val raf = audioStorage { RandomAccessFile(slicesFile, "rw").apply { setLength(probeTotal) } }
+        var slicesComplete = false
         try {
             val workerCount = minOf(parallelWorkers, slices.size)
             coroutineScope {
@@ -249,7 +331,26 @@ suspend fun transferAudio(
                                         if (response.code != 206 && !okSingleFull) {
                                             throw SyncHttpException(response.code, "HTTP ${response.code}")
                                         }
+                                        validateAudioResponse(response)
+                                        val sliceTag = response.header("ETag")?.takeIf { !it.startsWith("W/") }
+                                        if (probeTag != null) {
+                                            require(sliceTag == probeTag) { "Audio resource changed during parallel transfer" }
+                                        }
                                         val body = response.body ?: error("Empty slice response")
+                                        if (response.code == 206) {
+                                            val m = Regex("bytes (\\d+)-(\\d+)/(\\d+)")
+                                                .matchEntire(response.header("Content-Range").orEmpty())
+                                            val start = m?.groupValues?.get(1)?.toLongOrNull()
+                                            val end = m?.groupValues?.get(2)?.toLongOrNull()
+                                            val total = m?.groupValues?.get(3)?.toLongOrNull()
+                                            require(start == slice.start && end == slice.end && total == probeTotal) {
+                                                "Invalid audio slice byte range"
+                                            }
+                                        } else {
+                                            require(body.contentLength() == expectedLen.toLong()) {
+                                                "Audio response length did not match expected size"
+                                            }
+                                        }
                                         body.byteStream().use { input ->
                                             while (received < expectedLen) {
                                                 currentCoroutineContext().ensureActive()
@@ -260,6 +361,9 @@ suspend fun transferAudio(
                                                 received += n
                                                 val currentTotal = totalDone.addAndGet(n.toLong())
                                                 progress(currentTotal, probeTotal)
+                                            }
+                                            if (okSingleFull && received == expectedLen) {
+                                                require(input.read() < 0) { "Server sent more audio bytes than declared" }
                                             }
                                         }
                                         if (received != expectedLen) throw EOFException("Audio slice ended early")
@@ -280,8 +384,18 @@ suspend fun transferAudio(
                 }
             }
             audioStorage { raf.fd.sync() }
+            slicesComplete = true
         } finally {
             audioStorage { raf.close() }
+            if (!slicesComplete) {
+                audioStorage { if (slicesFile.exists()) slicesFile.delete() }
+            }
+        }
+        audioStorage {
+            if (!slicesFile.renameTo(file)) {
+                if (file.exists()) check(file.delete()) { "Cannot replace destination audio file" }
+                check(slicesFile.renameTo(file)) { "Cannot finalize downloaded audio file" }
+            }
         }
     } catch (error: SyncPausedException) {
         throw AudioTransferInterruptedException(error)

@@ -59,6 +59,7 @@ class EqualizerProcessor : BaseAudioProcessor() {
     private var currentPreamp = 1.0
     private var compiled = CompiledDsp()
     private var previous: EqSettings? = null
+    private var wasBypassed = true
     private var scratchShorts = ShortArray(0)
     private var scratchSamples = DoubleArray(0)
 
@@ -68,6 +69,7 @@ class EqualizerProcessor : BaseAudioProcessor() {
         rate = inputAudioFormat.sampleRate.coerceAtLeast(8000)
         delay = DoubleArray(channels * slotsPerChannel * 2)
         bs2bLpL = 0.0; bs2bLpR = 0.0
+        wasBypassed = true
         val cur = settings.get()
         compiled = compile(cur)
         currentPreamp = compiled.targetPreamp
@@ -151,9 +153,18 @@ class EqualizerProcessor : BaseAudioProcessor() {
         val remainingBytes = inputBuffer.remaining()
         val output = replaceOutputBuffer(remainingBytes).order(ByteOrder.nativeOrder())
         val gain = signalGain.takeIf { it.isFinite() }?.coerceIn(1f, 3f) ?: 1f
-        if (!dsp.needsProcessing && gain == 1f) {
-            currentPreamp = dsp.targetPreamp
-            output.put(inputBuffer); output.flip(); return
+        if (!dsp.needsProcessing) {
+            // clear filter state once when entering bypass so re-enabling later never replays old tails
+            if (!wasBypassed) {
+                delay.fill(0.0); bs2bLpL = 0.0; bs2bLpR = 0.0
+                wasBypassed = true
+            }
+            if (gain == 1f) {
+                currentPreamp = dsp.targetPreamp
+                output.put(inputBuffer); output.flip(); return
+            }
+        } else {
+            wasBypassed = false
         }
         val sampleCount = remainingBytes / 2
         if (sampleCount == 0) { output.flip(); return }
@@ -219,7 +230,8 @@ class EqualizerProcessor : BaseAudioProcessor() {
                 if (dsp.mono) {
                     var i = 0
                     while (i < evenCount) { val m = (samples[i] + samples[i + 1]) * 0.5; samples[i] = m; samples[i + 1] = m; i += 2 }
-                } else if (dsp.leftGain != 1.0 || dsp.rightGain != 1.0) {
+                }
+                if (dsp.leftGain != 1.0 || dsp.rightGain != 1.0) {
                     var i = 0
                     while (i < evenCount) { samples[i] *= dsp.leftGain; samples[i + 1] *= dsp.rightGain; i += 2 }
                 }
@@ -253,6 +265,6 @@ class EqualizerProcessor : BaseAudioProcessor() {
     }
 
     override fun onFlush() {
-        delay.fill(0.0); bs2bLpL = 0.0; bs2bLpR = 0.0; currentPreamp = compiled.targetPreamp
+        delay.fill(0.0); bs2bLpL = 0.0; bs2bLpR = 0.0; wasBypassed = true; currentPreamp = compiled.targetPreamp
     }
 }

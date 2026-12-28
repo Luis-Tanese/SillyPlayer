@@ -61,16 +61,17 @@ void YouTubePlaylist::fetch() {
     if(error!=QProcess::FailedToStart || process!=p) return;
     process=nullptr; status="Could not start the bundled YouTube downloader"; p->deleteLater(); emit changed();
   });
-  connect(p,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this,p](int code,QProcess::ExitStatus) {
+  connect(p,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this,p](int code,QProcess::ExitStatus exitStatus) {
     if(process!=p) return;
     process=nullptr;
+    const bool failedExit=(exitStatus!=QProcess::NormalExit || code!=0);
     const auto output=p->property("output").toByteArray()+p->readAllStandardOutput();
     const auto doc=QJsonDocument::fromJson(output);
     const auto data=doc.object(); const auto page=data.value("entries").toArray();
     const auto error=QString::fromUtf8(p->property("errors").toByteArray()+p->readAllStandardError()).trimmed().right(1200);
     if(p->property("tooLarge").toBool() || output.size()>16*1024*1024) status="Playlist response exceeded the safe page size";
     else if(p->property("timedOut").toBool()) status="Playlist lookup timed out. Retry loading this page.";
-    else if(!doc.isObject() || !data.contains("entries") || (code && page.isEmpty())) status=error.isEmpty()?"YouTube did not return an accessible playlist or mix":error;
+    else if(!doc.isObject() || !data.contains("entries") || (failedExit && page.isEmpty())) status=error.isEmpty()?"YouTube did not return an accessible playlist or mix":error;
     else {
       const bool initial=offset==0;
       if(!data.value("title").toString().isEmpty()) name=data.value("title").toString();
@@ -93,7 +94,7 @@ void YouTubePlaylist::fetch() {
         if(initial && selectable) selected.insert(key);
       }
       offset+=count; more=page.size()>50;
-      status=code ? (error.isEmpty()?"Some entries could not be listed":error) : rows.isEmpty()?"No accessible entries were returned":QString();
+      this->status=failedExit ? (error.isEmpty()?"Some entries could not be listed":error) : rows.isEmpty()?"No accessible entries were returned":QString();
     }
     p->deleteLater(); emit changed();
   });

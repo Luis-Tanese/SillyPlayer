@@ -345,7 +345,8 @@ void DiscordRpc::setEnabled(bool enabled) {
   m_enabled = enabled;
   if (!m_enabled) {
     ++lookupGen;
-    if (activeReply) { activeReply->abort(); activeReply = nullptr; }
+    activeCoverStage = CoverStage::None;
+    if (auto *reply = activeReply.data()) { activeReply = nullptr; reply->abort(); }
     reconnectTimer.stop();
     if (m_ready)
       clearPresence();
@@ -365,15 +366,37 @@ void DiscordRpc::setEnabled(bool enabled) {
 void DiscordRpc::setLookupCovers(bool enabled) {
   if (m_lookupCovers == enabled) return;
   m_lookupCovers = enabled;
-  if (m_enabled && m_ready && hasActivity && !hasDirectCoverSource(lastTrack))
+  if (!enabled && (!m_uploadCovers || activeCoverStage == CoverStage::Lookup)) {
+    ++lookupGen;
+    activeCoverStage = CoverStage::None;
+    if (auto *reply = activeReply.data()) {
+      activeReply = nullptr;
+      reply->abort();
+    }
+  }
+  if (m_enabled && m_ready && hasActivity && !hasDirectCoverSource(lastTrack) &&
+      (m_lookupCovers || m_uploadCovers)) {
+    if (!enabled && activeCoverStage == CoverStage::Upload) return;
     resolveCoverNow(lastTrack);
+  }
 }
 
 void DiscordRpc::setUploadCovers(bool enabled) {
   if (m_uploadCovers == enabled) return;
   m_uploadCovers = enabled;
-  if (m_enabled && m_ready && hasActivity && !hasDirectCoverSource(lastTrack))
+  if (!enabled && (!m_lookupCovers || activeCoverStage == CoverStage::Upload)) {
+    ++lookupGen;
+    activeCoverStage = CoverStage::None;
+    if (auto *reply = activeReply.data()) {
+      activeReply = nullptr;
+      reply->abort();
+    }
+  }
+  if (m_enabled && m_ready && hasActivity && !hasDirectCoverSource(lastTrack) &&
+      (m_lookupCovers || m_uploadCovers)) {
+    if (!enabled && activeCoverStage == CoverStage::Lookup) return;
     resolveCoverNow(lastTrack);
+  }
 }
 
 void DiscordRpc::setClientId(const QString &clientId) {
@@ -399,7 +422,8 @@ void DiscordRpc::setCoverEndpointsForTesting(const QString &itunesUrl, const QSt
 
 void DiscordRpc::clearCoverCache() {
   ++lookupGen;
-  if (activeReply) { activeReply->abort(); activeReply = nullptr; }
+  activeCoverStage = CoverStage::None;
+  if (auto *reply = activeReply.data()) { activeReply = nullptr; reply->abort(); }
   if (s) s->exec("DELETE FROM rpc_covers");
   lastTrack.remove("rpcCoverUrl");
   if (m_enabled && m_ready && hasActivity) {
@@ -465,9 +489,10 @@ void DiscordRpc::resolveCoverNow(const QVariantMap &track) {
 
   ++lookupGen;
   const quint64 gen = lookupGen;
-  if (activeReply) {
-    activeReply->abort();
+  activeCoverStage = CoverStage::None;
+  if (auto *reply = activeReply.data()) {
     activeReply = nullptr;
+    reply->abort();
   }
 
   const auto [artist, title] = normalizeQueryArtistTitle(track.value("title").toString(),
@@ -492,11 +517,15 @@ void DiscordRpc::startItunesLookup(quint64 gen, const QVariantMap &track, const 
   QNetworkRequest req(url);
   req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("SillyPlayer/1.2"));
   req.setTransferTimeout(6000);
+  activeCoverStage = CoverStage::Lookup;
   auto *reply = netManager()->get(req);
   activeReply = reply;
   connect(reply, &QNetworkReply::finished, this, [this, reply, gen, track, artist, title] {
     reply->deleteLater();
-    if (activeReply == reply) activeReply = nullptr;
+    if (activeReply == reply) {
+      activeReply = nullptr;
+      activeCoverStage = CoverStage::None;
+    }
     if (m_closing || gen != lookupGen) return;
     if (reply->error() == QNetworkReply::NoError) {
       const QString cover = parseItunesCoverUrl(reply->readAll(), title, artist);
@@ -505,7 +534,7 @@ void DiscordRpc::startItunesLookup(quint64 gen, const QVariantMap &track, const 
         return;
       }
     }
-    startDeezerLookup(gen, track, artist, title);
+    if (m_lookupCovers) startDeezerLookup(gen, track, artist, title);
   });
 }
 
@@ -535,11 +564,15 @@ void DiscordRpc::startDeezerLookup(quint64 gen, const QVariantMap &track, const 
   QNetworkRequest req(url);
   req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("SillyPlayer/1.2"));
   req.setTransferTimeout(6000);
+  activeCoverStage = CoverStage::Lookup;
   auto *reply = netManager()->get(req);
   activeReply = reply;
   connect(reply, &QNetworkReply::finished, this, [this, reply, gen, track, artist, title] {
     reply->deleteLater();
-    if (activeReply == reply) activeReply = nullptr;
+    if (activeReply == reply) {
+      activeReply = nullptr;
+      activeCoverStage = CoverStage::None;
+    }
     if (m_closing || gen != lookupGen) return;
     if (reply->error() == QNetworkReply::NoError) {
       const QString cover = parseDeezerCoverUrl(reply->readAll(), title, artist);
@@ -564,12 +597,14 @@ void DiscordRpc::startUploadFallback(quint64 gen, const QVariantMap &track) {
     return;
   }
   // scale and jpeg-encode off the UI thread so large covers never hitch playback
+  activeCoverStage = CoverStage::Upload;
   auto *watcher = new QFutureWatcher<QByteArray>(this);
   connect(watcher, &QFutureWatcher<QByteArray>::finished, this, [this, watcher, gen, trackId] {
     const QByteArray jpeg = watcher->result();
     watcher->deleteLater();
     if (m_closing || gen != lookupGen) return;
     if (jpeg.isEmpty()) {
+      activeCoverStage = CoverStage::None;
       finishCoverResolution(gen, trackId, QString(), QStringLiteral("upload-miss"));
       return;
     }
@@ -600,7 +635,10 @@ void DiscordRpc::startUploadFallback(quint64 gen, const QVariantMap &track) {
     activeReply = reply;
     connect(reply, &QNetworkReply::finished, this, [this, reply, gen, trackId] {
       reply->deleteLater();
-      if (activeReply == reply) activeReply = nullptr;
+      if (activeReply == reply) {
+        activeReply = nullptr;
+        activeCoverStage = CoverStage::None;
+      }
       if (m_closing || gen != lookupGen) return;
       QString uploaded;
       if (reply->error() == QNetworkReply::NoError) {
@@ -628,6 +666,7 @@ void DiscordRpc::startUploadFallback(quint64 gen, const QVariantMap &track) {
 void DiscordRpc::finishCoverResolution(quint64 gen, const QString &trackId, const QString &url,
                                        const QString &provider) {
   if (m_closing || gen != lookupGen || trackId.isEmpty()) return;
+  activeCoverStage = CoverStage::None;
   storeCachedCover(trackId, url, provider);
   if (!url.isEmpty()) {
     if (lastTrack.value("id").toString() == trackId) {
@@ -660,7 +699,8 @@ void DiscordRpc::updatePresence(const QVariantMap &track, bool playing,
 
 void DiscordRpc::clearPresence() {
   ++lookupGen;
-  if (activeReply) { activeReply->abort(); activeReply = nullptr; }
+  activeCoverStage = CoverStage::None;
+  if (auto *reply = activeReply.data()) { activeReply = nullptr; reply->abort(); }
   lastTrack.clear();
   lastPlaying = false;
   lastPosition = 0.0;
@@ -679,7 +719,8 @@ void DiscordRpc::shutdown() {
     return;
   m_closing = true;
   ++lookupGen;
-  if (activeReply) { activeReply->abort(); activeReply = nullptr; }
+  activeCoverStage = CoverStage::None;
+  if (auto *reply = activeReply.data()) { activeReply = nullptr; reply->abort(); }
   reconnectTimer.stop();
   if (m_ready) {
     clearPresence();

@@ -14,8 +14,8 @@ android {
         applicationId = "dev.sillyplayer"
         minSdk = 26
         targetSdk = 36
-        versionCode = 31
-        versionName = "1.5.2"
+        versionCode = 32
+        versionName = "1.5.3"
         externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_shared") } }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -112,7 +112,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("io.coil-kt.coil3:coil-compose:3.3.0")
     implementation("io.coil-kt.coil3:coil-network-okhttp:3.3.0")
-    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.5") { exclude(group="org.mozilla",module="rhino-engine") }
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1") { exclude(group="org.mozilla",module="rhino-engine") }
     implementation("com.google.zxing:core:3.5.3")
     implementation("androidx.camera:camera-camera2:1.5.3")
     implementation("androidx.camera:camera-lifecycle:1.5.3")

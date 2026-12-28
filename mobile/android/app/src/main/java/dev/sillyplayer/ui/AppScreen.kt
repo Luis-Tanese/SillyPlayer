@@ -323,6 +323,7 @@ fun AppScreen(g: Graph, pickers: Pickers) {
                     }
                 }
                 SyncReviewPrompt(g)
+                BackupRestorePrompt(g)
                 if (queue) QueuePanel(g, playback) { queue = false }
                 action?.let { (track, name) ->
                     val liveTrack by

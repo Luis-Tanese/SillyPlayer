@@ -117,7 +117,7 @@ Item {
                     ColumnLayout {
                         anchors.fill: parent; anchors.margins: 10; spacing: 2
                         Label { text: Theme.t("me.mostHeardArtist"); color: Theme.muted; font.pixelSize: 11 }
-                        Label { text: (pane.insightsData.topArtist && pane.insightsData.topArtist.name) || "—"; color: Theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
+                        Label { text: (pane.insightsData.topArtist && pane.insightsData.topArtist.name) || "-"; color: Theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
                         Label { text: (pane.insightsData.topArtist && pane.insightsData.topArtist.playCount) ? Theme.t(pane.insightsData.topArtist.playCount === 1 ? "common.plays.one" : "common.plays.other", {count: pane.insightsData.topArtist.playCount}) : Theme.t("me.noPlays"); color: Theme.muted; font.pixelSize: 11 }
                     }
                 }
@@ -126,7 +126,7 @@ Item {
                     ColumnLayout {
                         anchors.fill: parent; anchors.margins: 10; spacing: 2
                         Label { text: Theme.t("me.topSong"); color: Theme.muted; font.pixelSize: 11 }
-                        Label { text: (pane.insightsData.topTrack && pane.insightsData.topTrack.title) || "—"; color: Theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
+                        Label { text: (pane.insightsData.topTrack && pane.insightsData.topTrack.title) || "-"; color: Theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
                         Label { text: (pane.insightsData.topTrack && pane.insightsData.topTrack.playCount) ? Theme.t(pane.insightsData.topTrack.playCount === 1 ? "common.plays.one" : "common.plays.other", {count: pane.insightsData.topTrack.playCount}) : Theme.t("me.noPlays"); color: Theme.muted; font.pixelSize: 11 }
                     }
                 }
@@ -154,7 +154,7 @@ Item {
                     ColumnLayout {
                         anchors.fill: parent; anchors.margins: 10; spacing: 2
                         Label { text: Theme.t("me.peakListening"); color: Theme.muted; font.pixelSize: 11 }
-                        Label { text: pane.insightsData.peakSummary || "—"; color: Theme.text; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
+                        Label { text: pane.insightsData.peakSummary || "-"; color: Theme.text; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight; Layout.fillWidth: true }
                         Label {
                             readonly property int songsCount: pane.insightsData.uniqueSongs || 0
                             text: Theme.t(songsCount === 1 ? "me.uniqueSongs.one" : "me.uniqueSongs.other", {count: songsCount})

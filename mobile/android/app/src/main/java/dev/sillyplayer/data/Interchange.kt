@@ -105,12 +105,14 @@ data class M3uEntry(
 
 fun formatM3u(tracks: List<Track>): String {
     val sb = StringBuilder("#EXTM3U\n")
+    // strip line breaks so embedded newlines in tags or filenames cannot inject m3u entries
+    fun cleanLine(s: String): String = s.replace('\r', ' ').replace('\n', ' ').trim()
     for (track in tracks) {
-        val loc = track.fileName.ifBlank { track.uri }.trim()
+        val loc = cleanLine(track.fileName.ifBlank { track.uri })
         if (loc.isEmpty()) continue
         val seconds = kotlin.math.round(track.duration).toInt().let { if (it > 0) it else -1 }
-        val artist = track.artist.trim()
-        val title = track.title.trim()
+        val artist = cleanLine(track.artist)
+        val title = cleanLine(track.title)
         val display =
             when {
                 artist.isNotEmpty() && !artist.equals("Unknown artist", ignoreCase = true) && title.isNotEmpty() ->
@@ -446,4 +448,66 @@ fun mergeEqState(local: EqStateSync, remote: EqStateSync?, mergedPresets: List<E
         }
     }
     return win
+}
+
+@kotlinx.serialization.Serializable
+data class ShuffleBlacklistSync(
+    val tracks: List<String> = emptyList(),
+    val artists: List<String> = emptyList(),
+    val updatedAt: Long = 0L,
+)
+
+fun Preferences.withShuffleBlacklist(
+    tracks: List<String> = excludedShuffleTracks,
+    artists: List<String> = excludedShuffleArtists,
+    updatedAt: Long = maxOf(System.currentTimeMillis(), shuffleBlacklistUpdatedAt + 1L),
+): Preferences =
+    copy(
+        excludedShuffleTracks = tracks,
+        excludedShuffleArtists = artists,
+        shuffleBlacklistUpdatedAt = updatedAt,
+    )
+
+fun mergeShuffleBlacklist(
+    local: ShuffleBlacklistSync,
+    remote: ShuffleBlacklistSync?,
+    preferRemoteOnTie: Boolean = false,
+): ShuffleBlacklistSync {
+    fun normalize(raw: ShuffleBlacklistSync): ShuffleBlacklistSync {
+        val seenTracks = HashSet<String>()
+        val tracks = buildList {
+            for (item in raw.tracks) {
+                val clean = item.trim()
+                if (clean.isNotEmpty() && seenTracks.add(clean)) add(clean)
+            }
+        }
+        val seenArtists = HashSet<String>()
+        val artists = buildList {
+            for (item in raw.artists) {
+                val clean = item.trim()
+                val key = clean.lowercase(java.util.Locale.ROOT)
+                if (clean.isNotEmpty() && seenArtists.add(key)) add(clean)
+            }
+        }
+        return ShuffleBlacklistSync(
+            tracks = tracks,
+            artists = artists,
+            updatedAt = raw.updatedAt.coerceAtLeast(0L),
+        )
+    }
+    val l = normalize(local)
+    if (remote == null) return l
+    val r = normalize(remote)
+    // union pre-existing lists on the first sync when neither device has recorded an edit timestamp yet
+    if (l.updatedAt == 0L && r.updatedAt == 0L) {
+        return normalize(
+            ShuffleBlacklistSync(
+                tracks = l.tracks + r.tracks,
+                artists = l.artists + r.artists,
+                updatedAt = 0L,
+            )
+        )
+    }
+    if (r.updatedAt > l.updatedAt || (preferRemoteOnTie && r.updatedAt == l.updatedAt)) return r
+    return l
 }

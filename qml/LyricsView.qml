@@ -41,7 +41,7 @@ Rectangle {
         Qt.callLater(follow);
     }
     function follow() {
-        if (!manager.synced || resume.running || lines.moving || bar.pressed || !lines.count) return;
+        if (!view || !lines || !manager || !manager.synced || resume.running || lines.moving || bar.pressed || !lines.count) return;
         const index = Math.max(0, currentLine);
         scroll.stop();
         const row = lines.itemAtIndex(index);

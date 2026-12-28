@@ -32,11 +32,22 @@ inline QString folderDisplayName(const QString &dirPath) {
   return slash >= 0 ? cleaned.mid(slash + 1) : cleaned;
 }
 
+inline QString folderComparisonKey(const QString &path) {
+  const QString cleaned = normalizeFolderPath(path);
+#ifdef Q_OS_WIN
+  return cleaned.toLower();
+#else
+  return cleaned;
+#endif
+}
+
 inline bool pathIsWithinFolder(const QString &dirPath, const QString &rootPath) {
   if (rootPath.isEmpty()) return false;
-  if (dirPath == rootPath) return true;
-  if (rootPath.endsWith('/')) return dirPath.startsWith(rootPath);
-  return dirPath.startsWith(rootPath + '/');
+  const QString dirKey = folderComparisonKey(dirPath);
+  const QString rootKey = folderComparisonKey(rootPath);
+  if (dirKey == rootKey) return true;
+  if (rootKey.endsWith('/')) return dirKey.startsWith(rootKey);
+  return dirKey.startsWith(rootKey + '/');
 }
 
 // builds one level of the local music folder tree with breadcrumbs and direct songs
@@ -47,15 +58,22 @@ inline QVariantMap buildFolderView(const QVariantList &tracks,
   const QString current = normalizeFolderPath(requestedPath);
 
   QStringList candidateRoots;
+  QSet<QString> seenRoots;
   for (const auto &v : roots) {
     const QString p = normalizeFolderPath(v.toMap().value("path").toString());
-    if (!p.isEmpty() && !candidateRoots.contains(p)) candidateRoots << p;
+    const QString key = folderComparisonKey(p);
+    if (!p.isEmpty() && !seenRoots.contains(key)) {
+      seenRoots.insert(key);
+      candidateRoots << p;
+    }
   }
   const QString cleanMusicDir = normalizeFolderPath(musicDir);
+  const QString cleanMusicDirKey = folderComparisonKey(cleanMusicDir);
 
   struct IndexedTrack {
     QVariantMap map;
     QString dir;
+    QString dirKey;
     QString art;
   };
   QVector<IndexedTrack> items;
@@ -66,25 +84,24 @@ inline QVariantMap buildFolderView(const QVariantList &tracks,
     if (p.isEmpty() || p.startsWith(QStringLiteral("sync://"))) continue;
     const QString dir = parentFolderPath(p);
     if (dir.isEmpty()) continue;
-    items.append({m, dir, m.value("art").toString()});
+    items.append({m, dir, folderComparisonKey(dir), m.value("art").toString()});
   }
 
   // make sure standalone imported tracks or downloads outside watched roots still show up
-  QSet<QString> seenRoots(candidateRoots.begin(), candidateRoots.end());
   for (const auto &item : items) {
     bool covered = false;
     for (const auto &r : candidateRoots) {
       if (pathIsWithinFolder(item.dir, r)) { covered = true; break; }
     }
     if (!covered && !cleanMusicDir.isEmpty() && pathIsWithinFolder(item.dir, cleanMusicDir)) {
-      if (!seenRoots.contains(cleanMusicDir)) {
-        seenRoots.insert(cleanMusicDir);
+      if (!seenRoots.contains(cleanMusicDirKey)) {
+        seenRoots.insert(cleanMusicDirKey);
         candidateRoots << cleanMusicDir;
       }
       covered = true;
     }
-    if (!covered && !seenRoots.contains(item.dir)) {
-      seenRoots.insert(item.dir);
+    if (!covered && !seenRoots.contains(item.dirKey)) {
+      seenRoots.insert(item.dirKey);
       candidateRoots << item.dir;
     }
   }
@@ -106,6 +123,7 @@ inline QVariantMap buildFolderView(const QVariantList &tracks,
   });
 
   auto summarizeFolder = [&](const QString &folderPath) {
+    const QString folderKey = folderComparisonKey(folderPath);
     int trackCount = 0;
     QSet<QString> directSubs;
     QString cover;
@@ -113,12 +131,12 @@ inline QVariantMap buildFolderView(const QVariantList &tracks,
       if (!pathIsWithinFolder(item.dir, folderPath)) continue;
       ++trackCount;
       if (cover.isEmpty() && !item.art.isEmpty()) cover = item.art;
-      if (item.dir != folderPath) {
+      if (item.dirKey != folderKey) {
         const QString rel = folderPath.endsWith('/')
             ? item.dir.mid(folderPath.size())
             : item.dir.mid(folderPath.size() + 1);
         const QString firstSeg = rel.section('/', 0, 0);
-        if (!firstSeg.isEmpty()) directSubs.insert(firstSeg);
+        if (!firstSeg.isEmpty()) directSubs.insert(folderComparisonKey(firstSeg));
       }
     }
     return QVariantMap{
@@ -157,11 +175,12 @@ inline QVariantMap buildFolderView(const QVariantList &tracks,
     if (pathIsWithinFolder(current, r)) { matchedRoot = r; break; }
   }
 
+  const QString currentKey = folderComparisonKey(current);
   QVariantList breadcrumbs;
   breadcrumbs << QVariantMap{{"name", QStringLiteral("Folders")}, {"path", QString()}};
   if (!matchedRoot.isEmpty()) {
     breadcrumbs << QVariantMap{{"name", folderDisplayName(matchedRoot)}, {"path", matchedRoot}};
-    if (current != matchedRoot) {
+    if (currentKey != folderComparisonKey(matchedRoot)) {
       const QString rel = matchedRoot.endsWith('/')
           ? current.mid(matchedRoot.size())
           : current.mid(matchedRoot.size() + 1);
@@ -192,7 +211,7 @@ inline QVariantMap buildFolderView(const QVariantList &tracks,
   for (const auto &item : items) {
     if (!pathIsWithinFolder(item.dir, current)) continue;
     allTracks << item.map;
-    if (item.dir == current) {
+    if (item.dirKey == currentKey) {
       directTracks << item.map;
     } else {
       const QString rel = current.endsWith('/')
@@ -201,7 +220,7 @@ inline QVariantMap buildFolderView(const QVariantList &tracks,
       const QString seg = rel.section('/', 0, 0);
       if (seg.isEmpty()) continue;
       const QString childPath = current.endsWith('/') ? (current + seg) : (current + '/' + seg);
-      auto &bucket = children[childPath];
+      auto &bucket = children[folderComparisonKey(childPath)];
       if (bucket.path.isEmpty()) {
         bucket.path = childPath;
         bucket.name = seg;
@@ -209,7 +228,7 @@ inline QVariantMap buildFolderView(const QVariantList &tracks,
       bucket.trackCount++;
       if (bucket.cover.isEmpty() && !item.art.isEmpty()) bucket.cover = item.art;
       const QString rest = rel.section('/', 1);
-      if (!rest.isEmpty()) bucket.nestedSubs.insert(rest.section('/', 0, 0));
+      if (!rest.isEmpty()) bucket.nestedSubs.insert(folderComparisonKey(rest.section('/', 0, 0)));
     }
   }
 

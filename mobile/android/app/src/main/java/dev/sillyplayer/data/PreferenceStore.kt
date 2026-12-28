@@ -102,9 +102,14 @@ class PreferenceStore(private val context: Context, scope: CoroutineScope) {
             val old = read(data)
             val changed = block(old)
             if (old == changed) return@edit
-            if (old.queue != changed.queue) {
-                val entryId = changed.queue.entries.getOrNull(changed.queue.index)?.id.orEmpty()
-                savePosition(entryId, changed.queue.index, changed.queue.position)
+            // only update playback_pos when position, index, or active entry actually changed so unrelated queue rewrites never revert it
+            val oldEntryId = old.queue.entries.getOrNull(old.queue.index)?.id.orEmpty()
+            val newEntryId = changed.queue.entries.getOrNull(changed.queue.index)?.id.orEmpty()
+            if (old.queue.position != changed.queue.position ||
+                old.queue.index != changed.queue.index ||
+                oldEntryId != newEntryId
+            ) {
+                savePosition(newEntryId, changed.queue.index, changed.queue.position)
             }
             if (old.queue.entries !== changed.queue.entries && (
                 old.queue.entries.size != changed.queue.entries.size ||

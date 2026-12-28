@@ -16,6 +16,7 @@
 #include <QUuid>
 #include <algorithm>
 #include <cmath>
+#include <utility>
 #include <taglib/fileref.h>
 #include <taglib/id3v2tag.h>
 #include <taglib/mpegfile.h>
@@ -255,6 +256,28 @@ QString LyricsManager::writeEmbeddedLyrics(const QString &audioPath, const QStri
   if (!QFile::copy(audioPath, temporary)) return "Cannot stage temporary file for lyrics tag";
   auto cleanup = qScopeGuard([temporary] { QFile::remove(temporary); });
 
+  // guard against TagLib::MPEG::File prepending an ID3v2 header onto a non-MP3 container renamed to .mp3
+  if (original.suffix().compare("mp3", Qt::CaseInsensitive) == 0) {
+    QFile probe(temporary);
+    if (probe.open(QIODevice::ReadOnly)) {
+      QByteArray hdr = probe.read(16);
+      if (hdr.size() >= 10 && hdr.startsWith("ID3")) {
+        const qint64 id3Size = 10 + ((qint64(uchar(hdr[6]) & 0x7F) << 21) |
+                                     (qint64(uchar(hdr[7]) & 0x7F) << 14) |
+                                     (qint64(uchar(hdr[8]) & 0x7F) << 7) |
+                                     qint64(uchar(hdr[9]) & 0x7F));
+        if (probe.seek(id3Size)) hdr = probe.read(16);
+      }
+      const bool nonMp3Container =
+          hdr.startsWith("fLaC") || hdr.startsWith("OggS") ||
+          hdr.startsWith("\x1A\x45\xDF\xA3") ||
+          (hdr.size() >= 12 && hdr.startsWith("RIFF") && hdr.mid(8, 4) == "WAVE") ||
+          (hdr.size() >= 8 && hdr.mid(4, 4) == "ftyp");
+      if (nonMp3Container)
+        return "This file is not an MP3 container despite its .mp3 extension; rename it before editing tags";
+    }
+  }
+
   auto f = taggedFile(temporary);
   if (f.isNull() || !f.file()) return "Unsupported audio format for embedded lyrics";
 
@@ -298,7 +321,27 @@ QString LyricsManager::writeEmbeddedLyrics(const QString &audioPath, const QStri
 
 QString LyricsManager::managedSidecarPath(const QString &trackId, const QString &musicDir) {
   if (trackId.isEmpty() || musicDir.trimmed().isEmpty()) return {};
-  return QDir(musicDir).filePath(".sillyplayer/lyrics/" + trackId + ".lrc");
+  if (trackId == "." || trackId == ".." || trackId.contains("..") ||
+      trackId.contains('/') || trackId.contains('\\')) {
+    return {};
+  }
+  for (const QChar c : trackId) {
+    if (c.unicode() < 0x20 || c.unicode() == 0x7F) return {};
+  }
+  const QString base = QDir::cleanPath(QDir(musicDir).absoluteFilePath(".sillyplayer/lyrics"));
+  const QString candidate = QDir::cleanPath(QDir(base).filePath(trackId + ".lrc"));
+#ifdef Q_OS_WIN
+  const Qt::CaseSensitivity cs = Qt::CaseInsensitive;
+#else
+  const Qt::CaseSensitivity cs = Qt::CaseSensitive;
+#endif
+  if (!candidate.startsWith(base + "/", cs)) return {};
+  const QString canonBase = QFileInfo(base).canonicalFilePath();
+  if (!canonBase.isEmpty()) {
+    const QString canonCandidate = QFileInfo(candidate).canonicalFilePath();
+    if (!canonCandidate.isEmpty() && !canonCandidate.startsWith(canonBase + "/", cs)) return {};
+  }
+  return candidate;
 }
 
 QString LyricsManager::siblingSidecarPath(const QString &audioPath) {
@@ -333,21 +376,61 @@ LyricsManager::LyricsManager(Store *store, Player *player, QObject *parent)
 
 LyricsManager::~LyricsManager() { shutdown(); }
 
+void LyricsManager::abortActiveFetch() {
+  if (auto *reply = std::exchange(activeFetch, nullptr)) {
+    reply->disconnect(this);
+    reply->abort();
+    reply->deleteLater();
+  }
+}
+
+void LyricsManager::abortActiveSearch() {
+  if (auto *reply = std::exchange(activeSearch, nullptr)) {
+    reply->disconnect(this);
+    reply->abort();
+    reply->deleteLater();
+  }
+}
+
+void LyricsManager::invalidatePendingFetch() {
+  ++fetchGeneration;
+  abortActiveFetch();
+  inFlightTracks.clear();
+  m_loading = false;
+  activeFetchForced = false;
+  scheduleNetCleanup();
+}
+
+void LyricsManager::cancelOnlineWork() {
+  const bool hadFetch = m_loading || activeFetch != nullptr || !inFlightTracks.isEmpty();
+  const bool hadSearch = m_searching || activeSearch != nullptr;
+  ++fetchGeneration;
+  ++searchGeneration;
+  abortActiveFetch();
+  abortActiveSearch();
+  inFlightTracks.clear();
+  activeFetchForced = false;
+  scheduleNetCleanup();
+  if (hadFetch) {
+    m_loading = false;
+    if (m_status.startsWith("Looking up")) m_status.clear();
+    emit changed();
+  }
+  if (hadSearch) {
+    m_searching = false;
+    emit searchChanged();
+  }
+}
+
 void LyricsManager::shutdown() {
   if (closing) return;
   closing = true;
+  ++fetchGeneration;
+  ++searchGeneration;
   lineTimer.stop();
   netIdleTimer.stop();
-  if (activeFetch) {
-    activeFetch->abort();
-    activeFetch->deleteLater();
-    activeFetch = nullptr;
-  }
-  if (activeSearch) {
-    activeSearch->abort();
-    activeSearch->deleteLater();
-    activeSearch = nullptr;
-  }
+  abortActiveFetch();
+  abortActiveSearch();
   inFlightTracks.clear();
   if (net) {
     delete net;
@@ -434,19 +517,25 @@ void LyricsManager::mirrorSidecar(const QString &trackId, const QString &text) {
   }
 }
 
-void LyricsManager::saveToStore(const QString &trackId, const QString &text, bool synced, const QString &source,
+bool LyricsManager::saveToStore(const QString &trackId, const QString &text, bool synced, const QString &source,
                                 int offsetMs, bool picked, bool suppressed, qint64 fetchedAt) {
-  if (trackId.isEmpty() || !s) return;
+  if (trackId.isEmpty() || !s) return false;
+  // bind non-null empty strings so SQLite NOT NULL columns accept cleared and empty-cache rows
+  const QString safeText = text.isNull() ? QStringLiteral("") : text;
+  const QString safeSource = source.isNull() ? QStringLiteral("") : source;
   const qint64 now = QDateTime::currentMSecsSinceEpoch();
-  s->exec("INSERT INTO track_lyrics(track,lyrics,isSynced,source,offsetMs,picked,suppressed,fetchedAt,updatedAt) "
-          "VALUES(?,?,?,?,?,?,?,?,?) "
-          "ON CONFLICT(track) DO UPDATE SET lyrics=excluded.lyrics,isSynced=excluded.isSynced,"
-          "source=excluded.source,offsetMs=excluded.offsetMs,picked=excluded.picked,"
-          "suppressed=excluded.suppressed,fetchedAt=excluded.fetchedAt,updatedAt=excluded.updatedAt",
-          {trackId, text, synced ? 1 : 0, source, std::clamp(offsetMs, kMinOffsetMs, kMaxOffsetMs),
-           picked ? 1 : 0, suppressed ? 1 : 0, fetchedAt, now});
-  mirrorSidecar(trackId, text);
+  const bool ok = s->exec(
+      "INSERT INTO track_lyrics(track,lyrics,isSynced,source,offsetMs,picked,suppressed,fetchedAt,updatedAt) "
+      "VALUES(?,?,?,?,?,?,?,?,?) "
+      "ON CONFLICT(track) DO UPDATE SET lyrics=excluded.lyrics,isSynced=excluded.isSynced,"
+      "source=excluded.source,offsetMs=excluded.offsetMs,picked=excluded.picked,"
+      "suppressed=excluded.suppressed,fetchedAt=excluded.fetchedAt,updatedAt=excluded.updatedAt",
+      {trackId, safeText, synced ? 1 : 0, safeSource, std::clamp(offsetMs, kMinOffsetMs, kMaxOffsetMs),
+       picked ? 1 : 0, suppressed ? 1 : 0, fetchedAt, now});
+  if (!ok) return false;
+  mirrorSidecar(trackId, safeText);
   emit lyricsStored(trackId);
+  return true;
 }
 
 void LyricsManager::loadForCurrentTrack(bool forceOnline) {
@@ -457,11 +546,10 @@ void LyricsManager::loadForCurrentTrack(bool forceOnline) {
   const double duration = track.value("duration").toDouble();
 
   if (id.isEmpty()) {
-    if (activeFetch) { activeFetch->abort(); activeFetch = nullptr; }
+    invalidatePendingFetch();
     m_trackId.clear();
     m_audioPath.clear();
     m_trackDuration = 0.0;
-    m_loading = false;
     m_status.clear();
     m_error.clear();
     applyLoaded({}, {}, 0, false, false);
@@ -473,6 +561,7 @@ void LyricsManager::loadForCurrentTrack(bool forceOnline) {
   m_audioPath = path;
   m_trackDuration = duration;
   if (trackChanged) {
+    invalidatePendingFetch();
     m_error.clear();
     m_status.clear();
     clearSearch();
@@ -488,12 +577,24 @@ void LyricsManager::loadForCurrentTrack(bool forceOnline) {
   const qint64 dbFetchedAt = row.value("fetchedAt").toLongLong();
 
   if (!forceOnline) {
+    // keep an explicit user refresh alive when an unrelated library refresh re-emits currentChanged for the same track
+    if (!trackChanged && activeFetchForced && (m_loading || activeFetch != nullptr) && !privateMode()) return;
+
     // priority 1: user-picked or cached lyrics in sqlite
     if (!dbLyrics.trimmed().isEmpty()) {
-      m_loading = false;
+      invalidatePendingFetch();
       m_status.clear();
       m_error.clear();
       applyLoaded(dbLyrics, dbSource, dbOffset, dbPicked, dbSuppressed);
+      return;
+    }
+
+    // respect suppression before checking sidecars, embedded tags, or online
+    if (dbSuppressed) {
+      invalidatePendingFetch();
+      m_status.clear();
+      m_error.clear();
+      applyLoaded({}, {}, dbOffset, dbPicked, true);
       return;
     }
 
@@ -502,9 +603,9 @@ void LyricsManager::loadForCurrentTrack(bool forceOnline) {
       const QString sidecar = readTextFile(candidate);
       if (!sidecar.trimmed().isEmpty()) {
         const ParsedLyrics parsed = parse(sidecar, duration);
+        invalidatePendingFetch();
         saveToStore(id, sidecar, parsed.synced, "sidecar", dbOffset, dbPicked, dbSuppressed,
                     QDateTime::currentMSecsSinceEpoch());
-        m_loading = false;
         m_status.clear();
         m_error.clear();
         applyLoaded(sidecar, "sidecar", dbOffset, dbPicked, dbSuppressed);
@@ -516,9 +617,9 @@ void LyricsManager::loadForCurrentTrack(bool forceOnline) {
     const QString embedded = readEmbeddedLyrics(path);
     if (!embedded.trimmed().isEmpty()) {
       const ParsedLyrics parsed = parse(embedded, duration);
+      invalidatePendingFetch();
       saveToStore(id, embedded, parsed.synced, "embedded", dbOffset, dbPicked, dbSuppressed,
                   QDateTime::currentMSecsSinceEpoch());
-      m_loading = false;
       m_status.clear();
       m_error.clear();
       applyLoaded(embedded, "embedded", dbOffset, dbPicked, dbSuppressed);
@@ -526,19 +627,26 @@ void LyricsManager::loadForCurrentTrack(bool forceOnline) {
     }
 
     // empty state until online lookup completes or skipped
-    applyLoaded({}, {}, dbOffset, dbPicked, dbSuppressed);
-
-    if (dbSuppressed || dbPicked) return;
-    if (!autoFetchEnabled() || privateMode()) return;
+    if (dbSuppressed || dbPicked || !autoFetchEnabled() || privateMode()) {
+      invalidatePendingFetch();
+      m_status.clear();
+      applyLoaded({}, {}, dbOffset, dbPicked, dbSuppressed);
+      return;
+    }
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     if (dbFetchedAt > 0 && (now - dbFetchedAt) < kNegativeCacheTtlMs) {
+      invalidatePendingFetch();
       m_status = "No lyrics found";
-      emit changed();
+      applyLoaded({}, {}, dbOffset, dbPicked, dbSuppressed);
       return;
     }
+
+    applyLoaded({}, {}, dbOffset, dbPicked, dbSuppressed);
   } else {
     if (privateMode()) {
+      invalidatePendingFetch();
+      m_status.clear();
       m_error = "Private mode is enabled";
       emit changed();
       return;
@@ -577,9 +685,17 @@ void LyricsManager::handleRateLimit(QNetworkReply *reply) {
 void LyricsManager::fetchOnlineForTrack(const QVariantMap &track, bool force, bool allowFallbackSearch) {
   const QString id = track.value("id").toString();
   if (id.isEmpty()) return;
+  if (privateMode() || (!force && !autoFetchEnabled())) {
+    invalidatePendingFetch();
+    m_status.clear();
+    if (force && privateMode()) m_error = "Private mode is enabled";
+    emit changed();
+    return;
+  }
   if (inFlightTracks.contains(id)) return;
   const qint64 now = QDateTime::currentMSecsSinceEpoch();
   if (!force && rateLimitedUntilMs > now) {
+    m_loading = false;
     m_status = "Lyrics lookup paused briefly (rate limit)";
     emit changed();
     return;
@@ -591,25 +707,23 @@ void LyricsManager::fetchOnlineForTrack(const QVariantMap &track, bool force, bo
   const int durSec = int(std::llround(track.value("duration").toDouble()));
   if (cleanTitle.isEmpty()) return;
 
-  if (activeFetch) {
-    activeFetch->abort();
-    activeFetch = nullptr;
-  }
+  abortActiveFetch();
 
   const quint64 gen = ++fetchGeneration;
   inFlightTracks.insert(id);
   m_loading = true;
+  activeFetchForced = force;
   m_error.clear();
   m_status = "Looking up lyrics…";
   emit changed();
 
   // try exact /api/get first when artist is known, otherwise jump straight to search
   if (artist.isEmpty()) {
-    fetchFallbackSearch(track, gen);
+    fetchFallbackSearch(track, gen, force);
     return;
   }
 
-  QUrl url("https://lrclib.net/api/get");
+  QUrl url(apiBaseUrl + "/api/get");
   QUrlQuery q;
   q.addQueryItem("track_name", cleanTitle);
   q.addQueryItem("artist_name", artist);
@@ -627,7 +741,7 @@ void LyricsManager::fetchOnlineForTrack(const QVariantMap &track, bool force, bo
   connect(reply, &QNetworkReply::readyRead, reply, [reply] {
     if (reply->bytesAvailable() > kMaxLyricsResponseBytes) reply->abort();
   });
-  connect(reply, &QNetworkReply::finished, this, [this, reply, track, id, gen, allowFallbackSearch] {
+  connect(reply, &QNetworkReply::finished, this, [this, reply, track, id, gen, force, allowFallbackSearch] {
     if (activeFetch == reply) activeFetch = nullptr;
     const int httpCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     handleRateLimit(reply);
@@ -642,6 +756,15 @@ void LyricsManager::fetchOnlineForTrack(const QVariantMap &track, bool force, bo
       return;
     }
 
+    if (privateMode() || (!force && !autoFetchEnabled())) {
+      inFlightTracks.remove(id);
+      m_loading = false;
+      m_status.clear();
+      if (force && privateMode()) m_error = "Private mode is enabled";
+      emit changed();
+      return;
+    }
+
     if (ok && body.size() <= kMaxLyricsResponseBytes) {
       const QJsonObject obj = QJsonDocument::fromJson(body).object();
       const QString syncedStr = obj.value("syncedLyrics").toString().trimmed();
@@ -652,28 +775,38 @@ void LyricsManager::fetchOnlineForTrack(const QVariantMap &track, bool force, bo
         if (isPlausible(parsed, m_trackDuration)) {
           inFlightTracks.remove(id);
           m_loading = false;
+          activeFetchForced = false;
           m_status.clear();
           m_error.clear();
-          saveToStore(id, chosen, parsed.synced, "lrclib", m_offsetMs, false, false,
-                      QDateTime::currentMSecsSinceEpoch());
-          applyLoaded(chosen, "lrclib", m_offsetMs, false, false);
+          if (saveToStore(id, chosen, parsed.synced, "lrclib", m_offsetMs, false, false,
+                          QDateTime::currentMSecsSinceEpoch())) {
+            applyLoaded(chosen, "lrclib", m_offsetMs, false, false);
+          } else {
+            m_error = "Could not save lyrics";
+            emit changed();
+          }
           return;
         }
       }
     }
 
     if (allowFallbackSearch && httpCode != 429) {
-      fetchFallbackSearch(track, gen);
+      fetchFallbackSearch(track, gen, force);
       return;
     }
 
     inFlightTracks.remove(id);
     m_loading = false;
+    activeFetchForced = false;
     if (httpCode == 429) {
       m_error = "LRCLIB rate limit hit; try again shortly";
       m_status.clear();
     } else if (httpCode == 404 || ok) {
-      saveToStore(id, {}, false, {}, m_offsetMs, false, false, QDateTime::currentMSecsSinceEpoch());
+      // never wipe existing or user-picked lyrics on a forced refresh miss
+      if (!force && m_rawText.trimmed().isEmpty() && !m_picked) {
+        saveToStore(id, QStringLiteral(""), false, QStringLiteral(""), m_offsetMs, false, false,
+                    QDateTime::currentMSecsSinceEpoch());
+      }
       m_status = "No lyrics found";
       m_error.clear();
     } else {
@@ -684,12 +817,23 @@ void LyricsManager::fetchOnlineForTrack(const QVariantMap &track, bool force, bo
   });
 }
 
-void LyricsManager::fetchFallbackSearch(const QVariantMap &track, quint64 generation) {
+void LyricsManager::fetchFallbackSearch(const QVariantMap &track, quint64 generation, bool force) {
   const QString id = track.value("id").toString();
+  if (closing || generation != fetchGeneration || id != m_trackId ||
+      privateMode() || (!force && !autoFetchEnabled())) {
+    inFlightTracks.remove(id);
+    if (!closing && id == m_trackId && generation == fetchGeneration) {
+      m_loading = false;
+      m_status.clear();
+      if (force && privateMode()) m_error = "Private mode is enabled";
+      emit changed();
+    }
+    return;
+  }
   const QString cleanTitle = cleanSongTitle(track.value("title").toString()).trimmed();
   const QString artist = cleanLookupArtist(track.value("artist").toString());
 
-  QUrl url("https://lrclib.net/api/search");
+  QUrl url(apiBaseUrl + "/api/search");
   QUrlQuery q;
   q.addQueryItem("track_name", cleanTitle);
   if (!artist.isEmpty()) q.addQueryItem("artist_name", artist);
@@ -705,7 +849,7 @@ void LyricsManager::fetchFallbackSearch(const QVariantMap &track, quint64 genera
   connect(reply, &QNetworkReply::readyRead, reply, [reply] {
     if (reply->bytesAvailable() > kMaxLyricsResponseBytes) reply->abort();
   });
-  connect(reply, &QNetworkReply::finished, this, [this, reply, id, cleanTitle, generation] {
+  connect(reply, &QNetworkReply::finished, this, [this, reply, id, cleanTitle, generation, force] {
     if (activeFetch == reply) activeFetch = nullptr;
     const int httpCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     handleRateLimit(reply);
@@ -718,6 +862,14 @@ void LyricsManager::fetchFallbackSearch(const QVariantMap &track, quint64 genera
 
     if (closing || generation != fetchGeneration || id != m_trackId) return;
     m_loading = false;
+    activeFetchForced = false;
+
+    if (privateMode() || (!force && !autoFetchEnabled())) {
+      m_status.clear();
+      if (force && privateMode()) m_error = "Private mode is enabled";
+      emit changed();
+      return;
+    }
 
     if (!ok || body.size() > kMaxLyricsResponseBytes) {
       m_error = httpCode == 429 ? "LRCLIB rate limit hit; try again shortly"
@@ -762,11 +914,19 @@ void LyricsManager::fetchFallbackSearch(const QVariantMap &track, quint64 genera
       const ParsedLyrics parsed = parse(chosen, m_trackDuration);
       m_status.clear();
       m_error.clear();
-      saveToStore(id, chosen, parsed.synced, "lrclib", m_offsetMs, false, false,
-                  QDateTime::currentMSecsSinceEpoch());
-      applyLoaded(chosen, "lrclib", m_offsetMs, false, false);
+      if (saveToStore(id, chosen, parsed.synced, "lrclib", m_offsetMs, false, false,
+                      QDateTime::currentMSecsSinceEpoch())) {
+        applyLoaded(chosen, "lrclib", m_offsetMs, false, false);
+      } else {
+        m_error = "Could not save lyrics";
+        emit changed();
+      }
     } else {
-      saveToStore(id, {}, false, {}, m_offsetMs, false, false, QDateTime::currentMSecsSinceEpoch());
+      // never wipe existing or user-picked lyrics on a forced refresh miss
+      if (!force && m_rawText.trimmed().isEmpty() && !m_picked) {
+        saveToStore(id, QStringLiteral(""), false, QStringLiteral(""), m_offsetMs, false, false,
+                    QDateTime::currentMSecsSinceEpoch());
+      }
       m_status = "No lyrics found";
       m_error.clear();
       emit changed();
@@ -826,11 +986,14 @@ void LyricsManager::seekToLine(int index) {
 void LyricsManager::setOffsetMs(int ms) {
   const int clamped = std::clamp(ms, kMinOffsetMs, kMaxOffsetMs);
   if (clamped == m_offsetMs) return;
-  m_offsetMs = clamped;
-  if (!m_trackId.isEmpty()) {
-    saveToStore(m_trackId, m_rawText, m_synced, m_source, m_offsetMs, m_picked, m_suppressed,
-                QDateTime::currentMSecsSinceEpoch());
+  if (!m_trackId.isEmpty() &&
+      !saveToStore(m_trackId, m_rawText, m_synced, m_source, clamped, m_picked, m_suppressed,
+                   QDateTime::currentMSecsSinceEpoch())) {
+    m_error = "Could not save lyrics offset";
+    emit changed();
+    return;
   }
+  m_offsetMs = clamped;
   emit changed();
   rescheduleTimer();
 }
@@ -851,10 +1014,9 @@ void LyricsManager::refresh() {
 }
 
 void LyricsManager::clearSearch() {
-  if (activeSearch) {
-    activeSearch->abort();
-    activeSearch = nullptr;
-  }
+  ++searchGeneration;
+  abortActiveSearch();
+  scheduleNetCleanup();
   if (!m_searchResults.isEmpty() || m_searching || !m_searchError.isEmpty()) {
     m_searchResults.clear();
     m_searching = false;
@@ -873,10 +1035,7 @@ void LyricsManager::searchOnline(const QString &query, const QString &artist) {
   const QString qText = query.trimmed();
   const QString aText = artist.trimmed();
   if (qText.isEmpty() && aText.isEmpty()) return;
-  if (activeSearch) {
-    activeSearch->abort();
-    activeSearch = nullptr;
-  }
+  abortActiveSearch();
 
   const quint64 gen = ++searchGeneration;
   m_searching = true;
@@ -884,7 +1043,7 @@ void LyricsManager::searchOnline(const QString &query, const QString &artist) {
   m_searchResults.clear();
   emit searchChanged();
 
-  QUrl url("https://lrclib.net/api/search");
+  QUrl url(apiBaseUrl + "/api/search");
   QUrlQuery q;
   if (!aText.isEmpty()) {
     q.addQueryItem("track_name", qText);
@@ -946,6 +1105,26 @@ void LyricsManager::searchOnline(const QString &query, const QString &artist) {
   });
 }
 
+QString LyricsManager::writeEmbeddedLyricsGuarded(const QString &audioPath, const QString &lyricsText) {
+  const QVariantMap token = beforeFileWrite ? beforeFileWrite({audioPath}) : QVariantMap{};
+  const QString err = writeEmbeddedLyrics(audioPath, lyricsText);
+  if (err.isEmpty() && s) {
+    const QFileInfo updated(audioPath);
+    const QString identity = fileIdentity(audioPath);
+    if (updated.isFile() && !identity.isEmpty()) {
+      if (!m_trackId.isEmpty() && audioPath == m_audioPath) {
+        s->exec("UPDATE tracks SET size=?,mtime=?,identity=? WHERE id=?",
+                {updated.size(), updated.lastModified().toMSecsSinceEpoch(), identity, m_trackId});
+      } else {
+        s->exec("UPDATE tracks SET size=?,mtime=?,identity=? WHERE path=?",
+                {updated.size(), updated.lastModified().toMSecsSinceEpoch(), identity, audioPath});
+      }
+    }
+  }
+  if (afterFileWrite) afterFileWrite(token);
+  return err;
+}
+
 void LyricsManager::pickSearchResult(int index) {
   if (m_trackId.isEmpty() || index < 0 || index >= m_searchResults.size()) return;
   const auto item = m_searchResults[index].toMap();
@@ -954,47 +1133,81 @@ void LyricsManager::pickSearchResult(int index) {
   const QString text = !syncedStr.isEmpty() ? syncedStr : plainStr;
   if (text.isEmpty()) return;
 
+  invalidatePendingFetch();
   const ParsedLyrics parsed = parse(text, m_trackDuration);
+  if (!saveToStore(m_trackId, text, parsed.synced, "lrclib", 0, true, false,
+                   QDateTime::currentMSecsSinceEpoch())) {
+    m_error = "Could not save lyrics";
+    emit changed();
+    return;
+  }
   m_error.clear();
   m_status.clear();
-  saveToStore(m_trackId, text, parsed.synced, "lrclib", 0, true, false, QDateTime::currentMSecsSinceEpoch());
   applyLoaded(text, "lrclib", 0, true, false);
-  if (embedOnSaveEnabled() && !m_audioPath.isEmpty()) writeEmbeddedLyrics(m_audioPath, text);
+  if (embedOnSaveEnabled() && !m_audioPath.isEmpty()) {
+    const QString embedErr = writeEmbeddedLyricsGuarded(m_audioPath, text);
+    if (!embedErr.isEmpty()) {
+      m_error = embedErr;
+      emit changed();
+    }
+  }
 }
 
 void LyricsManager::saveManualLyrics(const QString &text) {
   if (m_trackId.isEmpty()) return;
+  invalidatePendingFetch();
   const QString trimmed = text.trimmed();
   const ParsedLyrics parsed = parse(trimmed, m_trackDuration);
+  const QString src = trimmed.isEmpty() ? QStringLiteral("") : QStringLiteral("manual");
+  if (!saveToStore(m_trackId, trimmed, parsed.synced, src, m_offsetMs, !trimmed.isEmpty(), false,
+                   QDateTime::currentMSecsSinceEpoch())) {
+    m_error = "Could not save lyrics";
+    emit changed();
+    return;
+  }
   m_error.clear();
   m_status.clear();
-  saveToStore(m_trackId, trimmed, parsed.synced, trimmed.isEmpty() ? QString() : QStringLiteral("manual"),
-              m_offsetMs, !trimmed.isEmpty(), false, QDateTime::currentMSecsSinceEpoch());
-  applyLoaded(trimmed, trimmed.isEmpty() ? QString() : QStringLiteral("manual"), m_offsetMs, !trimmed.isEmpty(), false);
-  if (embedOnSaveEnabled() && !m_audioPath.isEmpty() && !trimmed.isEmpty())
-    writeEmbeddedLyrics(m_audioPath, trimmed);
+  applyLoaded(trimmed, src, m_offsetMs, !trimmed.isEmpty(), false);
+  if (embedOnSaveEnabled() && !m_audioPath.isEmpty() && !trimmed.isEmpty()) {
+    const QString embedErr = writeEmbeddedLyricsGuarded(m_audioPath, trimmed);
+    if (!embedErr.isEmpty()) {
+      m_error = embedErr;
+      emit changed();
+    }
+  }
 }
 
 void LyricsManager::clearLyrics(bool suppressAuto) {
   if (m_trackId.isEmpty()) return;
+  invalidatePendingFetch();
+  if (!saveToStore(m_trackId, QStringLiteral(""), false, QStringLiteral(""), 0, false, suppressAuto,
+                   QDateTime::currentMSecsSinceEpoch())) {
+    m_error = "Could not clear lyrics";
+    emit changed();
+    return;
+  }
   m_error.clear();
   m_status.clear();
-  saveToStore(m_trackId, {}, false, {}, 0, false, suppressAuto, QDateTime::currentMSecsSinceEpoch());
-  applyLoaded({}, {}, 0, false, suppressAuto);
+  applyLoaded(QStringLiteral(""), QStringLiteral(""), 0, false, suppressAuto);
 }
 
 void LyricsManager::setSuppressed(bool suppress) {
   if (m_trackId.isEmpty() || m_suppressed == suppress) return;
+  if (suppress) invalidatePendingFetch();
+  if (!saveToStore(m_trackId, m_rawText, m_synced, m_source, m_offsetMs, m_picked, suppress,
+                   QDateTime::currentMSecsSinceEpoch())) {
+    m_error = "Could not save lyrics preference";
+    emit changed();
+    return;
+  }
   m_suppressed = suppress;
-  saveToStore(m_trackId, m_rawText, m_synced, m_source, m_offsetMs, m_picked, m_suppressed,
-              QDateTime::currentMSecsSinceEpoch());
   emit changed();
 }
 
 QVariantMap LyricsManager::embedCurrentIntoFile() {
   if (m_trackId.isEmpty() || m_audioPath.isEmpty()) return {{"ok", false}, {"error", "No local song loaded"}};
   if (m_rawText.trimmed().isEmpty()) return {{"ok", false}, {"error", "No lyrics to embed"}};
-  const QString err = writeEmbeddedLyrics(m_audioPath, m_rawText);
+  const QString err = writeEmbeddedLyricsGuarded(m_audioPath, m_rawText);
   if (!err.isEmpty()) return {{"ok", false}, {"error", err}};
   return {{"ok", true}, {"message", "Embedded lyrics into audio file"}};
 }

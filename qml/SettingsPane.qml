@@ -371,14 +371,20 @@ Item {
                             Accessible.name: Theme.t("settings.playback.pauseFadeDuration")
                         }
                         AppField {
+                            id: pauseFadeSecondsField
                             objectName: "pauseFadeSeconds"
                             Layout.preferredWidth: 80
-                            text: (app.settings.pauseFadeMs / 1000).toFixed(2)
                             validator: DoubleValidator { bottom: 0.05; top: 5; decimals: 2; locale: "C" }
+                            Binding {
+                                target: pauseFadeSecondsField
+                                property: "text"
+                                value: (app.settings.pauseFadeMs / 1000).toFixed(2)
+                                when: !pauseFadeSecondsField.activeFocus
+                                restoreMode: Binding.RestoreNone
+                            }
                             onEditingFinished: {
                                 const value = Number(text);
                                 if (isFinite(value) && value >= 0.05 && value <= 5) app.setSetting("pauseFadeMs", Math.round(value * 1000));
-                                else text = (app.settings.pauseFadeMs / 1000).toFixed(2);
                             }
                             Accessible.name: Theme.t("settings.playback.fadeDurationSeconds")
                         }
@@ -406,14 +412,20 @@ Item {
                             Accessible.name: Theme.t("settings.playback.transitionFadeDuration")
                         }
                         AppField {
+                            id: crossfadeSecondsField
                             objectName: "crossfadeSeconds"
                             Layout.preferredWidth: 80
-                            text: (Math.max(1000, app.settings.crossfadeMs || 3000) / 1000).toFixed(1)
                             validator: DoubleValidator { bottom: 1.0; top: 8.0; decimals: 1; locale: "C" }
+                            Binding {
+                                target: crossfadeSecondsField
+                                property: "text"
+                                value: (Math.max(1000, app.settings.crossfadeMs || 3000) / 1000).toFixed(1)
+                                when: !crossfadeSecondsField.activeFocus
+                                restoreMode: Binding.RestoreNone
+                            }
                             onEditingFinished: {
                                 const value = Number(text);
                                 if (isFinite(value) && value >= 1.0 && value <= 8.0) app.setSetting("crossfadeMs", Math.round(value * 1000));
-                                else text = (Math.max(1000, app.settings.crossfadeMs || 3000) / 1000).toFixed(1);
                             }
                             Accessible.name: Theme.t("settings.playback.transitionFadeSeconds")
                         }
@@ -594,6 +606,15 @@ Item {
             id: storageSection
             spacing: Theme.pageGap
             property string pendingClearFolder: ""
+            property int pendingClearCount: -1
+            property string pendingClearError: ""
+            function openClearFolder(path) {
+                pendingClearFolder = path;
+                const preview = app.previewClearMusicFolder(path);
+                pendingClearCount = preview.ok ? (preview.count || 0) : -1;
+                pendingClearError = preview.ok ? "" : (preview.message || "");
+                clearFolderDialog.open();
+            }
             property string clearStatus: ""
             property string repairStatus: ""
             Component.onDestruction: pane.modalActive = false
@@ -667,7 +688,7 @@ Item {
                                     glyph: "trash-2"
                                     hint: Theme.t("settings.library.trashFolder")
                                     enabled: modelData.available && !library.scanning && !library.trashing && !app.sync.busy && !app.backup.busy
-                                    onClicked: { storageSection.pendingClearFolder = modelData.path; clearFolderDialog.open(); }
+                                    onClicked: storageSection.openClearFolder(modelData.path)
                                 }
                                 FlatButton {
                                     glyph: "x"
@@ -773,7 +794,7 @@ Item {
                             outlined: true
                             danger: true
                             enabled: !!app.settings.musicDir && !library.scanning && !library.trashing && !app.sync.busy && !app.backup.busy
-                            onClicked: { storageSection.pendingClearFolder = app.settings.musicDir; clearFolderDialog.open(); }
+                            onClicked: storageSection.openClearFolder(app.settings.musicDir)
                         }
                     }
                     Label {
@@ -881,6 +902,17 @@ Item {
                         Layout.fillWidth: true
                     }
                     Label {
+                        visible: storageSection.pendingClearCount >= 0 || !!storageSection.pendingClearError
+                        text: storageSection.pendingClearError
+                              ? storageSection.pendingClearError
+                              : Theme.t(storageSection.pendingClearCount === 1 ? "common.audioFiles.one" : "common.audioFiles.other",
+                                        {count: storageSection.pendingClearCount})
+                        color: storageSection.pendingClearError ? Theme.danger : Theme.text
+                        font.weight: Font.Medium
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                    }
+                    Label {
                         text: Theme.t("settings.library.clearFolderDesc")
                         color: Theme.muted
                         wrapMode: Text.WordWrap
@@ -891,6 +923,7 @@ Item {
                         glyph: "trash-2"
                         outlined: true
                         danger: true
+                        enabled: !storageSection.pendingClearError
                         Layout.alignment: Qt.AlignRight
                         onClicked: {
                             const res = app.clearMusicFolder(storageSection.pendingClearFolder);
@@ -1168,10 +1201,10 @@ Item {
                             spacing: 4
                             Label { text: Theme.t("settings.about.devDiagnostics"); color: Theme.text; font.pixelSize: 12; font.weight: Font.Medium }
                             Label { text: (aboutSection.diag.os || "") + " · Qt " + (aboutSection.diag.qt || "") + " · " + (aboutSection.diag.graphics || ""); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                            Label { text: "RAM: " + (aboutSection.diag.memory || "—"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                            Label { text: "Library: " + (aboutSection.diag.library || "—"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                            Label { text: "Audio: " + (aboutSection.diag.audio || "—"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                            Label { text: "Sync: " + (aboutSection.diag.sync || "—"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Label { text: "RAM: " + (aboutSection.diag.memory || "-"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Label { text: "Library: " + (aboutSection.diag.library || "-"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Label { text: "Audio: " + (aboutSection.diag.audio || "-"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Label { text: "Sync: " + (aboutSection.diag.sync || "-"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             Label { visible: !!(aboutSection.diag.scanDetail); text: aboutSection.diag.scanDetail || ""; color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                         }
                     }

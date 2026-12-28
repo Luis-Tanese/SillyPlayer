@@ -59,7 +59,7 @@ import dev.sillyplayer.media.pitchEffectLabel
 import dev.sillyplayer.online.thumbnailCandidates
 
 fun time(milliseconds: Long): String {
-    if (milliseconds < 0) return "—"
+    if (milliseconds < 0) return "-"
     val s = milliseconds / 1000
     return "%d:%02d".format(s / 60, s % 60)
 }

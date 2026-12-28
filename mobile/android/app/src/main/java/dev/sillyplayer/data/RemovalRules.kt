@@ -26,8 +26,8 @@ fun changedTrackFields(a: JsonElement?, b: JsonElement?): List<String> {
     if (left == null || right == null) return if (left == right) emptyList() else listOf("deletion")
     return reviewedTrackFields.filter { key ->
         val x = left[key]; val y = right[key]
-        val xn = (x as? JsonPrimitive)?.doubleOrNull
-        val yn = (y as? JsonPrimitive)?.doubleOrNull
+        val xn = (x as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull
+        val yn = (y as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull
         if (xn != null && yn != null) kotlin.math.abs(xn - yn) > .000001 else x != y
     }
 }

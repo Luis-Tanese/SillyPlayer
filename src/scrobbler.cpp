@@ -113,12 +113,18 @@ void Scrobbler::releaseNetwork() {
 QNetworkReply *Scrobbler::postLastFm(QMap<QString, QString> params, int timeoutMs) {
   params["api_sig"] = signLastFmParams(params, lfmApiSecret);
   params["format"] = "json";
-  QUrlQuery body;
-  for (auto it = params.cbegin(); it != params.cend(); ++it) body.addQueryItem(it.key(), it.value());
+  // percent-encode explicitly so '+' becomes '%2B' and never decodes as a space in form data
+  QByteArray body;
+  for (auto it = params.cbegin(); it != params.cend(); ++it) {
+    if (!body.isEmpty()) body.append('&');
+    body.append(QUrl::toPercentEncoding(it.key()));
+    body.append('=');
+    body.append(QUrl::toPercentEncoding(it.value()));
+  }
   QNetworkRequest req{QUrl("https://ws.audioscrobbler.com/2.0/")};
   req.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
   req.setTransferTimeout(timeoutMs);
-  return netManager()->post(req, body.toString(QUrl::FullyEncoded).toUtf8());
+  return netManager()->post(req, body);
 }
 
 void Scrobbler::dropQueued(const QList<qint64> &ids) {
@@ -139,12 +145,19 @@ void Scrobbler::reloadSettings() {
   lfmApiKey = sanitizeHeaderToken(s->setting("lastFmApiKey", "").toString());
   lfmApiSecret = sanitizeHeaderToken(s->setting("lastFmApiSecret", "").toString());
   lfmSessionKey = sanitizeHeaderToken(s->setting("lastFmSessionKey", "").toString());
-  if (!privateMode && queuedCount() > 0 && (lbReady() || lfmReady()))
+  if (privateMode) {
+    retryTimer.stop();
+  } else if (queuedCount() > 0 && (lbReady() || lfmReady())) {
     QTimer::singleShot(1500, this, &Scrobbler::flushQueue);
+  }
 }
 
 int Scrobbler::queuedCount() const {
   return s ? s->rows("SELECT COUNT(*) AS n FROM scrobble_queue").value(0).toMap().value("n").toInt() : 0;
+}
+
+bool Scrobbler::hasQueued(const QString &service) const {
+  return s && !s->rows("SELECT 1 FROM scrobble_queue WHERE service=? LIMIT 1", {service}).isEmpty();
 }
 
 void Scrobbler::setStatus(const QString &text) {
@@ -193,7 +206,7 @@ void Scrobbler::flushQueue() {
 }
 
 void Scrobbler::flushListenBrainz() {
-  if (!s || lbFlushing || !lbReady()) return;
+  if (!s || privateMode || lbFlushing || !lbReady()) return;
   const auto rows = s->rows("SELECT id,title,artist,album,duration,listenedAt FROM scrobble_queue WHERE service='listenbrainz' ORDER BY id ASC LIMIT 50");
   if (rows.isEmpty()) return;
   lbFlushing = true;
@@ -205,23 +218,61 @@ void Scrobbler::flushListenBrainz() {
     batch << ScrobbleTrack{r["title"].toString(), r["artist"].toString(), r["album"].toString(), r["duration"].toInt(), r["listenedAt"].toLongLong()};
   }
   auto *reply = netManager()->post(lbRequest("/1/submit-listens"), buildListenBrainzPayload(batch, false));
-  connect(reply, &QNetworkReply::finished, this, [this, reply, ids] {
+  connect(reply, &QNetworkReply::finished, this, [this, reply, ids, batch] {
     reply->deleteLater();
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (reply->error() == QNetworkReply::NoError && status >= 200 && status < 300) {
+      dropQueued(ids);
+      lbFlushing = false;
+      if (!privateMode && hasQueued("listenbrainz")) QTimer::singleShot(300, this, &Scrobbler::flushListenBrainz);
+    } else if (status == 400) {
+      if (batch.size() <= 1) {
+        dropQueued(ids);
+        lbFlushing = false;
+        if (!privateMode && hasQueued("listenbrainz")) QTimer::singleShot(300, this, &Scrobbler::flushListenBrainz);
+      } else {
+        // retry entries individually so one malformed listen never drops the other 49
+        flushListenBrainzSingle(ids, batch, 0);
+      }
+    } else if (status == 401) {
+      lbFlushing = false;
+      setStatus("ListenBrainz token rejected - check your token in Settings");
+    } else {
+      lbFlushing = false;
+      if (!privateMode && !retryTimer.isActive()) retryTimer.start(60000);
+    }
+  });
+}
+
+void Scrobbler::flushListenBrainzSingle(const QList<qint64> &ids, const QList<ScrobbleTrack> &tracks, int idx) {
+  if (!s || privateMode || !lbReady()) {
     lbFlushing = false;
+    return;
+  }
+  if (idx >= ids.size() || idx >= tracks.size()) {
+    lbFlushing = false;
+    if (!privateMode && hasQueued("listenbrainz")) QTimer::singleShot(300, this, &Scrobbler::flushListenBrainz);
+    return;
+  }
+  auto *reply = netManager()->post(lbRequest("/1/submit-listens"), buildListenBrainzPayload({tracks[idx]}, false));
+  connect(reply, &QNetworkReply::finished, this, [this, reply, ids, tracks, idx] {
+    reply->deleteLater();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     if ((reply->error() == QNetworkReply::NoError && status >= 200 && status < 300) || status == 400) {
-      dropQueued(ids);
-      if (status != 400 && queuedCount() > 0) QTimer::singleShot(300, this, &Scrobbler::flushListenBrainz);
+      dropQueued({ids[idx]});
+      flushListenBrainzSingle(ids, tracks, idx + 1);
     } else if (status == 401) {
-      setStatus("ListenBrainz token rejected — check your token in Settings");
-    } else if (!retryTimer.isActive()) {
-      retryTimer.start(60000);
+      lbFlushing = false;
+      setStatus("ListenBrainz token rejected - check your token in Settings");
+    } else {
+      lbFlushing = false;
+      if (!privateMode && !retryTimer.isActive()) retryTimer.start(60000);
     }
   });
 }
 
 void Scrobbler::flushLastFm() {
-  if (!s || lfmFlushing || !lfmReady()) return;
+  if (!s || privateMode || lfmFlushing || !lfmReady()) return;
   const auto rows = s->rows("SELECT id,title,artist,album,duration,listenedAt FROM scrobble_queue WHERE service='lastfm' ORDER BY id ASC LIMIT 50");
   if (rows.isEmpty()) return;
   lfmFlushing = true;
@@ -244,10 +295,10 @@ void Scrobbler::flushLastFm() {
     const int err = QJsonDocument::fromJson(reply->readAll()).object().value("error").toInt(0);
     if (reply->error() == QNetworkReply::NoError && err == 0) {
       dropQueued(ids);
-      if (queuedCount() > 0) QTimer::singleShot(300, this, &Scrobbler::flushLastFm);
+      if (!privateMode && hasQueued("lastfm")) QTimer::singleShot(300, this, &Scrobbler::flushLastFm);
     } else if (err == 9) {
-      setStatus("Last.fm session expired — reconnect in Settings");
-    } else if (!retryTimer.isActive()) {
+      setStatus("Last.fm session expired - reconnect in Settings");
+    } else if (!privateMode && !retryTimer.isActive()) {
       retryTimer.start(60000);
     }
   });

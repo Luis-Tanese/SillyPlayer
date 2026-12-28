@@ -34,17 +34,28 @@ inline bool artistSetsOverlap(const QSet<QString> &a, const QSet<QString> &b) {
   return false;
 }
 
-inline QVector<SmartShuffleItem> filterSmartShuffleExclusions(
+inline QPair<QVector<SmartShuffleItem>, QVector<SmartShuffleItem>> partitionSmartShuffleExclusions(
     const QVector<SmartShuffleItem> &items, const QSet<QString> &excludedIds,
     const QSet<QString> &excludedArtistsLower) {
-  if (excludedIds.isEmpty() && excludedArtistsLower.isEmpty()) return items;
-  QVector<SmartShuffleItem> kept;
-  for (const auto &it : items)
+  if (excludedIds.isEmpty() && excludedArtistsLower.isEmpty()) return {items, {}};
+  QVector<SmartShuffleItem> kept, excluded;
+  kept.reserve(items.size());
+  for (const auto &it : items) {
     if ((it.trackId.isEmpty() || !excludedIds.contains(it.trackId)) &&
         !artistSetsOverlap(normalizedArtistTokens(it.artist), excludedArtistsLower))
       kept.append(it);
+    else
+      excluded.append(it);
+  }
   // fall back to full pool if everything is excluded so playback never stalls
-  return kept.isEmpty() ? items : kept;
+  if (kept.isEmpty()) return {items, {}};
+  return {kept, excluded};
+}
+
+inline QVector<SmartShuffleItem> filterSmartShuffleExclusions(
+    const QVector<SmartShuffleItem> &items, const QSet<QString> &excludedIds,
+    const QSet<QString> &excludedArtistsLower) {
+  return partitionSmartShuffleExclusions(items, excludedIds, excludedArtistsLower).first;
 }
 
 // picks less recently heard songs first while avoiding back to back same artist
@@ -138,19 +149,24 @@ QVector<int> smartShuffleOrder(const QVector<SmartShuffleItem> &items,
   while ((highestBit << 1) <= n) highestBit <<= 1;
 
   auto bitSample = [&]() -> int {
-    if (bitTotal <= 0.0) return activeList.last();
+    auto uniformFallback = [&]() -> int {
+      std::uniform_int_distribution<int> pick(0, activeList.size() - 1);
+      return activeList[pick(rng)];
+    };
+    if (bitTotal <= 0.0) return uniformFallback();
     double target = unit(rng) * bitTotal;
     int idx = 0;
     for (int step = highestBit; step > 0; step >>= 1) {
       const int next = idx + step;
-      if (next <= n && bit[next] < target) {
+      // use <= so target == 0.0 skips dead zero-weight slots instead of biasing to the tail
+      if (next <= n && bit[next] <= target) {
         idx = next;
         target -= bit[next];
       }
     }
     int candidate = idx; // 0-based index is (idx + 1) - 1 = idx
     if (candidate >= n || pool[candidate].activePos < 0) {
-      return activeList.last();
+      return uniformFallback();
     }
     return candidate;
   };

@@ -21,10 +21,6 @@ AppDialog {
         localName.text = online.playlist.title || Theme.t("browse.playlist.defaultName");
         dialog.open();
     }
-    Connections {
-        target: online.playlist
-        function onOpened() { dialog.openWithState(); }
-    }
     ColumnLayout {
         anchors.fill: parent
         spacing: 10

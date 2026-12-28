@@ -12,6 +12,7 @@
 #include <QUrlQuery>
 #include <algorithm>
 #include <cmath>
+#include <utility>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
 
@@ -47,6 +48,21 @@ QString stripJoinWords(const QString &slug) {
     if (!kJoinWords.contains(w)) out << w;
   }
   return out.join(' ');
+}
+
+bool containsArtistSlug(const QString &haystack, const QString &needle) {
+  const QStringList nTokens = tokenize(needle);
+  if (nTokens.isEmpty() || haystack.isEmpty()) return false;
+  const QStringList hTokens = tokenize(haystack);
+  if (nTokens.size() > hTokens.size()) return false;
+  for (int i = 0; i <= hTokens.size() - nTokens.size(); ++i) {
+    bool match = true;
+    for (int j = 0; j < nTokens.size(); ++j) {
+      if (hTokens[i + j] != nTokens[j]) { match = false; break; }
+    }
+    if (match) return true;
+  }
+  return false;
 }
 } // namespace
 
@@ -125,15 +141,17 @@ double scoreCandidate(const Target &target, const Candidate &cand, bool isrcMatc
   if (!mainArtistSlug.isEmpty()) {
     const QString cleanMain = stripJoinWords(mainArtistSlug);
     const QString cleanUp = stripJoinWords(uploaderSlug);
-    artistMatch = ratio(basedSort(cleanMain, cleanUp), basedSort(cleanUp, cleanMain));
-    if (artistMatch < 70.0 && candRawSlug.contains(cleanMain)) artistMatch = std::max(artistMatch, 85.0);
+    if (!cleanMain.isEmpty()) {
+      artistMatch = ratio(basedSort(cleanMain, cleanUp), basedSort(cleanUp, cleanMain));
+      if (artistMatch < 70.0 && containsArtistSlug(candRawSlug, cleanMain)) artistMatch = std::max(artistMatch, 85.0);
+    }
     if (!target.artists.isEmpty() && target.artists.size() > 1) {
       double extraSum = 0.0;
       for (const auto &art : target.artists) {
         const QString aSlug = stripJoinWords(slugify(art));
         if (aSlug.isEmpty()) continue;
         double s = ratio(basedSort(aSlug, cleanUp), basedSort(cleanUp, aSlug));
-        if (candRawSlug.contains(aSlug) || cleanUp.contains(aSlug)) s = std::max(s, 90.0);
+        if (containsArtistSlug(candRawSlug, aSlug) || containsArtistSlug(cleanUp, aSlug)) s = std::max(s, 90.0);
         extraSum += s;
       }
       artistMatch = std::max(artistMatch, (artistMatch + extraSum / double(target.artists.size())) * 0.5);
@@ -146,11 +164,15 @@ double scoreCandidate(const Target &target, const Candidate &cand, bool isrcMatc
   if (cand.verified) avg = std::min(100.0, avg + 4.0);
 
   // exponential duration decay matches spotdl: 0s=100, 3s=74, 7s=50, 14s=25
-  if (target.durationSec > 1.0 && cand.durationSec > 1.0) {
-    const double timeMatch = 100.0 * std::exp(-0.1 * std::abs(target.durationSec - cand.durationSec));
-    if (timeMatch < 25.0) return -1.0;
-    if (timeMatch < 50.0 && avg < 75.0) return -1.0;
-    if (!isrcMatch && avg <= 85.0) avg = (avg + timeMatch) * 0.5;
+  if (target.durationSec > 1.0) {
+    if (cand.durationSec <= 1.0) {
+      if (!isrcMatch) avg -= 15.0;
+    } else {
+      const double timeMatch = 100.0 * std::exp(-0.1 * std::abs(target.durationSec - cand.durationSec));
+      if (timeMatch < 25.0) return -1.0;
+      if (timeMatch < 50.0 && avg < 75.0) return -1.0;
+      if (!isrcMatch && avg <= 85.0) avg = (avg + timeMatch) * 0.5;
+    }
   }
 
   if (target.explicitState >= 0 && cand.explicitState >= 0 && target.explicitState != cand.explicitState)
@@ -245,6 +267,38 @@ QString generateSpotifyTotp(const QString &secretStr, qint64 timestampMs) {
   return QString("%1").arg(code, 6, 10, QLatin1Char('0'));
 }
 
+QString unescapeJsString(const QString &raw) {
+  QString out;
+  out.reserve(raw.size());
+  for (int i = 0; i < raw.size(); ++i) {
+    if (raw[i] == '\\' && i + 1 < raw.size()) {
+      const QChar next = raw[++i];
+      if (next == '\\') out.append('\\');
+      else if (next == '"') out.append('"');
+      else if (next == '\'') out.append('\'');
+      else if (next == 'n') out.append('\n');
+      else if (next == 'r') out.append('\r');
+      else if (next == 't') out.append('\t');
+      else if (next == 'x' && i + 2 < raw.size()) {
+        bool ok = false;
+        const uint code = raw.mid(i + 1, 2).toUInt(&ok, 16);
+        if (ok) { out.append(QChar(code)); i += 2; }
+        else out.append(next);
+      } else if (next == 'u' && i + 4 < raw.size()) {
+        bool ok = false;
+        const uint code = raw.mid(i + 1, 4).toUInt(&ok, 16);
+        if (ok) { out.append(QChar(code)); i += 4; }
+        else out.append(next);
+      } else {
+        out.append(next);
+      }
+    } else {
+      out.append(raw[i]);
+    }
+  }
+  return out;
+}
+
 QString largestImageUrl(const QJsonArray &sources) {
   QString best;
   int bestW = -1;
@@ -308,7 +362,7 @@ QVariantMap SpotifyImporter::parseUrl(const QString &input) {
   }
 
   const QUrl u(trimmed);
-  if (!u.isValid() || (u.scheme() != "http" && u.scheme() != "https")) return {};
+  if (!u.isValid() || !u.userInfo().isEmpty() || (u.scheme() != "http" && u.scheme() != "https")) return {};
   const QString host = u.host().toLower();
   if (host == "spotify.link" || host == "spoti.fi") {
     return {{"kind", "short"}, {"id", ""}, {"url", trimmed}};
@@ -367,6 +421,7 @@ QVariantMap SpotifyImporter::parseEmbedHtml(const QByteArray &html, const QStrin
     for (const auto &v : list) {
       const QJsonObject item = v.toObject();
       const QString uri = item.value("uri").toString();
+      if (!uri.startsWith("spotify:track:")) continue;
       const QString tid = uri.section(':', 2, 2);
       const QString tTitle = item.value("title").toString();
       const QString subtitle = item.value("subtitle").toString();
@@ -419,10 +474,11 @@ void SpotifyImporter::scheduleNetCleanup() {
 
 void SpotifyImporter::abortActive() {
   pageDelayTimer.stop();
-  if (activeReply) {
-    activeReply->abort();
-    activeReply->deleteLater();
-    activeReply = nullptr;
+  // detach and disconnect before abort so a synchronous finished signal cannot clear activeReply first
+  if (auto *reply = std::exchange(activeReply, nullptr)) {
+    reply->disconnect(this);
+    reply->abort();
+    reply->deleteLater();
   }
   scheduleNetCleanup();
 }
@@ -472,6 +528,7 @@ void SpotifyImporter::load(const QString &input) {
 
   const quint64 gen = ++requestGen;
   m_loading = true;
+  autoSelectMissing = true;
   source = parsed.value("url").toString();
   m_kind = parsed.value("kind").toString();
   m_id = parsed.value("id").toString();
@@ -637,6 +694,8 @@ void SpotifyImporter::fetchWebPlayerBundle(const QString &bundleUrl, qint64 serv
       const auto fb = fallbackTotpSecrets().first();
       bestVer = fb.version;
       bestSecret = fb.secret;
+    } else {
+      bestSecret = unescapeJsString(bestSecret);
     }
     requestWebToken(bestSecret, bestVer, serverTimeSec, gen);
   });
@@ -763,11 +822,18 @@ void SpotifyImporter::fetchPlaylistPage(quint64 gen) {
     if (gen != requestGen) return;
 
     if (!ok || body.isEmpty()) {
+      if (httpCode == 401) {
+        cachedToken.clear();
+        tokenExpiresMs = 0;
+      }
       if (rows.isEmpty()) {
         fetchEmbed("playlist", m_id, gen);
         return;
       }
-      finishLoading(httpCode == 429 ? "Spotify rate limited further pages; loaded partial playlist" : QString());
+      const QString msg = httpCode == 429
+          ? QStringLiteral("Spotify rate limited further pages; loaded partial playlist")
+          : QStringLiteral("Could not load remaining Spotify pages; loaded partial playlist");
+      finishLoading(msg);
       return;
     }
 
@@ -827,27 +893,29 @@ void SpotifyImporter::appendTracks(const QVariantList &tracks, bool reset) {
     rows.clear();
     selected.clear();
   }
-  const bool initial = rows.isEmpty();
   for (const auto &v : tracks) {
     auto item = v.toMap();
     const QString tid = item.value("id").toString();
     const bool alreadyLocal = ownerOnline && !tid.isEmpty() && ownerOnline->hasSpotifyTrackInLibrary(tid);
     item["inLibrary"] = alreadyLocal;
     rows << item;
-    if (initial && item.value("selectable").toBool() && !alreadyLocal)
+    if (autoSelectMissing && item.value("selectable").toBool() && !alreadyLocal)
       selected.insert(item.value("key").toString());
-  }
-  if (initial && selected.isEmpty()) {
-    for (const auto &v : rows) {
-      const auto item = v.toMap();
-      if (item.value("selectable").toBool()) selected.insert(item.value("key").toString());
-    }
   }
   emit changed();
 }
 
 void SpotifyImporter::finishLoading(const QString &statusMsg) {
   m_loading = false;
+  if (autoSelectMissing) {
+    if (selected.isEmpty()) {
+      for (const auto &v : rows) {
+        const auto item = v.toMap();
+        if (item.value("selectable").toBool()) selected.insert(item.value("key").toString());
+      }
+    }
+    autoSelectMissing = false;
+  }
   if (!statusMsg.isEmpty()) m_status = statusMsg;
   else if (rows.isEmpty()) m_status = "No accessible tracks found (check that the playlist is public)";
   else m_status.clear();
@@ -855,6 +923,7 @@ void SpotifyImporter::finishLoading(const QString &statusMsg) {
 }
 
 void SpotifyImporter::toggle(const QString &key) {
+  autoSelectMissing = false;
   for (const auto &v : rows) {
     const auto item = v.toMap();
     if (item.value("key").toString() == key && item.value("selectable").toBool()) {
@@ -867,6 +936,7 @@ void SpotifyImporter::toggle(const QString &key) {
 }
 
 void SpotifyImporter::toggleAll() {
+  autoSelectMissing = false;
   if (allSelected()) selected.clear();
   else {
     for (const auto &v : rows) {
@@ -878,6 +948,7 @@ void SpotifyImporter::toggleAll() {
 }
 
 void SpotifyImporter::selectNotInLibrary() {
+  autoSelectMissing = false;
   selected.clear();
   for (const auto &v : rows) {
     const auto item = v.toMap();
@@ -924,6 +995,7 @@ QVariantMap SpotifyImporter::download(const QString &audioKind, const QString &d
 
 void SpotifyImporter::dismiss() {
   cancel();
+  autoSelectMissing = false;
   rows.clear();
   selected.clear();
   m_status = source.isEmpty() ? QString() : QStringLiteral("Load the link to choose songs");
@@ -932,6 +1004,7 @@ void SpotifyImporter::dismiss() {
 
 void SpotifyImporter::cancel() {
   ++requestGen;
+  autoSelectMissing = false;
   abortActive();
   if (m_loading) {
     m_loading = false;

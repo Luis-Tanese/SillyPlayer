@@ -60,6 +60,11 @@ public:
 
   void setTrackProvider(std::function<QVariantMap()> provider) { currentTrackProvider = std::move(provider); }
   void setSettingsProvider(std::function<QVariantMap()> provider) { settingsProvider = std::move(provider); }
+  void setFileWriteHooks(std::function<QVariantMap(const QStringList &)> beforeWrite,
+                         std::function<void(const QVariantMap &)> afterWrite) {
+    beforeFileWrite = std::move(beforeWrite);
+    afterFileWrite = std::move(afterWrite);
+  }
 
   QString trackId() const { return m_trackId; }
   QVariantList lines() const { return m_linesVariant; }
@@ -80,9 +85,11 @@ public:
   QString searchError() const { return m_searchError; }
 
   void setPanelActive(bool active);
+  void setApiBaseUrl(const QString &baseUrl) { apiBaseUrl = baseUrl; }
   void loadForCurrentTrack(bool forceOnline = false);
   void reloadFromStore();
   void onTrackMetadataUpdated(const QString &id);
+  void cancelOnlineWork();
   void shutdown();
 
   Q_INVOKABLE void seekToLine(int index);
@@ -110,6 +117,8 @@ private:
   Player *p;
   std::function<QVariantMap()> currentTrackProvider;
   std::function<QVariantMap()> settingsProvider;
+  std::function<QVariantMap(const QStringList &)> beforeFileWrite;
+  std::function<void(const QVariantMap &)> afterFileWrite;
 
   QString m_trackId;
   QString m_audioPath;
@@ -141,17 +150,23 @@ private:
   QSet<QString> inFlightTracks;
   qint64 rateLimitedUntilMs = 0;
   bool closing = false;
+  bool activeFetchForced = false;
   quint64 fetchGeneration = 0;
   quint64 searchGeneration = 0;
+  QString apiBaseUrl = QStringLiteral("https://lrclib.net");
 
   QNetworkAccessManager *ensureNet();
   void scheduleNetCleanup();
+  void abortActiveFetch();
+  void abortActiveSearch();
+  void invalidatePendingFetch();
   void applyLoaded(const QString &text, const QString &source, int offsetMs, bool picked, bool suppressed);
-  void saveToStore(const QString &trackId, const QString &text, bool synced, const QString &source,
+  bool saveToStore(const QString &trackId, const QString &text, bool synced, const QString &source,
                    int offsetMs, bool picked, bool suppressed, qint64 fetchedAt);
   void mirrorSidecar(const QString &trackId, const QString &text);
   void fetchOnlineForTrack(const QVariantMap &track, bool force, bool allowFallbackSearch);
-  void fetchFallbackSearch(const QVariantMap &track, quint64 generation);
+  void fetchFallbackSearch(const QVariantMap &track, quint64 generation, bool force);
+  QString writeEmbeddedLyricsGuarded(const QString &audioPath, const QString &lyricsText);
   void handleRateLimit(QNetworkReply *reply);
   void rescheduleTimer();
   int findActiveLine(double positionMs) const;

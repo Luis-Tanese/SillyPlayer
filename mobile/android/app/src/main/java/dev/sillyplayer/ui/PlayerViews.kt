@@ -610,7 +610,12 @@ fun SongActionDialog(
                     "like" -> g.task { g.library.like(track.id) }
                     "excludeTrack" -> {
                         var added = false
-                        g.prefs.update { p -> added = track.id !in p.excludedShuffleTracks; p.copy(excludedShuffleTracks = if (added) p.excludedShuffleTracks + track.id else p.excludedShuffleTracks - track.id) }
+                        g.prefs.update { p ->
+                            added = track.id !in p.excludedShuffleTracks
+                            p.withShuffleBlacklist(
+                                tracks = if (added) p.excludedShuffleTracks + track.id else p.excludedShuffleTracks - track.id
+                            )
+                        }
                         g.message.value = if (added) "Excluded song from Smart Shuffle" else "Included song in Smart Shuffle"
                     }
                     "excludeArtist" -> {
@@ -619,7 +624,9 @@ fun SongActionDialog(
                             var added = false
                             g.prefs.update { p ->
                                 added = p.excludedShuffleArtists.none { it.equals(primary, true) }
-                                p.copy(excludedShuffleArtists = if (added) p.excludedShuffleArtists + primary else p.excludedShuffleArtists.filterNot { it.equals(primary, true) })
+                                p.withShuffleBlacklist(
+                                    artists = if (added) p.excludedShuffleArtists + primary else p.excludedShuffleArtists.filterNot { it.equals(primary, true) }
+                                )
                             }
                             g.message.value = if (added) "Excluded $primary from Smart Shuffle" else "Included $primary in Smart Shuffle"
                         }

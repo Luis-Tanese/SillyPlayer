@@ -16,6 +16,7 @@ import androidx.media3.exoplayer.*
 import androidx.media3.exoplayer.audio.*
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ShuffleOrder
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import kotlin.random.Random
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.room.withTransaction
@@ -23,6 +24,8 @@ import dev.sillyplayer.Graph
 import dev.sillyplayer.data.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 
 data class PlaybackState(
@@ -70,19 +73,29 @@ class PlaybackEngine(private val g: Graph) {
             }
     private val trackSelector = DefaultTrackSelector(g.context)
     val ready = CompletableDeferred<Unit>()
+    @Volatile private var googleVideoIpFamily = 0
     // googlevideo throttles plain GETs without a Range header to ~30 KiB/s, so attach bytes=0- when exoplayer omits it
     private val httpSource =
         OkHttpDataSource.Factory(
             g.online.http
                 .newBuilder()
+                .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
                 .callTimeout(0, java.util.concurrent.TimeUnit.SECONDS)
+                .dns(dev.sillyplayer.online.GoogleVideoFamilyDns { googleVideoIpFamily })
                 .addInterceptor { chain ->
                     val req = chain.request()
                     val host = req.url.host.lowercase()
+                    val path = req.url.encodedPath
+                    val isProgressiveGoogleVideo =
+                        (host == "googlevideo.com" || host.endsWith(".googlevideo.com")) &&
+                            host != "manifest.googlevideo.com" &&
+                            path.contains("/videoplayback") &&
+                            !path.contains("/sq/")
                     val needsRange =
                         req.method == "GET" &&
                             req.header("Range") == null &&
-                            (host == "googlevideo.com" || host.endsWith(".googlevideo.com"))
+                            isProgressiveGoogleVideo
                     chain.proceed(
                         if (needsRange) req.newBuilder().header("Range", "bytes=0-").build()
                         else req
@@ -98,6 +111,7 @@ class PlaybackEngine(private val g: Graph) {
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(DefaultDataSource.Factory(g.context, httpSource))
+                    .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(1))
             )
             .setLoadControl(
                 DefaultLoadControl.Builder()
@@ -190,7 +204,19 @@ class PlaybackEngine(private val g: Graph) {
     private var replayGainJob: Job? = null
     private var smartShuffle = false
     @Volatile private var lastPlayedByTrack: Map<String, Long> = emptyMap()
-    private var lastPlayedLoaded = false
+    @Volatile private var lastPlayedLoaded = false
+    private val lastPlayedMutex = Mutex()
+
+    private suspend fun ensureLastPlayedLoaded() {
+        if (lastPlayedLoaded) return
+        lastPlayedMutex.withLock {
+            if (lastPlayedLoaded) return
+            lastPlayedByTrack = withContext(Dispatchers.IO) {
+                g.dao.trackLastPlayed().associate { it.track to it.lastPlayed }
+            }
+            lastPlayedLoaded = true
+        }
+    }
     private var duckAudio = true
     private var previewGain: Pair<String, Float>? = null
     private var sleepFired = 0L
@@ -203,6 +229,7 @@ class PlaybackEngine(private val g: Graph) {
     private var onlineRecoveryTrackId = ""
     private var onlineRecoveryAttempts = 0
     private var onlineRecoveryJob: Job? = null
+    private var onlineLoadWatchdog: Job? = null
     private var sessionOccurrence: String? = null
     private var counted = 0L
     private data class PlaybackPrefsSnapshot(
@@ -252,16 +279,22 @@ class PlaybackEngine(private val g: Graph) {
                                 if (firstEligible >= 0) {
                                     changingQueue = true
                                     try {
-                                        val nextOrder = buildShuffleOrder(local.shuffleOrder)
-                                        val jumpId = nextOrder.drop(1).firstOrNull { id ->
+                                        val candidateOrder = buildShuffleOrder(local.shuffleOrder, local.index)
+                                        val jumpId = candidateOrder.drop(1).firstOrNull { id ->
                                             local.entries.firstOrNull { it.id == id }?.let { !isSmartShuffleExcluded(it.track) } == true
                                         }
                                         val jumpIdx = local.entries.indexOfFirst { it.id == jumpId }.takeIf { it >= 0 } ?: firstEligible
-                                        player.seekTo(jumpIdx, 0L)
+                                        // anchor the reshuffled order on the chosen eligible song instead of the excluded one
+                                        val nextOrder = buildShuffleOrder(local.shuffleOrder, jumpIdx)
+                                        applyShuffleOrder(nextOrder)
                                         local = local.copy(index = jumpIdx)
+                                        player.seekTo(jumpIdx, 0L)
                                     } finally {
                                         changingQueue = false
                                     }
+                                    save()
+                                    // let the SEEK transition callback handle listening, fades, and publish once
+                                    return
                                 }
                             }
                         }
@@ -309,8 +342,15 @@ class PlaybackEngine(private val g: Graph) {
 
                 override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                     if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM && owner == "music") {
-                        val index = if (mode == 1) player.currentMediaItemIndex else player.nextMediaItemIndex
+                        val index = if (mode == 1) player.currentMediaItemIndex else resolveNextMusicIndex()
                         if (index in local.entries.indices) selectMusic(index, 0, true, fadeIn = crossfadeMs > 0)
+                    }
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState != Player.STATE_BUFFERING) {
+                        onlineLoadWatchdog?.cancel()
+                        onlineLoadWatchdog = null
                     }
                 }
 
@@ -319,6 +359,8 @@ class PlaybackEngine(private val g: Graph) {
                     listeningRunning = isPlaying && owner == "music"
                     advancing.value = isPlaying
                     if (isPlaying) {
+                        onlineLoadWatchdog?.cancel()
+                        onlineLoadWatchdog = null
                         maybeNotifyNowPlaying()
                         decoderRecoveryAttempts = 0
                         if (owner == "online") {
@@ -357,6 +399,8 @@ class PlaybackEngine(private val g: Graph) {
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    onlineLoadWatchdog?.cancel()
+                    onlineLoadWatchdog = null
                     val diagnostic = playbackDiagnostic(error.errorCodeName, error)
                     android.util.Log.e("SillyPlayer", diagnostic)
                     g.playbackError.value = diagnostic
@@ -391,6 +435,8 @@ class PlaybackEngine(private val g: Graph) {
                             onlineRecoveryJob?.cancel()
                             onlineRecoveryJob =
                                 scope.launch {
+                                    // evictAll closes sockets synchronously, so keep it off the main thread
+                                    withContext(Dispatchers.IO) { g.online.http.connectionPool.evictAll() }
                                     delay(if (attempt == 1) 400L else 2000L)
                                     if (owner == "online" && online?.id == trackId) {
                                         g.online.refreshActiveStream(resumePos, skipInnerTube = attempt >= 2)
@@ -501,13 +547,7 @@ class PlaybackEngine(private val g: Graph) {
                 excludedShuffleTracks = nextExclTracks
                 excludedShuffleArtists = nextExclArtists
                 excludedArtistsLower = nextExclArtists.flatMap { splitArtists(it) }.map { it.trim().lowercase(java.util.Locale.ROOT) }.filter { it.isNotEmpty() }.toSet()
-                if (smartShuffle && !lastPlayedLoaded) {
-                    lastPlayedLoaded = true
-                    lastPlayedByTrack =
-                        withContext(Dispatchers.IO) {
-                            g.dao.trackLastPlayed().associate { it.track to it.lastPlayed }
-                        }
-                }
+                if (smartShuffle) ensureLastPlayedLoaded()
                 applyPlaybackMode(requestedMode ?: p.mode)
                 if (smartChanged && mode == 2 && local.entries.size > 1) {
                     val previous = upcomingPlaybackQueue(local.entries, local.index, mode, local.shuffleOrder).map { it.id }
@@ -517,6 +557,8 @@ class PlaybackEngine(private val g: Graph) {
                     } finally { changingQueue = false }
                     refreshQueueOrder()
                     save()
+                } else if (smartChanged) {
+                    refreshQueueOrder()
                 }
                 val newCrossfade = p.crossfadeMs.coerceIn(0, 8000)
                 if (newCrossfade != crossfadeMs) {
@@ -556,6 +598,12 @@ class PlaybackEngine(private val g: Graph) {
                         p.queue.entries.map { it.trackId }.distinct().chunked(400)
                             .flatMap { g.dao.tracksByIds(it) }.associateBy { it.id }
                     }
+                // sync smart shuffle flags before restoring the persisted queue so cold start never misses exclusions
+                smartShuffle = p.smartShuffle
+                excludedShuffleTracks = p.excludedShuffleTracks.toSet()
+                excludedShuffleArtists = p.excludedShuffleArtists.toSet()
+                excludedArtistsLower = excludedShuffleArtists.flatMap { splitArtists(it) }.map { it.trim().lowercase(java.util.Locale.ROOT) }.filter { it.isNotEmpty() }.toSet()
+                if (smartShuffle) ensureLastPlayedLoaded()
                 // a user selection made during disk loading takes precedence over saved playback
                 if (local.entries.isEmpty()) {
                     val restored = restoreQueue(p.queue, indexed)
@@ -590,23 +638,64 @@ class PlaybackEngine(private val g: Graph) {
     private var excludedShuffleTracks: Set<String> = emptySet()
     private var excludedShuffleArtists: Set<String> = emptySet()
     private var excludedArtistsLower: Set<String> = emptySet()
+    private var viewSmartShuffle = false
+    private var viewExcludedTracks: Set<String> = emptySet()
+    private var viewExcludedArtists: Set<String> = emptySet()
 
     private fun isSmartShuffleExcluded(track: Track) =
         (excludedShuffleTracks.isNotEmpty() || excludedArtistsLower.isNotEmpty()) &&
             isExcludedFromSmartShuffle(track, excludedShuffleTracks, excludedArtistsLower)
 
-    private fun buildShuffleOrder(previous: List<String>): List<String> =
+    private fun resolveNextMusicIndex(): Int {
+        if (local.entries.isEmpty()) return -1
+        if (mode == 2 && smartShuffle && (excludedShuffleTracks.isNotEmpty() || excludedArtistsLower.isNotEmpty())) {
+            val curIdx = player.currentMediaItemIndex.takeIf { it in local.entries.indices } ?: local.index.coerceIn(local.entries.indices)
+            val (target, needsReshuffle) =
+                smartShuffleStepTarget(local.entries, curIdx, local.shuffleOrder, forward = true, isExcluded = ::isSmartShuffleExcluded)
+            if (needsReshuffle) {
+                var jumpIdx = -1
+                changingQueue = true
+                try {
+                    val candidateOrder = buildShuffleOrder(local.shuffleOrder, curIdx)
+                    val jumpId = candidateOrder.drop(1).firstOrNull { id ->
+                        local.entries.firstOrNull { it.id == id }?.let { !isSmartShuffleExcluded(it.track) } == true
+                    }
+                    jumpIdx = local.entries.indexOfFirst { it.id == jumpId }.takeIf { it >= 0 } ?: target
+                    val nextOrder = buildShuffleOrder(local.shuffleOrder, jumpIdx)
+                    applyShuffleOrder(nextOrder)
+                    local = local.copy(index = curIdx)
+                } finally { changingQueue = false }
+                save()
+                if (jumpIdx in local.entries.indices) return jumpIdx
+            }
+            if (target in local.entries.indices) return target
+        }
+        return player.nextMediaItemIndex.takeIf { it >= 0 } ?: 0
+    }
+
+    private fun resolvePreviousMusicIndex(): Int {
+        if (local.entries.isEmpty()) return -1
+        if (mode == 2 && smartShuffle && (excludedShuffleTracks.isNotEmpty() || excludedArtistsLower.isNotEmpty())) {
+            val curIdx = player.currentMediaItemIndex.takeIf { it in local.entries.indices } ?: local.index.coerceIn(local.entries.indices)
+            val (target, _) =
+                smartShuffleStepTarget(local.entries, curIdx, local.shuffleOrder, forward = false, isExcluded = ::isSmartShuffleExcluded)
+            if (target in local.entries.indices) return target
+        }
+        return player.previousMediaItemIndex.takeIf { it >= 0 } ?: player.currentMediaItemIndex
+    }
+
+    private fun buildShuffleOrder(previous: List<String>, anchorIndex: Int = local.index): List<String> =
         if (smartShuffle) smartShuffledQueueOrder(
             local.entries,
-            local.index,
+            anchorIndex,
             previous,
             lastPlayedByTrack,
             excludedTrackIds = excludedShuffleTracks,
             excludedArtists = excludedShuffleArtists,
         )
-        else shuffledQueueOrder(local.entries, local.index, previous)
+        else shuffledQueueOrder(local.entries, anchorIndex, previous)
 
-    private fun applyPlaybackMode(value: Int) {
+    private fun applyPlaybackMode(value: Int, preserveShuffle: Boolean = false) {
         val wasShuffle = player.shuffleModeEnabled
         mode = value.coerceIn(0, 2)
         if (owner != "music") {
@@ -616,8 +705,8 @@ class PlaybackEngine(private val g: Graph) {
         val repeat = if (mode == 1) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_ALL
         changingQueue = true
         try {
-            if (mode == 2 && !wasShuffle) {
-                val previous=upcomingPlaybackQueue(local.entries,local.index,0,local.shuffleOrder).map { it.id }
+            if (mode == 2 && !wasShuffle && !preserveShuffle) {
+                val previous = upcomingPlaybackQueue(local.entries, local.index, 0, local.shuffleOrder).map { it.id }
                 applyShuffleOrder(buildShuffleOrder(previous))
             }
             if (player.repeatMode != repeat) player.repeatMode = repeat
@@ -659,14 +748,21 @@ class PlaybackEngine(private val g: Graph) {
         }
         lastPlayerShuffle = activeOrder
         if (local.entries !== viewEntries || local.shuffleOrder !== viewShuffle ||
-            local.index != viewIndex || mode != viewMode || owner != viewOwner) {
+            local.index != viewIndex || mode != viewMode || owner != viewOwner ||
+            smartShuffle != viewSmartShuffle || excludedShuffleTracks != viewExcludedTracks ||
+            excludedShuffleArtists != viewExcludedArtists) {
             val queueMode = if (mode == 1 && player.shuffleModeEnabled) 2 else mode
-            upcoming = upcomingPlaybackQueue(local.entries, local.index, queueMode, local.shuffleOrder)
+            upcoming = visibleUpcomingPlaybackQueue(
+                local.entries, local.index, queueMode, local.shuffleOrder, smartShuffle, ::isSmartShuffleExcluded
+            )
             viewEntries = local.entries
             viewShuffle = local.shuffleOrder
             viewIndex = local.index
             viewMode = mode
             viewOwner = owner
+            viewSmartShuffle = smartShuffle
+            viewExcludedTracks = excludedShuffleTracks
+            viewExcludedArtists = excludedShuffleArtists
         }
         return orderChanged
     }
@@ -875,24 +971,28 @@ class PlaybackEngine(private val g: Graph) {
         if (player.playbackParameters != parameters) player.playbackParameters = parameters
     }
 
-    // drain the old audio before a different song effect or transition fade can reach the output
+    // drain the old audio before a different song effect, transition fade, or excluded Smart Shuffle tail can reach the output
     private fun updateTransitionBoundary() {
         val current = currentTrack()
         val next = if (owner == "music" && mode != 1)
             local.entries.getOrNull(player.nextMediaItemIndex)?.track else current
+        val nextExcluded =
+            owner == "music" && mode == 2 && smartShuffle && next != null &&
+                isSmartShuffleExcluded(next) && local.entries.any { !isSmartShuffleExcluded(it.track) }
         player.setPauseAtEndOfMediaItems(
-            current != null &&
-                next != null &&
-                shouldPauseAtMediaBoundary(
-                    owner,
-                    crossfadeMs,
-                    current.speed,
-                    current.nightcore,
-                    current.volumePercent,
-                    next.speed,
-                    next.nightcore,
-                    next.volumePercent,
-                )
+            nextExcluded ||
+                (current != null &&
+                    next != null &&
+                    shouldPauseAtMediaBoundary(
+                        owner,
+                        crossfadeMs,
+                        current.speed,
+                        current.nightcore,
+                        current.volumePercent,
+                        next.speed,
+                        next.nightcore,
+                        next.volumePercent,
+                    ))
         )
     }
 
@@ -977,6 +1077,11 @@ class PlaybackEngine(private val g: Graph) {
     }
 
     fun pause(fading: Boolean = true) {
+        // cancel stream-error retry backoff so pausing never auto-resumes playback
+        onlineRecoveryJob?.cancel()
+        onlineRecoveryJob = null
+        onlineLoadWatchdog?.cancel()
+        onlineLoadWatchdog = null
         if (fading && g.prefs.state.value.pauseFade && player.isPlaying) {
             if (fade != null) return
             fade =
@@ -1034,11 +1139,17 @@ class PlaybackEngine(private val g: Graph) {
 
     fun leaveBrowse() {
         onlineRecoveryJob?.cancel()
+        onlineRecoveryJob = null
+        onlineLoadWatchdog?.cancel()
+        onlineLoadWatchdog = null
         if (owner == "online") pause(false)
     }
 
     fun exitOnline() {
         onlineRecoveryJob?.cancel()
+        onlineRecoveryJob = null
+        onlineLoadWatchdog?.cancel()
+        onlineLoadWatchdog = null
         if (owner != "online") return
         saveOnline()
         if (local.entries.isNotEmpty()) restoreLocal(false)
@@ -1094,6 +1205,8 @@ class PlaybackEngine(private val g: Graph) {
 
     private fun restoreLocal(play: Boolean, precomputedItems: List<MediaItem>? = null) {
         if (local.entries.isEmpty()) return
+        onlineLoadWatchdog?.cancel()
+        onlineLoadWatchdog = null
         state.value = state.value.copy(error = "")
         // pause callbacks checkpoint the old player queue, retain the requested selection
         val requested = local
@@ -1113,9 +1226,11 @@ class PlaybackEngine(private val g: Graph) {
         changingQueue = true
         try {
             player.setMediaItems(precomputedItems ?: local.entries.map(::item), index, local.position)
-            applyShuffleOrder(savedShuffle)
+            // rebuild Smart Shuffle whenever a fresh queue starts while shuffle is already enabled
+            if (savedShuffle.isNotEmpty()) applyShuffleOrder(savedShuffle)
+            else if (mode == 2 && local.entries.size > 1) applyShuffleOrder(buildShuffleOrder(emptyList()))
         } finally { changingQueue = false }
-        applyPlaybackMode(mode)
+        applyPlaybackMode(mode, preserveShuffle = savedShuffle.isNotEmpty() || (mode == 2 && local.entries.size > 1))
         refreshQueueOrder()
         player.prepare()
         updateTransitionBoundary()
@@ -1128,6 +1243,7 @@ class PlaybackEngine(private val g: Graph) {
         context: List<Track>,
         name: String = "Songs",
         selectedIndex: Int = context.indexOfFirst { it.id == track.id },
+        startPositionMs: Long = 0L,
     ) {
         val selection = playableSelection(context, track, selectedIndex)
         if (selection == null) {
@@ -1139,11 +1255,12 @@ class PlaybackEngine(private val g: Graph) {
         val same = owner == "music" && currentTrack()?.id == track.id &&
             player.mediaItemCount > 0 && sameContext && local.index == selected
         if (same) {
+            if (startPositionMs > 0L) seek(startPositionMs, music = true)
             resetFade()
             player.play()
             return
         }
-        val preserved = 0L
+        val preserved = startPositionMs.coerceAtLeast(0L)
         saveOnline()
         if (!same) flushListening()
         val retained = if (same) player.currentMediaItem?.mediaId else null
@@ -1171,8 +1288,12 @@ class PlaybackEngine(private val g: Graph) {
     ) {
         onlineHeaders = headers
         onlineMime = mime
+        googleVideoIpFamily = dev.sillyplayer.online.extractSignedIpFamily(track.uri)
         httpSource.setDefaultRequestProperties(headers)
         onlineRecoveryJob?.cancel()
+        onlineRecoveryJob = null
+        onlineLoadWatchdog?.cancel()
+        onlineLoadWatchdog = null
         if (onlineRecoveryTrackId != track.id) {
             onlineRecoveryTrackId = track.id
             onlineRecoveryAttempts = 0
@@ -1205,6 +1326,28 @@ class PlaybackEngine(private val g: Graph) {
         player.prepare()
         applyTrack()
         player.play()
+        // recover automatically if a googlevideo edge stalls in initial buffering without throwing an error
+        onlineLoadWatchdog =
+            scope.launch {
+                delay(20_000L)
+                if (owner != "online" || online?.id != track.id || player.isPlaying ||
+                    player.playbackState != Player.STATE_BUFFERING
+                ) return@launch
+                withContext(Dispatchers.IO) { g.online.http.connectionPool.evictAll() }
+                if (owner != "online" || online?.id != track.id || player.isPlaying ||
+                    player.playbackState != Player.STATE_BUFFERING
+                ) return@launch
+                if (track.sourceProvider != "direct" && onlineRecoveryAttempts < 2) {
+                    onlineRecoveryAttempts++
+                    val attempt = onlineRecoveryAttempts
+                    g.online.refreshActiveStream(onlinePosition, skipInnerTube = attempt >= 2)
+                } else {
+                    player.stop()
+                    val msg = "Stream timed out while loading. Tap retry."
+                    g.message.value = msg
+                    publish(msg)
+                }
+            }
         refreshQueueOrder()
         publish()
     }
@@ -1214,8 +1357,8 @@ class PlaybackEngine(private val g: Graph) {
             resetFade()
             restoreLocal(false)
         }
-        val next = player.nextMediaItemIndex.takeIf { it >= 0 } ?: 0
-        selectMusic(next, 0, true)
+        val next = resolveNextMusicIndex()
+        if (next in local.entries.indices) selectMusic(next, 0, true)
     }
 
     fun previous() {
@@ -1224,8 +1367,8 @@ class PlaybackEngine(private val g: Graph) {
             restoreLocal(false)
         }
         val previous = if (player.currentPosition > 3000) player.currentMediaItemIndex
-            else player.previousMediaItemIndex.takeIf { it >= 0 } ?: player.currentMediaItemIndex
-        selectMusic(previous, 0, true)
+            else resolvePreviousMusicIndex()
+        if (previous in local.entries.indices) selectMusic(previous, 0, true)
     }
 
     fun seek(position: Long, music: Boolean = true) {
@@ -1348,7 +1491,8 @@ class PlaybackEngine(private val g: Graph) {
         val fromView = upcoming.indexOfFirst { it.id == occurrence }
         val toView = upcoming.indexOfFirst { it.id == target }
         if (fromView <= 0 || toView <= 0 || fromView == toView) return
-        if (mode == 2) {
+        val queueMode = if (mode == 1 && player.shuffleModeEnabled) 2 else mode
+        if (queueMode == 2) {
             val order = upcoming.map { it.id }.toMutableList()
             order.add(toView, order.removeAt(fromView))
             applyShuffleOrder(order)
@@ -1540,7 +1684,8 @@ class PlaybackEngine(private val g: Graph) {
     }
 
     private fun trackDurationSec(t: Track) =
-        if (t.duration > 0.0) t.duration.toInt() else (player.duration / 1000L).toInt().coerceAtLeast(0)
+        if (t.duration > 0.0) t.duration.toInt()
+        else (player.duration.coerceAtLeast(0L) / 1000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
 
     private fun maybeNotifyNowPlaying() {
         if (!player.isPlaying || g.prefs.state.value.privateMode) return
@@ -1659,6 +1804,10 @@ class PlaybackEngine(private val g: Graph) {
 
     fun resetLibrary() {
         pendingSave?.cancel()
+        onlineRecoveryJob?.cancel()
+        onlineRecoveryJob = null
+        onlineLoadWatchdog?.cancel()
+        onlineLoadWatchdog = null
         playSession = null
         counted = 0
         sessionOccurrence = null

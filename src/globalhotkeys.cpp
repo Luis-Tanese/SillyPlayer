@@ -10,6 +10,9 @@
 #ifdef SILLYPLAYER_X11
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
+#ifdef Q_OS_LINUX
+#include <X11/XF86keysym.h>
+#endif
 #if __has_include(<xcb/xcb.h>)
 #include <xcb/xcb.h>
 #define SILLY_HAS_XCB 1
@@ -160,6 +163,14 @@ KeySym qtKeyToX11Sym(int key) {
     case Qt::Key_Plus: return XK_plus;
     case Qt::Key_Minus: return XK_minus;
     case Qt::Key_Equal: return XK_equal;
+#ifdef XF86XK_AudioPlay
+    case Qt::Key_MediaPlay: return XF86XK_AudioPlay;
+    case Qt::Key_MediaPause: return XF86XK_AudioPause;
+    case Qt::Key_MediaTogglePlayPause: return XF86XK_AudioPlay;
+    case Qt::Key_MediaStop: return XF86XK_AudioStop;
+    case Qt::Key_MediaNext: return XF86XK_AudioNext;
+    case Qt::Key_MediaPrevious: return XF86XK_AudioPrev;
+#endif
     default: return NoSymbol;
   }
 }
@@ -393,16 +404,25 @@ void GlobalHotkeys::applyRegistrations() {
   int nextId = 0x5100;
   int registeredCount = 0;
   int conflictCount = 0;
+  int unsupportedCount = 0;
   for (const auto &s : specs()) {
     const QString seq = m_bindings.value(s.id).toString().trimmed();
     if (seq.isEmpty()) continue;
     Qt::KeyboardModifiers mods = Qt::NoModifier;
     int qtKey = 0;
-    if (!parseShortcut(seq, &mods, &qtKey)) continue;
+    if (!parseShortcut(seq, &mods, &qtKey)) {
+      m_conflicts[s.id] = true;
+      ++unsupportedCount;
+      continue;
+    }
 #ifdef Q_OS_WIN
     const UINT vk = qtKeyToWinVk(qtKey);
     const UINT winMods = qtModsToWin(mods);
-    if (vk == 0) continue;
+    if (vk == 0) {
+      m_conflicts[s.id] = true;
+      ++unsupportedCount;
+      continue;
+    }
     const int id = nextId++;
     if (RegisterHotKey(nullptr, id, winMods, vk)) {
       m_active << ActiveRegistration{id, s.id, vk, winMods};
@@ -414,10 +434,18 @@ void GlobalHotkeys::applyRegistrations() {
     }
 #elif defined(SILLYPLAYER_X11)
     Display *dpy = x11Display();
-    if (!dpy) continue;
+    if (!dpy) {
+      m_conflicts[s.id] = true;
+      ++unsupportedCount;
+      continue;
+    }
     const KeySym sym = qtKeyToX11Sym(qtKey);
     const KeyCode code = sym == NoSymbol ? 0 : XKeysymToKeycode(dpy, sym);
-    if (code == 0) continue;
+    if (code == 0) {
+      m_conflicts[s.id] = true;
+      ++unsupportedCount;
+      continue;
+    }
     const unsigned int xMods = qtModsToX11(mods);
     const Window root = DefaultRootWindow(dpy);
     static constexpr unsigned int lockMasks[] = {0, Mod2Mask, LockMask, Mod2Mask | LockMask};
@@ -444,8 +472,12 @@ void GlobalHotkeys::applyRegistrations() {
     Q_UNUSED(nextId);
 #endif
   }
-  if (conflictCount > 0) {
+  if (conflictCount > 0 && unsupportedCount > 0) {
+    m_status = QString("Active (%1) · %2 in use · %3 unsupported").arg(m_backend).arg(conflictCount).arg(unsupportedCount);
+  } else if (conflictCount > 0) {
     m_status = QString("Active (%1) · %2 in use by another app").arg(m_backend).arg(conflictCount);
+  } else if (unsupportedCount > 0) {
+    m_status = QString("Active (%1) · %2 unsupported").arg(m_backend).arg(unsupportedCount);
   } else if (registeredCount > 0) {
     m_status = QString("Active (%1 · %2 bound)").arg(m_backend).arg(registeredCount);
   } else {

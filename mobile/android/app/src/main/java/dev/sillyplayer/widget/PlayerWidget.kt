@@ -40,12 +40,22 @@ data class WidgetState(
 
 class PlayerWidget : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
+        val appContext = context.applicationContext
         val pending = goAsync()
         executor.execute {
+            val state = load(appContext)
+            var needsRemoteFetch = false
             try {
-                render(context, load(context), ids)
+                needsRemoteFetch = isRemoteArt(state.art) && cachedRemoteArtworkFile(appContext, state.art) == null
+                // render cached art or placeholder first so the broadcast finishes without waiting on network io
+                render(appContext, state, ids, allowNetwork = false)
             } finally {
                 pending.finish()
+            }
+            if (needsRemoteFetch && ids.isNotEmpty()) {
+                if (cachedRemoteArtwork(appContext, state.art) != null) {
+                    render(appContext, state, ids, allowNetwork = false)
+                }
             }
         }
     }
@@ -134,22 +144,39 @@ class PlayerWidget : AppWidgetProvider() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
-        private fun cachedRemoteArtwork(context: Context, value: String): File? {
+        private fun isRemoteArt(value: String): Boolean {
+            if (value.isBlank()) return false
+            val scheme = Uri.parse(value).scheme
+            return scheme == "http" || scheme == "https"
+        }
+
+        private fun remoteArtworkTarget(context: Context, value: String): File {
             val dir = File(context.cacheDir, "widget-art").also { it.mkdirs() }
             val key =
                 MessageDigest.getInstance("SHA-256")
                     .digest(value.toByteArray())
                     .joinToString("") { "%02x".format(it) }
                     .take(32)
-            val target = File(dir, "$key.img")
+            return File(dir, "$key.img")
+        }
+
+        private fun cachedRemoteArtworkFile(context: Context, value: String): File? {
+            val target = remoteArtworkTarget(context, value)
             if (target.isFile && target.length() > 0L) {
                 target.setLastModified(System.currentTimeMillis())
                 return target
             }
+            return null
+        }
+
+        private fun cachedRemoteArtwork(context: Context, value: String): File? {
+            cachedRemoteArtworkFile(context, value)?.let { return it }
+            val target = remoteArtworkTarget(context, value)
+            val dir = target.parentFile ?: return null
             for (candidate in thumbnailCandidates(value)) {
                 val parsed = Uri.parse(candidate)
                 if (parsed.scheme != "http" && parsed.scheme != "https") continue
-                val tmp = File(dir, "$key.tmp")
+                val tmp = File(dir, "${target.nameWithoutExtension}.tmp")
                 val ok =
                     runCatching {
                             val conn =
@@ -181,7 +208,14 @@ class PlayerWidget : AppWidgetProvider() {
                             }
                         }
                         .getOrDefault(false)
-                if (ok && tmp.renameTo(target)) {
+                val validImage =
+                    ok &&
+                        runCatching {
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            FileInputStream(tmp).use { BitmapFactory.decodeStream(it, null, bounds) }
+                            bounds.outWidth > 0 && bounds.outHeight > 0
+                        }.getOrDefault(false)
+                if (validImage && tmp.renameTo(target)) {
                     // keep widget thumbnail cache bounded on disk
                     val entries = dir.listFiles()?.filter { it.isFile && it.name.endsWith(".img") }.orEmpty()
                     if (entries.size > 24) {
@@ -194,13 +228,15 @@ class PlayerWidget : AppWidgetProvider() {
             return null
         }
 
-        private fun artwork(context: Context, value: String): Bitmap? =
+        private fun artwork(context: Context, value: String, allowNetwork: Boolean = true): Bitmap? =
             runCatching {
                     if (value.isBlank()) return null
                     val uri = Uri.parse(value)
                     val remoteFile =
-                        if (uri.scheme == "http" || uri.scheme == "https") cachedRemoteArtwork(context, value)
-                        else null
+                        if (uri.scheme == "http" || uri.scheme == "https") {
+                            if (allowNetwork) cachedRemoteArtwork(context, value)
+                            else cachedRemoteArtworkFile(context, value)
+                        } else null
                     fun input(): InputStream? =
                         when (uri.scheme) {
                             "file" -> FileInputStream(uri.path!!)
@@ -223,7 +259,7 @@ class PlayerWidget : AppWidgetProvider() {
                 }
                 .getOrNull()
 
-        private fun render(context: Context, state: WidgetState, ids: IntArray) {
+        private fun render(context: Context, state: WidgetState, ids: IntArray, allowNetwork: Boolean = true) {
             if (ids.isEmpty()) return
             val views = RemoteViews(context.packageName, R.layout.player_widget)
             views.setInt(R.id.widget_background, "setColorFilter", state.background)
@@ -239,7 +275,7 @@ class PlayerWidget : AppWidgetProvider() {
                 views.setInt(id, "setColorFilter", state.accent)
                 views.setBoolean(id, "setEnabled", state.selected)
             }
-            val image = artwork(context, state.art)
+            val image = artwork(context, state.art, allowNetwork = allowNetwork)
             if (image != null) views.setImageViewBitmap(R.id.widget_art, image)
             else views.setImageViewResource(R.id.widget_art, R.drawable.widget_music_placeholder)
             views.setContentDescription(R.id.widget_play, if (state.playing) "Pause" else "Play")

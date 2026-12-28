@@ -16,7 +16,7 @@ public:
   explicit WindowsMediaKeys(App *value) : app(value) {}
   bool nativeEventFilter(const QByteArray &, void *message, qintptr *result) override {
     const auto event = static_cast<MSG *>(message);
-    if (event->message != WM_APPCOMMAND) return false;
+    if (!event || event->message != WM_APPCOMMAND) return false;
     switch (GET_APPCOMMAND_LPARAM(event->lParam)) {
       case APPCOMMAND_MEDIA_PLAY_PAUSE: app->toggle(); break;
       case APPCOMMAND_MEDIA_NEXTTRACK: app->next(); break;
@@ -26,7 +26,7 @@ public:
       case APPCOMMAND_MEDIA_STOP: app->music.pausePlayback(); app->music.seek(0); break;
       default: return false;
     }
-    *result = 1;
+    if (result) *result = 1;
     return true;
   }
 };

@@ -15,7 +15,6 @@ AppDialog {
     property string pendingHash: ""
     property string pendingKeep: ""
     property string pendingTitle: ""
-    Connections { target: app.libraryTools; function onOpened() { dialog.open(); } }
     onClosed: app.libraryTools.cancel()
     ColumnLayout {
         anchors.fill: parent
@@ -108,7 +107,15 @@ AppDialog {
                                 required property var modelData
                                 Layout.fillWidth: true
                                 spacing: 10
-                                AppCheck { checked: group.keep === modelData.id; enabled: !app.libraryTools.busy; Accessible.name: "Keep " + modelData.title; onClicked: group.keep = modelData.id }
+                                AppCheck {
+                                    checked: group.keep === modelData.id
+                                    enabled: !app.libraryTools.busy
+                                    Accessible.name: "Keep " + modelData.title
+                                    onToggled: {
+                                        group.keep = modelData.id;
+                                        checked = Qt.binding(() => group.keep === modelData.id);
+                                    }
+                                }
                                 ColumnLayout {
                                     Layout.fillWidth: true
                                     spacing: 3
@@ -122,7 +129,8 @@ AppDialog {
                             onClicked: {
                                 dialog.pendingHash = entry.record.hash;
                                 dialog.pendingKeep = group.keep;
-                                dialog.pendingTitle = entry.record.tracks.find(t => t.id === group.keep).title;
+                                const chosen = (entry.record.tracks || []).find(t => t.id === group.keep);
+                                dialog.pendingTitle = chosen ? chosen.title : "";
                                 mergeConfirm.open();
                             }
                         }

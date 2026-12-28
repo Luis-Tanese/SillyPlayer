@@ -67,16 +67,21 @@ ColumnLayout {
                     Layout.minimumWidth: Theme.controlHeight
                     glyph: "grip-vertical"
                     hint: Theme.t("common.dragToReorder")
-                    property int origin: -1
+                    property string originEntryId: ""
                     DragHandler {
                         id: reorder
                         target: null
                         onActiveChanged: {
                             if (active)
-                                dragGrip.origin = index;
-                            else if (dragGrip.origin >= 0 && content.drawer && content.drawer.visible) {
-                                app.moveQueue(dragGrip.origin, Math.max(0, Math.min(queueList.count - 1, dragGrip.origin + Math.round(translation.y / Theme.rowHeight))));
-                                dragGrip.origin = -1;
+                                dragGrip.originEntryId = modelData.entryId || "";
+                            else if (dragGrip.originEntryId && content.drawer && content.drawer.visible) {
+                                const rows = app.queue || [];
+                                const from = rows.findIndex(r => r && r.entryId === dragGrip.originEntryId);
+                                if (from >= 0 && rows.length > 0)
+                                    app.moveQueue(from, Math.max(0, Math.min(rows.length - 1, from + Math.round(translation.y / Theme.rowHeight))));
+                                dragGrip.originEntryId = "";
+                            } else {
+                                dragGrip.originEntryId = "";
                             }
                         }
                     }

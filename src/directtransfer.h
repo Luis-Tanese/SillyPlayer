@@ -26,7 +26,8 @@ private:
   QElapsedTimer progressClock;
   QVariantMap job, checkpoint;
   QString stage, suggestedName, failure;
-  qint64 offset=0;
+  qint64 offset=0, expectedChunkBytes=-1, expectedTotalBytes=-1;
+  int responseStatus=0, continuations=0;
   bool done=false, accepted=false, restarted=false, restartPending=false;
   void request(bool resume);
   bool acceptHeaders();

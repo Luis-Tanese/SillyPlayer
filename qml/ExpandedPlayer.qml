@@ -8,8 +8,8 @@ Item {
     required property var shell
     anchors.fill: parent
     anchors.margins: musicPane && musicPane.height < 550 ? 16 : 24
-    readonly property bool wide: musicPane.width >= 760
-    readonly property bool swapArt: shell.showLyrics && !wide
+    readonly property bool wide: !!musicPane && musicPane.width >= 760
+    readonly property bool swapArt: !!shell && shell.showLyrics && !wide
     readonly property bool lyricsVisible: panel.visible && !!panel.item
     readonly property bool lyricsModal: !!panel.item && panel.item.modalActive
     RowLayout {
@@ -45,7 +45,7 @@ Item {
     }
     Loader {
         id: panel
-        active: expandedView.shell.showLyrics
+        active: !!expandedView.shell && expandedView.shell.showLyrics
         visible: active
         anchors.top: header.bottom
         anchors.topMargin: 8
@@ -56,7 +56,7 @@ Item {
     }
     ColumnLayout {
         id: controls
-        spacing: expandedView.musicPane.height < 550 ? 4 : 8
+        spacing: expandedView.musicPane && expandedView.musicPane.height < 550 ? 4 : 8
         anchors.left: parent.left
         anchors.bottom: parent.bottom
         width: expandedView.wide && panel.active ? parent.width - panel.width - 24 : parent.width
@@ -158,6 +158,7 @@ Item {
                 onClicked: app.next()
             }
             FlatButton {
+                enabled: !!app.current.id
                 glyph: app.currentLiked ? "heart-filled" : "heart"
                 hint: app.currentLiked ? Theme.t("player.likeRemove") : Theme.t("player.likeAdd")
                 checked: app.currentLiked
@@ -169,7 +170,7 @@ Item {
             visible: !expandedView.swapArt || expandedView.height > 530
             Layout.alignment: Qt.AlignHCenter
             spacing: 8
-            property real lastVolume: 70
+            property real lastVolume: music.volume > 0 ? music.volume : 70
             Connections {
                 target: music
                 function onVolumeChanged() {
@@ -181,11 +182,33 @@ Item {
                 hint: Theme.t("player.mute")
                 onClicked: music.volume = music.volume > 0 ? 0 : Math.max(1, expandedVolumeRow.lastVolume)
             }
-            VolumeSlider {
-                objectName: "expandedVolume"
-                Layout.preferredWidth: expandedView.musicPane ? Math.min(180, expandedView.musicPane.width - 130) : 160
-                backend: music
-                Accessible.name: Theme.t("player.volume")
+            Item {
+                Layout.preferredWidth: expandedView.musicPane ? Math.max(120, Math.min(220, expandedView.musicPane.width - 170)) : 180
+                implicitHeight: expandedVolumeSlider.implicitHeight
+                VolumeSlider {
+                    id: expandedVolumeSlider
+                    objectName: "expandedVolume"
+                    anchors.fill: parent
+                    to: 300
+                    backend: music
+                    Accessible.name: Theme.t("player.volume")
+                }
+                WheelHandler {
+                    onWheel: event => {
+                        if (!event.angleDelta.y) return;
+                        const step = event.angleDelta.y > 0 ? 5 : -5;
+                        music.volume = Math.max(0, Math.min(300, Math.round(music.volume + step)));
+                        event.accepted = true;
+                    }
+                }
+            }
+            Label {
+                objectName: "expandedVolumeLabel"
+                text: Math.round(music.volume) + "%"
+                color: music.volume > 100 ? Theme.accent : Theme.muted
+                font.pixelSize: 11
+                horizontalAlignment: Text.AlignRight
+                Layout.preferredWidth: 38
             }
         }
         Label {

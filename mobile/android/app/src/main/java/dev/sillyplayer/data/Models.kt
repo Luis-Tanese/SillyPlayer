@@ -317,6 +317,8 @@ data class Preferences(
     val smartShuffle: Boolean = false,
     val excludedShuffleTracks: List<String> = emptyList(),
     val excludedShuffleArtists: List<String> = emptyList(),
+    val shuffleBlacklistUpdatedAt: Long = 0L,
+    val syncShuffleBlacklist: Boolean = false,
     val privateMode: Boolean = false,
     val listenBrainzEnabled: Boolean = false,
     val listenBrainzToken: String = "",

@@ -174,7 +174,10 @@ FocusScope {
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: online.resolve(result.record.webpage_url, true)
+                    onClicked: {
+                        pane.forceActiveFocus();
+                        online.resolve(result.record.webpage_url, true);
+                    }
                 }
                 RowLayout {
                     anchors.fill: parent

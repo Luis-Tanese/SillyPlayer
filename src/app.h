@@ -86,7 +86,7 @@ public:
   QVariantMap settings() const;
   QVariantList collections() const;
   QVariantList queue() const;
-  bool hasUpcoming() const { return index >= 0 && index + 1 < entries.size(); }
+  bool hasUpcoming() const;
   QVariantMap current() const;
   QString currentTrackId() const { return index >= 0 && index < entries.size() ? entries[index].toMap().value("trackId").toString() : QString(); }
   bool currentLiked() const { return current().value("liked").toBool(); }
@@ -156,10 +156,11 @@ public:
   Q_INVOKABLE QString youtubeLink(const QString &id) const;
   Q_INVOKABLE bool copyLink(const QString &id);
   Q_INVOKABLE void openLink(const QString &id);
-  void forgetRemovedTrack(const QString &id);
+  void forgetRemovedTrack(const QString &id, bool preservePaused = false);
   Q_INVOKABLE QVariantMap removeLibraryTracks(const QStringList &ids);
   Q_INVOKABLE void removeLibraryTrack(const QString &id);
   Q_INVOKABLE void trashTrack(const QString &id);
+  Q_INVOKABLE QVariantMap previewClearMusicFolder(const QString &folderPath = {});
   Q_INVOKABLE QVariantMap clearMusicFolder(const QString &folderPath = {});
   Q_INVOKABLE QVariantMap reinstateFolder(const QString &folderPath = {});
   Q_INVOKABLE QVariantMap repairDownloadedSongs();
@@ -188,6 +189,7 @@ public:
   Q_INVOKABLE void openDataFolder() const;
   Q_INVOKABLE void openCacheFolder() const;
   void setUiVisible(bool visible);
+  void setReleasePlayingOnTagWrite(bool enabled) { releasePlayingOnTagWrite = enabled; }
   void setTrimHook(std::function<void(bool)> hook) { trimHook = std::move(hook); }
   void save();
   void shutdown();
@@ -223,7 +225,7 @@ private:
   mutable QString settingsTrack;
   mutable QString currentSnapshotId;
   mutable QVariantList collectionSnapshot,queueSnapshot;
-  mutable quint64 currentSerial=quint64(-1),collectionSerial=quint64(-1),collectionSettingsSerial=quint64(-1),queueSerial=quint64(-1);
+  mutable quint64 currentSerial=quint64(-1),collectionSerial=quint64(-1),collectionSettingsSerial=quint64(-1),queueSerial=quint64(-1),queueSettingsSerial=quint64(-1);
   mutable quint64 queueSnapshotVersion=quint64(-1);
   mutable int queueSnapshotIndex=-2;
   quint64 queueVersion=0,savedQueueVersion=quint64(-1);
@@ -232,15 +234,36 @@ private:
   double preMuteVolume = 70.0;
   bool onlinePaused = false;
   bool closing = false, batchTrashing = false;
+#ifdef Q_OS_WIN
+  bool releasePlayingOnTagWrite = true;
+#else
+  bool releasePlayingOnTagWrite = false;
+#endif
+  QVariantMap batchTrashSuspended;
+  int suspendedWriteCount = 0;
+  QString suspendedWritePath;
+  QString suspendedWriteTrackId;
+  double suspendedWritePos = 0.0;
+  bool suspendedWritePaused = true;
+  quint64 suspendedWriteGen = 0;
+  quint64 suspendedWriteId = 0;
   QString lastDiscordTrackKey;
   bool lastDiscordPlaying = false;
   quint64 lastDiscordSeekGen = 0;
   QString lastScrobbleNowPlayingId;
   void syncDiscordPresence(bool force = false);
-  void removeTrashedFromQueue(const QStringList &tracks);
+  QVariantMap suspendMusicForPaths(const QStringList &paths, bool always = false);
+  void releaseSuspension(const QVariantMap &token, bool reload);
+  void resumeSuspendedMusic(const QVariantMap &token);
+  void removeTrashedFromQueue(const QStringList &tracks, bool paused);
   QTimer saver, updateTimer;
   void playIndex(int i, bool force = false, bool autoTransition = false);
   void advance(bool autoTransition);
+  bool smartShuffleActive() const;
+  void loadShuffleExclusions(QSet<QString> &excludedTracks, QSet<QString> &excludedArtists) const;
+  bool isTrackShuffleExcluded(const QVariantMap &track, const QSet<QString> &excludedTracks,
+                              const QSet<QString> &excludedArtists) const;
+  QVector<int> visibleQueueIndices() const;
   void rebuildShuffle();
   void rememberQueueOrder();
   void reconcileQueueOrder();

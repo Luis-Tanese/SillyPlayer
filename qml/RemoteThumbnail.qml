@@ -12,11 +12,19 @@ Image {
         deadline.stop();
         Requests.release(thumbnail);
         source = "";
+        while (attempt < candidates.length && !(candidates[attempt] || "").toString().trim())
+            attempt++;
         if (candidates.length > attempt) Requests.request(thumbnail);
     }
     function beginAttempt() {
-        source = candidates.length > attempt ? candidates[attempt] : "";
-        if (source.toString().length && status === Image.Loading) deadline.restart();
+        const next = candidates.length > attempt ? (candidates[attempt] || "").toString().trim() : "";
+        source = next;
+        if (!next) {
+            Requests.release(thumbnail);
+            if (attempt + 1 < candidates.length) { attempt++; loadCandidate(); }
+            return;
+        }
+        if (status === Image.Loading) deadline.restart();
     }
     // avoid double-loading when initial candidates binding runs before Component.onCompleted
     onCandidatesChanged: { retry.stop(); attempt = 0; if (completed) loadCandidate(); }

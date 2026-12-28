@@ -10,7 +10,15 @@ Item {
     property var pendingRows: []
     property string failureText: ""
     property var cleanPreview: []
+    property int pendingAsyncOps: 0
     property bool modalActive: picker.opened || trashConfirm.opened || failures.opened || batchTagsDialog.opened || cleanTitlesDialog.opened
+    readonly property bool keepAlive: modalActive || pendingAsyncOps > 0
+    onModalActiveChanged: {
+        if (!modalActive) {
+            pendingRows = [];
+            cleanPreview = [];
+        }
+    }
     function ids() { return pendingRows.filter(t => t && t.id).map(t => t.id); }
     function report(result, verb) {
         if (!result) return false;
@@ -28,15 +36,19 @@ Item {
         pendingRows = (musicPane && musicPane.selectedRows) ? musicPane.selectedRows.slice() : [];
         if (!pendingRows.length) return;
         if (action === "playlist") { search.text = ""; picker.open(); }
-        else if (action === "next" || action === "queue") report(app.queueTracks(ids(), action === "next"), Theme.t("music.bulk.queued"));
-        else if (action === "remove") {
+        else if (action === "next" || action === "queue") {
+            report(app.queueTracks(ids(), action === "next"), Theme.t("music.bulk.queued"));
+            pendingRows = [];
+        } else if (action === "remove") {
             const result = musicPane.collectionId === "liked" ? app.unlikeTracks(ids()) : app.removeMembers(musicPane.collectionId, pendingRows.filter(t => t && t.memberId).map(t => t.memberId));
             report(result, Theme.t("music.bulk.removedFromCollection"));
+            pendingRows = [];
         } else if (action === "library") {
             const result = app.removeLibraryTracks(ids());
             if (report(result, Theme.t("music.bulk.removedFromLibrary")) && result && result.failures && result.failures.length) {
                 failureText = result.failures.map(f => f.id + ": " + f.error).join("\n"); failures.open();
             }
+            pendingRows = [];
         } else if (action === "editTags") {
             batchArtist.text = "";
             batchAlbum.text = "";
@@ -56,6 +68,7 @@ Item {
             cleanPreview = changes;
             if (!changes.length) {
                 if (musicPane) musicPane.resultMessage = Theme.t("music.bulk.alreadyClean");
+                pendingRows = [];
                 return;
             }
             cleanTitlesDialog.open();
@@ -68,6 +81,7 @@ Item {
     Connections {
         target: app
         function onBatchTrashFinished(result) {
+            actions.pendingAsyncOps = Math.max(0, actions.pendingAsyncOps - 1);
             if (!result) return;
             const okList = result.successful || [];
             const failList = result.failures || [];
@@ -84,6 +98,7 @@ Item {
     Connections {
         target: library
         function onBatchEditFinished(result) {
+            actions.pendingAsyncOps = Math.max(0, actions.pendingAsyncOps - 1);
             if (!result) return;
             if (actions.musicPane)
                 actions.musicPane.resultMessage = result.message || Theme.t("music.bulk.tagsUpdated");
@@ -228,7 +243,11 @@ Item {
                 enabled: !library.trashing
                 onClicked: {
                     const n = actions.pendingRows.length;
-                    if (app.trashTracks(actions.ids())) { trashConfirm.close(); if (actions.musicPane) actions.musicPane.resultMessage = Theme.t(n === 1 ? "music.bulk.movingToTrash.one" : "music.bulk.movingToTrash.other", {count: n}); }
+                    if (app.trashTracks(actions.ids())) {
+                        actions.pendingAsyncOps += 1;
+                        trashConfirm.close();
+                        if (actions.musicPane) actions.musicPane.resultMessage = Theme.t(n === 1 ? "music.bulk.movingToTrash.one" : "music.bulk.movingToTrash.other", {count: n});
+                    }
                 }
             }
         }
@@ -241,6 +260,14 @@ Item {
         title: Theme.t("music.bulk.editTags")
         standardButtons: Dialog.Save | Dialog.Cancel
         property string coverPath: ""
+        readonly property bool hasChanges: batchArtist.text.trim().length > 0 ||
+                                           batchAlbum.text.trim().length > 0 ||
+                                           batchAlbumArtist.text.trim().length > 0 ||
+                                           batchTagsDialog.coverPath.length > 0
+        onOpened: {
+            const saveBtn = batchTagsDialog.standardButton(Dialog.Save);
+            if (saveBtn) saveBtn.enabled = Qt.binding(() => batchTagsDialog.hasChanges);
+        }
         ColumnLayout {
             width: parent.width; spacing: 8
             Label { text: Theme.t("music.bulk.editTagsHint", {count: actions.pendingRows.length}); color: Theme.muted; wrapMode: Text.Wrap; Layout.fillWidth: true; font.pixelSize: 12 }
@@ -267,8 +294,11 @@ Item {
             if (batchTagsDialog.coverPath) tags.cover = batchTagsDialog.coverPath;
             if (!Object.keys(tags).length) return;
             const n = actions.pendingRows.length;
-            if (library.editTagsBatch(actions.ids(), tags) && actions.musicPane)
-                actions.musicPane.resultMessage = Theme.t(n === 1 ? "music.bulk.updatingTags.one" : "music.bulk.updatingTags.other", {count: n});
+            if (library.editTagsBatch(actions.ids(), tags)) {
+                actions.pendingAsyncOps += 1;
+                if (actions.musicPane)
+                    actions.musicPane.resultMessage = Theme.t(n === 1 ? "music.bulk.updatingTags.one" : "music.bulk.updatingTags.other", {count: n});
+            }
         }
     }
     AppDialog {
@@ -285,7 +315,7 @@ Item {
                 color: Theme.text; wrapMode: Text.Wrap; Layout.fillWidth: true
             }
             ScrollView {
-                Layout.fillWidth: true; Layout.preferredHeight: Math.min(220, actions.cleanPreview.length * 42 + 8)
+                Layout.fillWidth: true; Layout.preferredHeight: Math.min(220, Math.min(20, actions.cleanPreview.length) * 42 + (actions.cleanPreview.length > 20 ? 24 : 8))
                 clip: true; contentWidth: availableWidth
                 onContentItemChanged: Theme.tuneScroll(this)
                 Component.onCompleted: Theme.tuneScroll(this)
@@ -301,16 +331,27 @@ Item {
                             Label { text: "→ " + cleanRow.modelData.after; color: Theme.accent; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
                         }
                     }
+                    Label {
+                        visible: actions.cleanPreview.length > 20
+                        text: "... and " + (actions.cleanPreview.length - 20) + " more"
+                        color: Theme.muted
+                        font.pixelSize: 11
+                        Layout.fillWidth: true
+                    }
                 }
             }
             FlatButton {
                 text: Theme.t(actions.cleanPreview.length === 1 ? "music.bulk.cleanButton.one" : "music.bulk.cleanButton.other", {count: actions.cleanPreview.length})
                 glyph: "sparkles"; primary: true; Layout.alignment: Qt.AlignRight
                 onClicked: {
-                    cleanTitlesDialog.close();
                     const n = actions.cleanPreview.length;
-                    if (library.cleanTitles(actions.cleanPreview.map(c => c.id)) && actions.musicPane)
-                        actions.musicPane.resultMessage = Theme.t(n === 1 ? "music.bulk.cleaningTitles.one" : "music.bulk.cleaningTitles.other", {count: n});
+                    const idsToClean = actions.cleanPreview.map(c => c.id);
+                    if (library.cleanTitles(idsToClean)) {
+                        actions.pendingAsyncOps += 1;
+                        if (actions.musicPane)
+                            actions.musicPane.resultMessage = Theme.t(n === 1 ? "music.bulk.cleaningTitles.one" : "music.bulk.cleaningTitles.other", {count: n});
+                    }
+                    cleanTitlesDialog.close();
                 }
             }
         }

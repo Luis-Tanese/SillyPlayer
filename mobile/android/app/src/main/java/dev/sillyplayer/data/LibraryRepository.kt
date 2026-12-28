@@ -283,8 +283,9 @@ class LibraryRepository(private val g: Graph) {
                             currentCoroutineContext().ensureActive()
                             val name = c.getString(1) ?: ""
                             if (name.startsWith(".sillyplayer")) continue
+                            val docId = c.getString(0) ?: continue
                             val child =
-                                DocumentsContract.buildDocumentUriUsingTree(uri, c.getString(0))
+                                DocumentsContract.buildDocumentUriUsingTree(uri, docId)
                             val mime = c.getString(2) ?: ""
                             if (mime == DocumentsContract.Document.MIME_TYPE_DIR)
                                 walk(child, depth + 1)
@@ -421,7 +422,7 @@ class LibraryRepository(private val g: Graph) {
                     if (c.moveToFirst()) {
                         c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                             .takeIf { it >= 0 }
-                            ?.let { name = c.getString(it) }
+                            ?.let { name = c.getString(it) ?: name }
                         c.getColumnIndex(OpenableColumns.SIZE)
                             .takeIf { it >= 0 }
                             ?.let { size = c.getLong(it) }
@@ -649,7 +650,7 @@ class LibraryRepository(private val g: Graph) {
         if (g.dao.replica(peer.id, entity, key) != null) return true
         val scope = dev.sillyplayer.sync.parseSelectedScope(peer.selected)
         return when (entity) {
-            "tracks", "likes" -> key in scope.trackIds ||
+            "tracks", "likes", "lyrics" -> key in scope.trackIds ||
                 g.dao.membersForTrack(key).any { it.collection in scope.collectionIds }
             "collections", "orders" -> key in scope.collectionIds
             "members" -> {
@@ -874,9 +875,18 @@ class LibraryRepository(private val g: Graph) {
     // move songs from one watched folder into recoverable in-app Trash without wiping them permanently
     suspend fun clearWatchedFolderToTrash(rootId: String): Pair<Int, Int> {
         val root = g.dao.roots().firstOrNull { it.id == rootId } ?: error("Watched folder not found")
+        // compare exact tree document ids so Music never matches Music2
+        val rootTreeId =
+            if (root.uri.isNotBlank())
+                runCatching { DocumentsContract.getTreeDocumentId(Uri.parse(root.uri)) }.getOrNull()
+            else null
         val targetTracks =
             g.dao.tracks().filter { t ->
-                t.root == rootId || (root.uri.isNotBlank() && t.uri.startsWith(root.uri))
+                t.root == rootId ||
+                    (rootTreeId != null &&
+                        runCatching {
+                            DocumentsContract.getTreeDocumentId(Uri.parse(t.uri)) == rootTreeId
+                        }.getOrDefault(false))
             }
         if (targetTracks.isEmpty()) return 0 to 0
         var trashed = 0
@@ -949,17 +959,11 @@ class LibraryRepository(private val g: Graph) {
                 g.syncGate.withLock {
                     g.fileGate.withLock {
                         check(!g.resetting.value) { "Library reset is in progress" }
-                        check(!g.sync.state.value.busy && !g.backup.state.value.busy) {
-                            "Finish or cancel sync and backup before clearing the audio folder"
+                        check(!g.sync.state.value.busy && !g.backup.state.value.busy && !isIndexing) {
+                            "Finish or cancel sync, backup, and folder scanning before clearing the audio folder"
                         }
                         val folder = requireMusicFolder()
-                        val folderUri = g.prefs.state.value.musicDir
                         val folderName = folder.name ?: "audio folder"
-                        val folderRootId = g.dao.roots().firstOrNull { it.uri == folderUri }?.id.orEmpty()
-                        val deletedKeys = HashSet<String>()
-                        val visited = HashSet<String>()
-                        val errors = mutableListOf<String>()
-                        var deletedFiles = 0
 
                         fun deleteDocumentUri(uri: Uri): Boolean =
                             runCatching { DocumentsContract.deleteDocument(g.context.contentResolver, uri) }
@@ -967,96 +971,100 @@ class LibraryRepository(private val g: Graph) {
                                 runCatching { DocumentFile.fromSingleUri(g.context, uri)?.delete() == true }
                                     .getOrDefault(false)
 
-                        suspend fun walkAndClear(uri: Uri, depth: Int = 0, insideTrash: Boolean = false): Boolean {
-                            require(depth < 64 && visited.add(documentKey(uri.toString()))) {
-                                "Folder cycle or excessive nesting"
-                            }
-                            val children =
-                                DocumentsContract.buildChildDocumentsUriUsingTree(
-                                    uri,
-                                    DocumentsContract.getDocumentId(uri),
-                                )
-                            val projection =
-                                arrayOf(
-                                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                                    DocumentsContract.Document.COLUMN_MIME_TYPE,
-                                )
-                            val cursor =
-                                g.context.contentResolver.query(children, projection, null, null, null)
-                                    ?: return false
-                            var allChildrenRemoved = true
-                            cursor.use { c ->
-                                while (c.moveToNext()) {
-                                    currentCoroutineContext().ensureActive()
-                                    val docId = c.getString(0) ?: continue
-                                    val name = c.getString(1) ?: ""
-                                    val mime = c.getString(2) ?: ""
-                                    // preserve the folder's saved database files, they will be updated cleanly below
-                                    if (!insideTrash && name.startsWith(".sillyplayer-library-")) {
-                                        allChildrenRemoved = false
-                                        continue
-                                    }
-                                    val child = DocumentsContract.buildDocumentUriUsingTree(uri, docId)
-                                    val key = documentKey(child.toString())
-                                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                                        val isTrashDir = insideTrash || name == ".sillyplayer-trash"
-                                        val emptied = walkAndClear(child, depth + 1, isTrashDir)
-                                        if (emptied && (isTrashDir || depth > 0 || name != ".sillyplayer-trash")) {
-                                            if (!deleteDocumentUri(child)) allChildrenRemoved = false
-                                        } else {
-                                            allChildrenRemoved = false
-                                        }
-                                    } else if (
-                                        insideTrash ||
-                                            name.substringAfterLast('.', "").lowercase() in audio ||
-                                            mime.startsWith("audio/")
-                                    ) {
-                                        if (deleteDocumentUri(child)) {
-                                            deletedKeys += key
-                                            deletedFiles++
-                                            if (deletedFiles % 5 == 0 || deletedFiles == 1) {
-                                                clearFolderStatus.value = "Deleting songs ($deletedFiles)…"
+                        val projection =
+                            arrayOf(
+                                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                            )
+
+                        val coroutineCtx = currentCoroutineContext()
+                        val result =
+                            clearFolderTree(
+                                rootUri = folder.uri.toString(),
+                                rootKey = documentKey(folder.uri.toString()),
+                                rootName = folderName,
+                                audioExtensions = audio,
+                                listChildren = { dirUriString ->
+                                    try {
+                                        val dirUri = Uri.parse(dirUriString)
+                                        val childrenUri =
+                                            DocumentsContract.buildChildDocumentsUriUsingTree(
+                                                dirUri,
+                                                DocumentsContract.getDocumentId(dirUri),
+                                            )
+                                        val cursor =
+                                            g.context.contentResolver.query(
+                                                childrenUri,
+                                                projection,
+                                                null,
+                                                null,
+                                                null,
+                                            ) ?: return@clearFolderTree null
+                                        val entries = mutableListOf<ClearFolderEntry>()
+                                        cursor.use { c ->
+                                            while (c.moveToNext()) {
+                                                val docId = c.getString(0) ?: continue
+                                                val name = c.getString(1) ?: ""
+                                                val mime = c.getString(2) ?: ""
+                                                val child =
+                                                    DocumentsContract.buildDocumentUriUsingTree(
+                                                        dirUri,
+                                                        docId,
+                                                    )
+                                                entries +=
+                                                    ClearFolderEntry(
+                                                        uri = child.toString(),
+                                                        key = documentKey(child.toString()),
+                                                        name = name,
+                                                        mime = mime,
+                                                        isDirectory =
+                                                            mime == DocumentsContract.Document.MIME_TYPE_DIR,
+                                                    )
                                             }
-                                        } else {
-                                            allChildrenRemoved = false
-                                            if (errors.size < 5) errors += "$name: could not delete"
                                         }
-                                    } else {
-                                        allChildrenRemoved = false
+                                        entries
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: SecurityException) {
+                                        null
+                                    } catch (_: IllegalArgumentException) {
+                                        null
+                                    } catch (_: android.os.RemoteException) {
+                                        null
+                                    } catch (_: RuntimeException) {
+                                        null
                                     }
+                                },
+                                deleteUri = { uriString -> deleteDocumentUri(Uri.parse(uriString)) },
+                                onProgress = { deleted ->
+                                    if (deleted % 5 == 0 || deleted == 1) {
+                                        clearFolderStatus.value = "Deleting songs ($deleted)…"
+                                    }
+                                },
+                                checkActive = { coroutineCtx.ensureActive() },
+                            )
+
+                        // only prune tracks and trash records whose files were confirmed deleted
+                        val plan =
+                            planClearFolderCleanup(
+                                tracks = g.dao.recoveryTracks(),
+                                trashEntries = g.dao.trash(),
+                                deletedKeys = result.deletedKeys,
+                                keyOf = ::documentKey,
+                            )
+
+                        if (plan.confirmedTrackIds.isNotEmpty() || plan.confirmedTrashTrackIds.isNotEmpty()) {
+                            if (plan.confirmedTrackIds.isNotEmpty()) {
+                                withContext(Dispatchers.Main) {
+                                    g.engine.value?.removeTracks(plan.confirmedTrackIds)
                                 }
                             }
-                            return allChildrenRemoved
-                        }
-
-                        walkAndClear(folder.uri)
-
-                        val affectedTrackIds = HashSet<String>()
-                        for (track in g.dao.recoveryTracks()) {
-                            if (
-                                (folderRootId.isNotBlank() && track.root == folderRootId) ||
-                                    documentKey(track.uri) in deletedKeys
-                            ) {
-                                affectedTrackIds += track.id
-                            }
-                        }
-                        for (entry in g.dao.trash()) {
-                            if (
-                                documentKey(entry.stored) in deletedKeys ||
-                                    documentKey(entry.original) in deletedKeys ||
-                                    entry.track in affectedTrackIds
-                            ) {
-                                affectedTrackIds += entry.track
-                            }
-                        }
-
-                        if (affectedTrackIds.isNotEmpty()) {
-                            withContext(Dispatchers.Main) {
-                                g.engine.value?.removeTracks(affectedTrackIds)
-                            }
                             g.db.withTransaction {
-                                for (chunk in affectedTrackIds.chunked(400)) {
+                                for (chunk in plan.confirmedTrashTrackIds.chunked(400)) {
+                                    g.dao.deleteTrashByTrackIds(chunk)
+                                }
+                                for (chunk in plan.confirmedTrackIds.chunked(400)) {
                                     g.dao.deleteMembersByTrackIds(chunk)
                                     g.dao.deleteLikesByTrackIds(chunk)
                                     g.dao.deleteLyricsByTrackIds(chunk)
@@ -1066,13 +1074,21 @@ class LibraryRepository(private val g: Graph) {
                                     g.dao.deleteConflictsForKeys(chunk)
                                     g.dao.deleteTracksByIds(chunk)
                                 }
-                                g.dao.resetPeerCursors()
+                                if (plan.confirmedTrackIds.isNotEmpty()) {
+                                    g.dao.resetPeerCursors()
+                                }
                             }
                         }
-                        runCatching { recovery.saveNow(allowEmpty = true) }
+                        runCatching { recovery.saveNow(allowEmpty = !result.incompleteTraversal && result.errors.isEmpty()) }
+                            .onFailure { if (it is CancellationException) throw it }
+                        val summary =
+                            if (result.incompleteTraversal) {
+                                "Cleared ${result.deletedFiles} audio files from $folderName (some folders could not be read; remaining library data kept)"
+                            } else {
+                                "Cleared ${result.deletedFiles} audio files from $folderName"
+                            }
                         clearFolderStatus.value =
-                            "Cleared $deletedFiles audio files from $folderName" +
-                                if (errors.isEmpty()) "" else "\n" + errors.joinToString("\n")
+                            summary + if (result.errors.isEmpty()) "" else "\n" + result.errors.joinToString("\n")
                     }
                 }
             }
@@ -1210,9 +1226,25 @@ class LibraryRepository(private val g: Graph) {
             if (!root.canRead()) continue
             val rootId = g.dao.roots().firstOrNull { it.uri == folderUri }?.id.orEmpty()
             val files = runCatching { root.listFiles() }.getOrDefault(emptyArray())
-            val byName = files.firstOrNull { f ->
-                f.isFile && (f.name == wantName || (wantStem.isNotBlank() && f.name?.startsWith(wantStem) == true))
+            val exactMatch = files.firstOrNull { f ->
+                f.isFile &&
+                    f.name == wantName &&
+                    (track.hash.isBlank() ||
+                        runCatching { g.input(f.uri.toString()).use { it.sha256() } == track.hash }.getOrDefault(false))
             }
+            val prefixMatch =
+                if (exactMatch == null && wantStem.isNotBlank())
+                    files.firstOrNull { f ->
+                        val fname = f.name ?: return@firstOrNull false
+                        val ext = fname.substringAfterLast('.', "").lowercase()
+                        f.isFile &&
+                            ext in audio &&
+                            fname.startsWith(wantStem) &&
+                            (track.hash.isBlank() ||
+                                runCatching { g.input(f.uri.toString()).use { it.sha256() } == track.hash }.getOrDefault(false))
+                    }
+                else null
+            val byName = exactMatch ?: prefixMatch
             if (byName != null) {
                 matchUri = byName.uri.toString()
                 matchRootId = rootId.ifBlank { matchRootId }
@@ -1407,6 +1439,7 @@ class LibraryRepository(private val g: Graph) {
         val uniqueIds = ids.distinct()
         var updated = 0
         var fallbackDbOnly = 0
+        var skippedCovers = 0
         for (id in uniqueIds) {
             val t = g.dao.track(id) ?: continue
             if (t.deleted) continue
@@ -1419,7 +1452,7 @@ class LibraryRepository(private val g: Graph) {
                     t.uri.isNotBlank() &&
                     runCatching {
                         editTags(id, t.title, newArtist, newAlbum, newAlbumArtist, newCover)
-                    }.isSuccess
+                    }.onFailure { if (it is CancellationException) throw it }.isSuccess
             if (wroteEmbedded) {
                 updated++
             } else {
@@ -1432,11 +1465,15 @@ class LibraryRepository(private val g: Graph) {
                 withContext(Dispatchers.Main) { g.engine.value?.updateTrack(patched) }
                 updated++
                 fallbackDbOnly++
+                if (newCover.isNotBlank()) skippedCovers++
             }
         }
+        val coverNote =
+            if (skippedCovers > 0) ", $skippedCovers cover${if (skippedCovers == 1) "" else "s"} skipped"
+            else ""
         return "Updated tags for $updated " +
             (if (updated == 1) "song" else "songs") +
-            if (fallbackDbOnly > 0) " ($fallbackDbOnly saved in library only)" else ""
+            if (fallbackDbOnly > 0) " ($fallbackDbOnly saved in library only$coverNote)" else ""
     }
 
     suspend fun cleanTitles(ids: List<String>): String {
@@ -1452,7 +1489,7 @@ class LibraryRepository(private val g: Graph) {
                     t.uri.isNotBlank() &&
                     runCatching {
                         editTags(id, nextTitle, t.artist, t.album, t.albumArtist, "")
-                    }.isSuccess
+                    }.onFailure { if (it is CancellationException) throw it }.isSuccess
             if (!wroteEmbedded) {
                 val patched = t.copy(title = nextTitle)
                 saveTrack(patched)
@@ -1598,68 +1635,75 @@ class LibraryRepository(private val g: Graph) {
         }
     }
 
-    suspend fun trash(ids: List<String>) =
-        g.fileGate.withLock {
-            var bin: DocumentFile? = null
-            for (id in ids.distinct()) {
-                val t = g.dao.track(id) ?: continue
-                if (t.deleted) continue
-                val original = if (t.uri.isBlank()) null else runCatching { document(t.uri) }.getOrNull()
-                val readable = original != null && runCatching {
-                    original.exists() && original.canRead() && g.input(t.uri).use { it.read() >= 0 }
-                }.getOrDefault(false)
-                if (t.removeWithoutAudio(readable)) {
-                    // no audio lives here: removing the record needs no folder/storage grant
-                    g.db.withTransaction {
-                        g.dao.putTrack(t.removedFromLibrary())
-                        journal("tracks", id, null)
-                    }
-                    withContext(Dispatchers.Main) { g.engine.value?.removeTracks(setOf(id)) }
-                    continue
+    suspend fun trash(ids: List<String>) {
+        g.fileGate.withLock { trashUnlocked(ids) }
+    }
+
+    private suspend fun trashUnlocked(ids: List<String>, removeFromEngine: Boolean = true): Set<String> {
+        val trashed = LinkedHashSet<String>()
+        var bin: DocumentFile? = null
+        for (id in ids.distinct()) {
+            val t = g.dao.track(id) ?: continue
+            if (t.deleted) continue
+            val original = if (t.uri.isBlank()) null else runCatching { document(t.uri) }.getOrNull()
+            val readable = original != null && runCatching {
+                original.exists() && original.canRead() && g.input(t.uri).use { it.read() >= 0 }
+            }.getOrDefault(false)
+            if (t.removeWithoutAudio(readable)) {
+                // no audio lives here: removing the record needs no folder/storage grant
+                g.db.withTransaction {
+                    g.dao.putTrack(t.removedFromLibrary())
+                    journal("tracks", id, null)
                 }
-                requireNotNull(original)
-                require(original.canWrite()) { "${t.title}: file is read-only; grant write access to its folder" }
-                if (bin == null) {
-                    val root = requireMusicFolder()
-                    bin = root.findFile(".sillyplayer-trash") ?: root.createDirectory(".sillyplayer-trash")
-                        ?: error("Cannot create Trash")
+                if (removeFromEngine) withContext(Dispatchers.Main) { g.engine.value?.removeTracks(setOf(id)) }
+                trashed += id
+                continue
+            }
+            requireNotNull(original)
+            require(original.canWrite()) { "${t.title}: file is read-only; grant write access to its folder" }
+            if (bin == null) {
+                val root = requireMusicFolder()
+                bin = root.findFile(".sillyplayer-trash") ?: root.createDirectory(".sillyplayer-trash")
+                    ?: error("Cannot create Trash")
+            }
+            val originalName = original.name ?: t.title
+            val stored =
+                requireNotNull(bin).createFile(
+                    original.type ?: "application/octet-stream",
+                    id + "-" + safeName(original.name ?: t.title),
+                ) ?: error("Cannot create Trash file")
+            var originalRemoved = false
+            try {
+                val sourceHash =
+                    g.input(t.uri).use { input ->
+                        g.output(stored.uri.toString()).use { input.copyAndSha256(it) }
+                    }
+                val hash = g.input(stored.uri.toString()).use { it.sha256() }
+                require(hash == sourceHash)
+                g.dao.putTrash(TrashEntry(id, t.uri, stored.uri.toString(), originalName, hash))
+                require(original.delete()) {
+                    "Provider refused to remove the original; it was left in place"
                 }
-                val originalName = original.name ?: t.title
-                val stored =
-                    requireNotNull(bin).createFile(
-                        original.type ?: "application/octet-stream",
-                        id + "-" + safeName(original.name ?: t.title),
-                    ) ?: error("Cannot create Trash file")
-                var originalRemoved = false
-                try {
-                    val sourceHash =
-                        g.input(t.uri).use { input ->
-                            g.output(stored.uri.toString()).use { input.copyAndSha256(it) }
-                        }
-                    val hash = g.input(stored.uri.toString()).use { it.sha256() }
-                    require(hash == sourceHash)
-                    g.dao.putTrash(TrashEntry(id, t.uri, stored.uri.toString(), originalName, hash))
-                    require(original.delete()) {
-                        "Provider refused to remove the original; it was left in place"
-                    }
-                    originalRemoved = true
-                    g.db.withTransaction {
-                        g.dao.putTrash(
-                            TrashEntry(id, t.uri, stored.uri.toString(), originalName, hash)
-                        )
-                        g.dao.putTrack(t.removedFromLibrary())
-                        journal("tracks", id, null)
-                    }
-                    withContext(Dispatchers.Main) { g.engine.value?.removeTracks(setOf(id)) }
-                } catch (e: Exception) {
-                    if (!originalRemoved) {
-                        stored.delete()
-                        g.dao.deleteTrash(id)
-                    }
-                    throw e
+                originalRemoved = true
+                g.db.withTransaction {
+                    g.dao.putTrash(
+                        TrashEntry(id, t.uri, stored.uri.toString(), originalName, hash)
+                    )
+                    g.dao.putTrack(t.removedFromLibrary())
+                    journal("tracks", id, null)
                 }
+                if (removeFromEngine) withContext(Dispatchers.Main) { g.engine.value?.removeTracks(setOf(id)) }
+                trashed += id
+            } catch (e: Exception) {
+                if (!originalRemoved) {
+                    stored.delete()
+                    g.dao.deleteTrash(id)
+                }
+                throw e
             }
         }
+        return trashed
+    }
 
     suspend fun restoreTrash(entry: TrashEntry) =
         g.fileGate.withLock {
@@ -1668,31 +1712,37 @@ class LibraryRepository(private val g: Graph) {
                 "Trash file checksum changed"
             }
             val target = destination(entry.name, stored.type ?: "audio/mpeg")
-            g.input(entry.stored).use { input ->
-                g.output(target.uri.toString()).use { input.copyTo(it) }
-            }
-            if (g.input(target.uri.toString()).use { it.sha256() } != entry.hash) {
-                target.delete()
-                error("Trash restore failed its checksum; original kept in Trash")
-            }
-            val old = g.dao.track(entry.track) ?: error("Song record missing")
-            saveTrack(
-                old.copy(
-                    uri = target.uri.toString(),
-                    available = true,
-                    deleted = false,
-                    mergedInto = "",
+            try {
+                g.input(entry.stored).use { input ->
+                    g.output(target.uri.toString()).use { input.copyTo(it) }
+                }
+                if (g.input(target.uri.toString()).use { it.sha256() } != entry.hash) {
+                    error("Trash restore failed its checksum; original kept in Trash")
+                }
+                val old = g.dao.track(entry.track) ?: error("Song record missing")
+                saveTrack(
+                    old.copy(
+                        uri = target.uri.toString(),
+                        available = true,
+                        deleted = false,
+                        mergedInto = "",
+                    )
                 )
-            )
-            stored.delete()
-            g.dao.deleteTrash(entry.track)
+            } catch (e: Exception) {
+                target.delete()
+                throw e
+            }
+            if (stored.delete() || !stored.exists()) {
+                g.dao.deleteTrash(entry.track)
+            }
         }
 
     suspend fun emptyTrash() =
         g.fileGate.withLock {
             for (entry in g.dao.trash()) {
-                require(document(entry.stored)?.delete() == true) {
-                    "Could not empty ${entry.name}"
+                val f = document(entry.stored)
+                if (f != null && f.exists()) {
+                    require(f.delete()) { "Could not empty ${entry.name}" }
                 }
                 g.dao.deleteTrash(entry.track)
             }
@@ -1722,15 +1772,16 @@ class LibraryRepository(private val g: Graph) {
             .filter { it.size > 1 }
     }
 
-    suspend fun consolidate(keep: String, remove: List<String>) {
+    suspend fun consolidate(keep: String, remove: List<String>) = g.fileGate.withLock {
         require(keep !in remove)
+        val targets = remove.distinct()
         val keeper = g.dao.track(keep) ?: error("Kept song is unavailable")
         val loaded = withContext(Dispatchers.Main) { g.engine.value?.state?.value?.music?.id }
-        require(loaded !in remove) { "Keep the loaded song before consolidating this group" }
+        require(loaded !in targets) { "Keep the loaded song before consolidating this group" }
         require(g.input(keeper.uri).use { it.sha256() } == keeper.hash) {
             "The kept file changed; scan again"
         }
-        for (id in remove) {
+        for (id in targets) {
             val track = g.dao.track(id) ?: error("Duplicate no longer exists")
             require(
                 track.hash == keeper.hash && g.input(track.uri).use { it.sha256() } == keeper.hash
@@ -1738,40 +1789,82 @@ class LibraryRepository(private val g: Graph) {
                 "A duplicate changed; scan again"
             }
         }
-        for (id in remove) {
-            g.db.withTransaction {
-                for (m in g.dao.membersForTrack(id)) {
-                    val value = m.copy(track = keep)
-                    g.dao.putMember(value)
-                    journal("members", value.id, JsonCodec.encodeToJsonElement(value))
+        // trash duplicates before migrating metadata so failed deletes never leave orphaned merges
+        val actuallyRemoved = LinkedHashSet<String>()
+        var trashFailure: Exception? = null
+        for (id in targets) {
+            try {
+                actuallyRemoved += trashUnlocked(listOf(id), removeFromEngine = false)
+            } catch (e: Exception) {
+                trashFailure = e
+                break
+            }
+        }
+        if (actuallyRemoved.isNotEmpty()) {
+            withContext(NonCancellable) {
+                g.db.withTransaction {
+                    var keepLyrics = g.dao.lyrics(keep)
+                    for (id in actuallyRemoved) {
+                        for (m in g.dao.membersForTrack(id)) {
+                            val value = m.copy(track = keep)
+                            g.dao.putMember(value)
+                            journal("members", value.id, JsonCodec.encodeToJsonElement(value))
+                        }
+                        if (g.dao.isLiked(id)) {
+                            if (!g.dao.isLiked(keep)) {
+                                g.dao.putLike(Like(keep))
+                                journal("likes", keep, buildJsonObject { put("track", keep) })
+                            }
+                            g.dao.deleteLike(id)
+                            journal("likes", id, null)
+                        }
+                        for (c in g.dao.countersForTrack(id)) {
+                            val value = c.copy(track = keep)
+                            g.dao.putCounter(value)
+                            if (value.device == g.prefs.deviceId)
+                                journal(
+                                    "counters",
+                                    value.device + ":" + value.component,
+                                    JsonCodec.encodeToJsonElement(value),
+                                )
+                        }
+                        for (play in g.dao.playsForTrack(id)) {
+                            val value = play.copy(track = keep)
+                            g.dao.putPlay(value)
+                            journal("plays", value.session, JsonCodec.encodeToJsonElement(value))
+                        }
+                        val dupLyrics = g.dao.lyrics(id)
+                        if (dupLyrics != null && dupLyrics.lyrics.isNotBlank()) {
+                            val shouldTransfer =
+                                keepLyrics == null ||
+                                    keepLyrics.lyrics.isBlank() ||
+                                    (dupLyrics.picked && !keepLyrics.picked)
+                            if (shouldTransfer) {
+                                val transferred = dupLyrics.copy(track = keep, updatedAt = System.currentTimeMillis())
+                                g.dao.putLyrics(transferred)
+                                journal("lyrics", keep, JsonCodec.encodeToJsonElement(transferred))
+                                keepLyrics = transferred
+                            }
+                        }
+                        g.dao.track(id)?.let { g.dao.putTrack(it.copy(mergedInto = keep)) }
+                    }
                 }
-                if (g.dao.isLiked(id)) {
-                    if (!g.dao.isLiked(keep)) like(keep)
-                    g.dao.deleteLike(id)
-                    journal("likes", id, null)
+                withContext(Dispatchers.Main) {
+                    g.engine.value?.remapTracks(actuallyRemoved.associateWith { keeper })
                 }
-                for (c in g.dao.countersForTrack(id)) {
-                    val value = c.copy(track = keep)
-                    g.dao.putCounter(value)
-                    if (value.device == g.prefs.deviceId)
-                        journal(
-                            "counters",
-                            value.device + ":" + value.component,
-                            JsonCodec.encodeToJsonElement(value),
+                g.prefs.update { prefs ->
+                    if (prefs.excludedShuffleTracks.any { it in actuallyRemoved }) {
+                        prefs.copy(
+                            excludedShuffleTracks =
+                                prefs.excludedShuffleTracks
+                                    .map { id -> if (id in actuallyRemoved) keep else id }
+                                    .distinct()
                         )
-                }
-                for (play in g.dao.playsForTrack(id)) {
-                    val value = play.copy(track = keep)
-                    g.dao.putPlay(value)
-                    journal("plays", value.session, JsonCodec.encodeToJsonElement(value))
+                    } else prefs
                 }
             }
         }
-        withContext(Dispatchers.Main) {
-            g.engine.value?.remapTracks(remove.associateWith { keeper })
-        }
-        trash(remove)
-        for (id in remove) g.dao.track(id)?.let { g.dao.putTrack(it.copy(mergedInto = keep)) }
+        if (trashFailure != null) throw trashFailure
     }
 
     suspend fun reinstateFolder(treeUri: Uri): String {
@@ -1818,7 +1911,8 @@ class LibraryRepository(private val g: Graph) {
                     currentCoroutineContext().ensureActive()
                     val name = c.getString(1) ?: ""
                     if (name.startsWith(".sillyplayer")) continue
-                    val child = DocumentsContract.buildDocumentUriUsingTree(uri, c.getString(0))
+                    val docId = c.getString(0) ?: continue
+                    val child = DocumentsContract.buildDocumentUriUsingTree(uri, docId)
                     val mime = c.getString(2) ?: ""
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                         walk(child, depth + 1)
@@ -1862,6 +1956,7 @@ class LibraryRepository(private val g: Graph) {
                     recovery.saveNow(allowEmpty = false)
                     g.prefs.state.value.musicDir.isNotBlank()
                 }
+                .onFailure { if (it is CancellationException) throw it }
                 .getOrDefault(false)
         status.value = "Library up to date"
         val parts = mutableListOf("Checked $checked ${if (checked == 1) "file" else "files"}")
@@ -1884,4 +1979,122 @@ class LibraryRepository(private val g: Graph) {
             }
             saveTrack(old.copy(uri = uri, available = true, deleted = false, hash = hash))
         }
+}
+
+internal data class ClearFolderEntry(
+    val uri: String,
+    val key: String,
+    val name: String,
+    val mime: String,
+    val isDirectory: Boolean,
+)
+
+internal data class ClearFolderResult(
+    val deletedKeys: Set<String>,
+    val deletedFiles: Int,
+    val errors: List<String>,
+    val incompleteTraversal: Boolean,
+)
+
+internal data class ClearFolderCleanupPlan(
+    val confirmedTrackIds: Set<String>,
+    val confirmedTrashTrackIds: Set<String>,
+)
+
+internal fun clearFolderTree(
+    rootUri: String,
+    rootKey: String,
+    rootName: String,
+    audioExtensions: Set<String>,
+    listChildren: (String) -> List<ClearFolderEntry>?,
+    deleteUri: (String) -> Boolean,
+    onProgress: (Int) -> Unit = {},
+    checkActive: () -> Unit = {},
+): ClearFolderResult {
+    val deletedKeys = HashSet<String>()
+    val visited = HashSet<String>()
+    val errors = mutableListOf<String>()
+    var deletedFiles = 0
+    var incompleteTraversal = false
+
+    fun walk(uri: String, key: String, label: String, depth: Int, insideTrash: Boolean): Boolean {
+        if (depth >= 64 || !visited.add(key)) {
+            incompleteTraversal = true
+            if (errors.size < 5) errors += "$label: folder cycle or excessive nesting"
+            return false
+        }
+        val children = listChildren(uri)
+        if (children == null) {
+            incompleteTraversal = true
+            if (errors.size < 5) errors += "$label: could not list folder"
+            return false
+        }
+        var allChildrenRemoved = true
+        for (child in children) {
+            checkActive()
+            // preserve the folder's saved database files, they will be updated cleanly below
+            if (!insideTrash && child.name.startsWith(".sillyplayer-library-")) {
+                allChildrenRemoved = false
+                continue
+            }
+            if (child.isDirectory) {
+                val isTrashDir = insideTrash || child.name == ".sillyplayer-trash"
+                val emptied =
+                    walk(child.uri, child.key, child.name.ifBlank { label }, depth + 1, isTrashDir)
+                if (emptied && (isTrashDir || depth > 0 || child.name != ".sillyplayer-trash")) {
+                    if (!deleteUri(child.uri)) allChildrenRemoved = false
+                } else {
+                    allChildrenRemoved = false
+                }
+            } else if (
+                insideTrash ||
+                    child.name.substringAfterLast('.', "").lowercase() in audioExtensions ||
+                    child.mime.startsWith("audio/")
+            ) {
+                if (deleteUri(child.uri)) {
+                    deletedKeys += child.key
+                    deletedFiles++
+                    onProgress(deletedFiles)
+                } else {
+                    allChildrenRemoved = false
+                    if (errors.size < 5) errors += "${child.name}: could not delete"
+                }
+            } else {
+                allChildrenRemoved = false
+            }
+        }
+        return allChildrenRemoved
+    }
+
+    walk(rootUri, rootKey, rootName, 0, false)
+    return ClearFolderResult(deletedKeys, deletedFiles, errors, incompleteTraversal)
+}
+
+internal fun planClearFolderCleanup(
+    tracks: List<Track>,
+    trashEntries: List<TrashEntry>,
+    deletedKeys: Set<String>,
+    keyOf: (String) -> String,
+): ClearFolderCleanupPlan {
+    val confirmedTrackIds = HashSet<String>()
+    val confirmedTrashTrackIds = HashSet<String>()
+    val tracksById = tracks.associateBy { it.id }
+    for (track in tracks) {
+        if (keyOf(track.uri) in deletedKeys) {
+            confirmedTrackIds += track.id
+        }
+    }
+    for (entry in trashEntries) {
+        val storedDeleted = keyOf(entry.stored) in deletedKeys
+        val originalDeleted = keyOf(entry.original) in deletedKeys
+        if (storedDeleted || entry.stored.isBlank()) {
+            confirmedTrashTrackIds += entry.track
+        }
+        val track = tracksById[entry.track]
+        // only drop the track row when its active file was deleted or its trashed copy was deleted
+        if (originalDeleted || (storedDeleted && track != null && track.deleted)) {
+            confirmedTrackIds += entry.track
+        }
+    }
+    return ClearFolderCleanupPlan(confirmedTrackIds, confirmedTrashTrackIds)
 }

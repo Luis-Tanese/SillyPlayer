@@ -108,4 +108,85 @@ class LibraryRecoveryTest {
         assertEquals(listOf("ANGUISH"), splitArtists("ANGUISH, anguish"))
         assertEquals(listOf("Unknown artist"), splitArtists("   "))
     }
+
+    @Test
+    fun clearFolderPreservesMetadataForUnconfirmedDeletesAndUnreadableSubfolders() {
+        val rootUri = "content://provider/tree/music"
+        val unreadableSubUri = "content://provider/tree/music/sub-locked"
+        val trashDirUri = "content://provider/tree/music/.sillyplayer-trash"
+        val deletedSongUri = "content://provider/tree/music/ok.mp3"
+        val lockedSongUri = "content://provider/tree/music/locked.mp3"
+        val hiddenSubSongUri = "content://provider/tree/music/sub-locked/deep.mp3"
+        val trashedDeletedUri = "content://provider/tree/music/.sillyplayer-trash/t1.mp3"
+        val trashedLockedUri = "content://provider/tree/music/.sillyplayer-trash/t2.mp3"
+
+        val entriesByDir: Map<String, List<ClearFolderEntry>?> =
+            mapOf(
+                rootUri to
+                    listOf(
+                        ClearFolderEntry(deletedSongUri, "k:ok", "ok.mp3", "audio/mpeg", false),
+                        ClearFolderEntry(lockedSongUri, "k:locked", "locked.mp3", "audio/mpeg", false),
+                        ClearFolderEntry(unreadableSubUri, "k:sub", "sub-locked", "vnd.android.document/directory", true),
+                        ClearFolderEntry(trashDirUri, "k:trash", ".sillyplayer-trash", "vnd.android.document/directory", true),
+                    ),
+                unreadableSubUri to null,
+                trashDirUri to
+                    listOf(
+                        ClearFolderEntry(trashedDeletedUri, "k:t1-stored", "t1.mp3", "audio/mpeg", false),
+                        ClearFolderEntry(trashedLockedUri, "k:t2-stored", "t2.mp3", "audio/mpeg", false),
+                    ),
+            )
+
+        val result =
+            clearFolderTree(
+                rootUri = rootUri,
+                rootKey = "k:root",
+                rootName = "Music",
+                audioExtensions = setOf("mp3", "flac", "wav"),
+                listChildren = { entriesByDir[it] },
+                deleteUri = { uri -> uri == deletedSongUri || uri == trashedDeletedUri },
+            )
+
+        assertTrue(result.incompleteTraversal)
+        assertEquals(2, result.deletedFiles)
+        assertEquals(setOf("k:ok", "k:t1-stored"), result.deletedKeys)
+        assertTrue(result.errors.any { it.contains("sub-locked") })
+        assertTrue(result.errors.any { it.contains("locked.mp3") })
+
+        val tracks =
+            listOf(
+                Track(id = "t-ok", root = "root-1", uri = deletedSongUri, title = "OK"),
+                Track(id = "t-locked", root = "root-1", uri = lockedSongUri, title = "Locked"),
+                Track(id = "t-deep", root = "root-1", uri = hiddenSubSongUri, title = "Deep"),
+                Track(id = "t-trashed-ok", root = "root-1", uri = "content://provider/orig/t1", title = "T1", deleted = true),
+                Track(id = "t-trashed-locked", root = "root-1", uri = "content://provider/orig/t2", title = "T2", deleted = true),
+            )
+        val trashEntries =
+            listOf(
+                TrashEntry(track = "t-trashed-ok", original = "content://provider/orig/t1", stored = trashedDeletedUri, name = "t1.mp3", hash = "h1"),
+                TrashEntry(track = "t-trashed-locked", original = "content://provider/orig/t2", stored = trashedLockedUri, name = "t2.mp3", hash = "h2"),
+            )
+        val keys =
+            mapOf(
+                deletedSongUri to "k:ok",
+                lockedSongUri to "k:locked",
+                hiddenSubSongUri to "k:deep",
+                trashedDeletedUri to "k:t1-stored",
+                trashedLockedUri to "k:t2-stored",
+            )
+
+        val plan =
+            planClearFolderCleanup(
+                tracks = tracks,
+                trashEntries = trashEntries,
+                deletedKeys = result.deletedKeys,
+                keyOf = { keys[it] ?: it },
+            )
+
+        assertEquals(setOf("t-ok", "t-trashed-ok"), plan.confirmedTrackIds)
+        assertEquals(setOf("t-trashed-ok"), plan.confirmedTrashTrackIds)
+        assertFalse("t-locked" in plan.confirmedTrackIds)
+        assertFalse("t-deep" in plan.confirmedTrackIds)
+        assertFalse("t-trashed-locked" in plan.confirmedTrackIds)
+    }
 }

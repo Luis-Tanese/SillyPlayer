@@ -1,10 +1,12 @@
 #pragma once
 #include "app.h"
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDBusAbstractAdaptor>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusObjectPath>
+#include <QRegularExpression>
 #include <QUrl>
 #include <QTimer>
 
@@ -111,10 +113,9 @@ public:
     auto t = a->current();
     if (t.isEmpty())
       return {};
-    QString id = t["id"].toString().replace('-', '_');
     return {
         {"mpris:trackid", QVariant::fromValue(QDBusObjectPath(
-                              "/org/mpris/MediaPlayer2/track/" + id))},
+                              trackObjectPath(t["id"].toString())))},
         {"mpris:length", qlonglong(t["duration"].toDouble() * 1000000)},
         {"mpris:artUrl", t["art"]},
         {"xesam:title", t["title"]},
@@ -142,8 +143,8 @@ public slots:
     emit Seeked(position());
   }
   void SetPosition(const QDBusObjectPath &id, qlonglong pos) {
-    if (metadata().value("mpris:trackid").value<QDBusObjectPath>().path() ==
-        id.path()) {
+    const auto t = a->current();
+    if (!t.isEmpty() && trackObjectPath(t["id"].toString()) == id.path()) {
       a->music.seek(double(pos) / 1000000);
       emit Seeked(pos);
     }
@@ -169,13 +170,29 @@ private:
   QVariantMap last;
   QTimer notifications;
   int transportState=-1;
+  static QString trackObjectPath(const QString &rawId) {
+    QString id = rawId;
+    static const QRegularExpression disallowed("[^A-Za-z0-9_]");
+    id.replace(disallowed, "_");
+    // hash empty or punctuation-only ids so dbus always gets a valid unique path segment
+    if (id.isEmpty() || !id.contains(QRegularExpression("[A-Za-z0-9]"))) {
+      id = "h_" + QString::fromLatin1(
+          QCryptographicHash::hash(rawId.toUtf8(), QCryptographicHash::Sha256).toHex().left(24));
+    }
+    return "/org/mpris/MediaPlayer2/track/" + id;
+  }
   QVariantMap properties() const {
     return QVariantMap{{"PlaybackStatus", playbackStatus()},
                       {"Metadata", metadata()},
                       {"Volume", volume()},
                       {"Rate", rate()},
                       {"Shuffle", shuffle()},
-                      {"LoopStatus", loopStatus()}};
+                      {"LoopStatus", loopStatus()},
+                      {"CanGoNext", canGo()},
+                      {"CanGoPrevious", canGo()},
+                      {"CanPlay", canPlay()},
+                      {"CanPause", canPlay()},
+                      {"CanSeek", canSeek()}};
   }
   void notify() {
     const auto props = properties();

@@ -25,9 +25,6 @@ Listening::Listening(Store *store,Player *backend,QObject *parent):QObject(paren
   // run checkpoint timer only when listening state is dirty instead of waking while idle
   checkpoint.setTimerType(Qt::CoarseTimer);
   checkpoint.setInterval(30000); connect(&checkpoint,&QTimer::timeout,this,&Listening::flush);
-  // todo: maybe bump this to 90 days if we ever add a yearly/quarterly view
-  s->exec("DELETE FROM listening_plays WHERE playedAt<?",{QDateTime::currentMSecsSinceEpoch()-30LL*86400000});
-  lastPrune=QDateTime::currentMSecsSinceEpoch();
 }
 Listening::~Listening() { shutdown(); }
 QString Listening::exactTime(qint64 milliseconds) {
@@ -53,7 +50,9 @@ void Listening::begin(const QString &id,bool restore) {
   realMs=resume ? saved.value("realMs").toDouble() : 0;
   mediaMs=resume ? saved.value("mediaMs").toDouble() : 0;
   qualified=resume && saved.value("qualified").toBool(); qualifiedAt=0;
-  previous={}; wallBudget=audioBudget=0; lastObservation=clock.elapsed(); dirty=true;
+  previous={}; wallBudget=audioBudget=0; lastObservation=clock.elapsed();
+  if(m_privateMode) { dirty=false; return; }
+  dirty=true;
   flush(); // persist a new occurrence even when it repeats the same track
 }
 void Listening::updatePollInterval() {
@@ -140,16 +139,13 @@ void Listening::flush() {
     for(const auto &play:newlyCounted)if(ok)ok=s->exec("INSERT INTO sync_counters VALUES(?,?,?,0,1,?) ON CONFLICT(device,component) DO UPDATE SET plays=plays+1,lastPlayed=MAX(lastPlayed,excluded.lastPlayed)",{device,play.track,play.track,play.at});
   }
   if(ok) ok=s->exec("UPDATE listening_totals SET milliseconds=? WHERE id=1",{totalMs});
-  if(ok) ok=s->exec("INSERT INTO settings(key,value) VALUES('listeningSession',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-    {QString::fromUtf8(QJsonDocument::fromVariant(QVariantList{QVariantMap{{"track",track},{"session",session},{"realMs",realMs},{"mediaMs",mediaMs},{"qualified",qualified}}}).toJson(QJsonDocument::Compact))});
-  const auto now=QDateTime::currentMSecsSinceEpoch();
-  if(ok && now-lastPrune>=3600000) ok=s->exec("DELETE FROM listening_plays WHERE playedAt<?",{now-30LL*86400000});
+  if(ok) ok=s->exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+    {QStringLiteral("listeningSession"),QString::fromUtf8(QJsonDocument::fromVariant(QVariantList{QVariantMap{{"track",track},{"session",session},{"realMs",realMs},{"mediaMs",mediaMs},{"qualified",qualified}}}).toJson(QJsonDocument::Compact))});
   if(!ok || !s->db().commit()) {
     s->db().rollback();
     if(!reportedError) { reportedError=true; emit error("Listening statistics could not be saved"); }
     return;
   }
-  if(now-lastPrune>=3600000) lastPrune=now;
   dirty=false; pendingPlays.clear(); reportedError=false;
   if(checkpoint.isActive()) checkpoint.stop();
   if(newPlay) emit rankingsChanged();

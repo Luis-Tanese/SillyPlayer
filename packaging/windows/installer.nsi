@@ -32,6 +32,9 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
+Var HadDesktopShortcut
+Var HadPortableData
+
 !macro STOP_RUNNING_SILLYPLAYER UN
 Function ${UN}StopRunningSillyPlayer
  System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Local\SillyPlayer.ProgramRunning") p.r0'
@@ -92,13 +95,53 @@ Function un.onInit
 FunctionEnd
 Section "SillyPlayer (required)"
  SectionIn RO
- IfFileExists "$INSTDIR\Uninstall.exe" 0 fresh
-  ExecWait '"$INSTDIR\Uninstall.exe" /S _?=$INSTDIR'
- fresh:
+ StrCpy $HadDesktopShortcut "0"
+ ${If} ${FileExists} "$DESKTOP\SillyPlayer.lnk"
+  StrCpy $HadDesktopShortcut "1"
+ ${EndIf}
+ ; keep portable data outside $INSTDIR\app while uninstalling and wiping old binaries
+ StrCpy $HadPortableData "0"
+ ${If} ${FileExists} "$INSTDIR\app\data\*.*"
+  ${If} ${FileExists} "$INSTDIR\.portable-data-keep\*.*"
+   MessageBox MB_OK|MB_ICONSTOP "Found both $INSTDIR\app\data and $INSTDIR\.portable-data-keep. Move your data safely before upgrading."
+   Abort
+  ${EndIf}
+  ClearErrors
+  Rename "$INSTDIR\app\data" "$INSTDIR\.portable-data-keep"
+  ${If} ${Errors}
+   MessageBox MB_OK|MB_ICONSTOP "Could not preserve portable data in $INSTDIR\app\data. Close any apps using that folder and retry."
+   Abort
+  ${EndIf}
+  StrCpy $HadPortableData "1"
+ ${ElseIf} ${FileExists} "$INSTDIR\.portable-data-keep\*.*"
+  StrCpy $HadPortableData "1"
+ ${EndIf}
+ ${If} ${FileExists} "$INSTDIR\Uninstall.exe"
+  StrCpy $0 "unknown"
+  ClearErrors
+  ExecWait '"$INSTDIR\Uninstall.exe" /S _?=$INSTDIR' $0
+  ${If} ${Errors}
+  ${OrIf} $0 != 0
+   ${If} $HadPortableData == "1"
+    CreateDirectory "$INSTDIR\app"
+    Rename "$INSTDIR\.portable-data-keep" "$INSTDIR\app\data"
+   ${EndIf}
+   MessageBox MB_OK|MB_ICONSTOP "Could not remove the previous SillyPlayer version (exit code $0). Close any running instance and retry."
+   Abort
+  ${EndIf}
+ ${EndIf}
  ; wipe any leftover binaries/libs from older releases (e.g. deno.exe or old DLLs) before extracting; user data lives outside $INSTDIR\app
  RMDir /r "$INSTDIR\app"
  SetOutPath "$INSTDIR\app"
  File /r "${PAYLOAD}\*"
+ ${If} $HadPortableData == "1"
+  RMDir /r "$INSTDIR\app\data"
+  ClearErrors
+  Rename "$INSTDIR\.portable-data-keep" "$INSTDIR\app\data"
+  ${If} ${Errors}
+   MessageBox MB_OK|MB_ICONEXCLAMATION "Portable data could not be moved back automatically. It is safely preserved at $INSTDIR\.portable-data-keep."
+  ${EndIf}
+ ${EndIf}
  SetOutPath "$INSTDIR"
  WriteUninstaller "$INSTDIR\Uninstall.exe"
  WriteRegStr HKCU "Software\SillyPlayer" "InstallDir" "$INSTDIR"
@@ -113,6 +156,9 @@ Section "SillyPlayer (required)"
  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SillyPlayer" "NoRepair" 1
  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\SillyPlayer" "EstimatedSize" ${SIZE_KIB}
  CreateShortcut "$SMPROGRAMS\SillyPlayer.lnk" "$INSTDIR\app\SillyPlayer.exe"
+ ${If} $HadDesktopShortcut == "1"
+  CreateShortcut "$DESKTOP\SillyPlayer.lnk" "$INSTDIR\app\SillyPlayer.exe"
+ ${EndIf}
 SectionEnd
 Section /o "Desktop shortcut"
  CreateShortcut "$DESKTOP\SillyPlayer.lnk" "$INSTDIR\app\SillyPlayer.exe"

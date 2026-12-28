@@ -64,6 +64,6 @@ private:
   void report(qint64 done,qint64 total,const QString &text);
   QVariantMap cached(const QVariantMap &track) const;
   bool commitRecovery(const QVariantList &rows,QString *error);
-  bool commitMerge(const QString &keep,const QStringList &remove,QString *error);
+  bool commitMerge(const QString &keep,const QStringList &remove,QString *error,QSet<QString> *sameFileIds=nullptr);
   void mapReferences(const QString &keep,const QStringList &remove);
 };

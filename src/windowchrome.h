@@ -2,15 +2,22 @@
 #ifdef Q_OS_WIN
 #include <QAbstractNativeEventFilter>
 #include <QCoreApplication>
+#include <QEvent>
+#include <QPlatformSurfaceEvent>
+#include <QPointer>
+#include <QTimer>
 #include <QWindow>
 #include <algorithm>
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
 
 // native win32 chrome keeps aero snap, win11 rounded corners, drop shadow, and crisp edge resize on a frameless window
-class WindowsChromeFilter : public QAbstractNativeEventFilter {
-  QWindow *target = nullptr;
+class WindowsChromeFilter : public QObject, public QAbstractNativeEventFilter {
+  QPointer<QWindow> target;
+  HWND cachedHwnd = nullptr;
   UINT quitMsg = 0;
+  bool wasFullscreen = false;
 
   static void applyCornerPreference(HWND hwnd, bool rounded) {
     if (!hwnd) return;
@@ -25,25 +32,8 @@ class WindowsChromeFilter : public QAbstractNativeEventFilter {
     }
   }
 
-  void syncCornerPreference() {
-    if (!target) return;
-    const auto hwnd = reinterpret_cast<HWND>(target->winId());
+  static void extendDwmFrame(HWND hwnd) {
     if (!hwnd) return;
-    const auto st = target->windowStates();
-    const bool sharp = IsZoomed(hwnd) || st.testFlag(Qt::WindowMaximized) || st.testFlag(Qt::WindowFullScreen);
-    applyCornerPreference(hwnd, !sharp);
-  }
-
-public:
-  explicit WindowsChromeFilter(QWindow *window) : target(window) {
-    quitMsg = RegisterWindowMessageW(L"SillyPlayer.InstallerQuit");
-    if (!target) return;
-    const auto hwnd = reinterpret_cast<HWND>(target->winId());
-    if (!hwnd) return;
-    // restore standard resizable styles so windows aero snap and taskbar animations work
-    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    style |= WS_THICKFRAME | WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
-    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
     // load dwmapi dynamically so mingw link flags stay untouched
     if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
       struct Margins { int left, right, top, bottom; };
@@ -54,12 +44,78 @@ public:
       }
       FreeLibrary(dwm);
     }
+  }
+
+  HWND resolveHwnd() {
+    if (!target || !target->handle()) return nullptr;
+    cachedHwnd = reinterpret_cast<HWND>(target->winId());
+    return cachedHwnd;
+  }
+
+  void syncCornerPreference() {
+    const auto hwnd = resolveHwnd();
+    if (!hwnd) return;
+    const auto st = target->windowStates();
+    const bool sharp = IsZoomed(hwnd) || st.testFlag(Qt::WindowMaximized) || st.testFlag(Qt::WindowFullScreen);
+    applyCornerPreference(hwnd, !sharp);
+  }
+
+  void applyChrome() {
+    const auto hwnd = resolveHwnd();
+    if (!hwnd) return;
+    const bool fs = target->windowStates().testFlag(Qt::WindowFullScreen);
+    if (!fs) {
+      // restore standard resizable styles so windows aero snap and taskbar animations work
+      LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+      const LONG_PTR desired = style | WS_THICKFRAME | WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+      if (desired != style) SetWindowLongPtrW(hwnd, GWL_STYLE, desired);
+    }
+    extendDwmFrame(hwnd);
     syncCornerPreference();
-    QObject::connect(target, &QWindow::windowStateChanged, target, [this](Qt::WindowStates) {
-      syncCornerPreference();
-    });
+    // trigger WM_NCCALCSIZE while the native event filter is already installed so windows drops the native title bar
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                  SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+
+protected:
+  bool eventFilter(QObject *watched, QEvent *event) override {
+    if (watched == target && event->type() == QEvent::PlatformSurface) {
+      const auto *surf = static_cast<QPlatformSurfaceEvent *>(event);
+      if (surf->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
+        cachedHwnd = nullptr;
+      } else if (surf->surfaceEventType() == QPlatformSurfaceEvent::SurfaceCreated) {
+        QTimer::singleShot(0, this, [this] { applyChrome(); });
+      }
+    }
+    return QObject::eventFilter(watched, event);
+  }
+
+public:
+  explicit WindowsChromeFilter(QWindow *window, QObject *parent = nullptr)
+      : QObject(parent), target(window) {
+    quitMsg = RegisterWindowMessageW(L"SillyPlayer.InstallerQuit");
+  }
+
+  // call only after QCoreApplication::installNativeEventFilter so SWP_FRAMECHANGED never falls through to DefWindowProc
+  void install() {
+    if (!target) return;
+    wasFullscreen = target->windowStates().testFlag(Qt::WindowFullScreen);
+    target->installEventFilter(this);
+    QObject::connect(target, &QWindow::windowStateChanged, this, [this](Qt::WindowStates st) {
+      const bool fs = st.testFlag(Qt::WindowFullScreen);
+      if (wasFullscreen && !fs) applyChrome();
+      else syncCornerPreference();
+      wasFullscreen = fs;
+    });
+    QObject::connect(target, &QWindow::visibleChanged, this, [this](bool visible) {
+      if (!visible) return;
+      // re-sync frame after tray restore so ShowWindow never leaves a native title bar behind
+      applyChrome();
+      QTimer::singleShot(0, this, [this] {
+        if (target && target->isVisible()) applyChrome();
+      });
+    });
+    applyChrome();
   }
 
   bool nativeEventFilter(const QByteArray &, void *message, qintptr *result) override {
@@ -71,8 +127,14 @@ public:
       return true;
     }
     if (!target) return false;
-    const auto hwnd = reinterpret_cast<HWND>(target->winId());
+    const auto hwnd = cachedHwnd ? cachedHwnd : resolveHwnd();
     if (!hwnd || msg->hwnd != hwnd) return false;
+
+    if (msg->message == WM_DWMCOMPOSITIONCHANGED) {
+      extendDwmFrame(hwnd);
+      syncCornerPreference();
+      return false;
+    }
 
     if (msg->message == WM_SIZE) {
       if (msg->wParam == SIZE_MAXIMIZED) applyCornerPreference(hwnd, false);
@@ -83,14 +145,39 @@ public:
       return false;
     }
 
-    if (msg->message == WM_NCCALCSIZE && msg->wParam == TRUE) {
-      auto *params = reinterpret_cast<NCCALCSIZE_PARAMS *>(msg->lParam);
-      if (IsZoomed(hwnd) && !target->windowStates().testFlag(Qt::WindowFullScreen)) {
-        // clamp maximized frameless window to the monitor work area so it never clips 8px off-screen or hides the taskbar
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-          params->rgrc[0] = mi.rcWork;
+    if (msg->message == WM_NCCALCSIZE) {
+      if (msg->wParam == TRUE) {
+        auto *params = reinterpret_cast<NCCALCSIZE_PARAMS *>(msg->lParam);
+        if (IsZoomed(hwnd) && !target->windowStates().testFlag(Qt::WindowFullScreen)) {
+          // clamp maximized frameless window to the monitor work area so it never clips 8px off-screen or hides the taskbar
+          MONITORINFO mi{};
+          mi.cbSize = sizeof(mi);
+          const HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+          if (GetMonitorInfoW(mon, &mi)) {
+            RECT work = mi.rcWork;
+            if (work.left == mi.rcMonitor.left && work.top == mi.rcMonitor.top &&
+                work.right == mi.rcMonitor.right && work.bottom == mi.rcMonitor.bottom) {
+              APPBARDATA abd{};
+              abd.cbSize = sizeof(abd);
+              const UINT_PTR state = SHAppBarMessage(ABM_GETSTATE, &abd);
+              if ((state & ABS_AUTOHIDE) != 0) {
+                // inset the auto-hide taskbar edge by 1px so hovering the monitor border still reveals it
+                APPBARDATA pos{};
+                pos.cbSize = sizeof(pos);
+                UINT edge = ABE_BOTTOM;
+                if (SHAppBarMessage(ABM_GETTASKBARPOS, &pos)) {
+                  const RECT tb = pos.rc;
+                  // only inset when the auto-hide taskbar lives on this monitor
+                  edge = (MonitorFromRect(&tb, MONITOR_DEFAULTTONULL) == mon) ? pos.uEdge : UINT(-1);
+                }
+                if (edge == ABE_LEFT) work.left += 1;
+                else if (edge == ABE_TOP) work.top += 1;
+                else if (edge == ABE_RIGHT) work.right -= 1;
+                else if (edge == ABE_BOTTOM) work.bottom -= 1;
+              }
+            }
+            params->rgrc[0] = work;
+          }
         }
       }
       if (result) *result = 0;
@@ -108,14 +195,19 @@ public:
       const bool right = x < rc.right && x >= rc.right - border;
       const bool top = y >= rc.top && y < rc.top + border;
       const bool bottom = y < rc.bottom && y >= rc.bottom - border;
-      if (top && left) { *result = HTTOPLEFT; return true; }
-      if (top && right) { *result = HTTOPRIGHT; return true; }
-      if (bottom && left) { *result = HTBOTTOMLEFT; return true; }
-      if (bottom && right) { *result = HTBOTTOMRIGHT; return true; }
-      if (left) { *result = HTLEFT; return true; }
-      if (right) { *result = HTRIGHT; return true; }
-      if (top) { *result = HTTOP; return true; }
-      if (bottom) { *result = HTBOTTOM; return true; }
+      const qintptr hit = (top && left) ? HTTOPLEFT
+                        : (top && right) ? HTTOPRIGHT
+                        : (bottom && left) ? HTBOTTOMLEFT
+                        : (bottom && right) ? HTBOTTOMRIGHT
+                        : left ? HTLEFT
+                        : right ? HTRIGHT
+                        : top ? HTTOP
+                        : bottom ? HTBOTTOM
+                        : 0;
+      if (hit != 0) {
+        if (result) *result = hit;
+        return true;
+      }
     }
     return false;
   }

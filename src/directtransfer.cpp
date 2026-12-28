@@ -8,10 +8,11 @@
 #include <QRegularExpression>
 #include <QTimer>
 #include <QUuid>
+#include <utility>
 
 DirectTransfer::DirectTransfer(QObject *parent):QObject(parent) {}
 DirectTransfer::~DirectTransfer() {
-  if (reply) { reply->disconnect(this); reply->abort(); }
+  if (auto *r = std::exchange(reply, nullptr)) { r->disconnect(this); r->abort(); r->deleteLater(); }
   if (probe && probe->state()!=QProcess::NotRunning) { probe->kill(); probe->waitForFinished(1000); }
 }
 void DirectTransfer::start(const QVariantMap &value) {
@@ -22,12 +23,15 @@ void DirectTransfer::start(const QVariantMap &value) {
   file.setFileName(stage+"/payload.part");
   QFile saved(stage+"/resume.json");
   if (saved.open(QIODevice::ReadOnly)) checkpoint=QJsonDocument::fromJson(saved.readAll()).toVariant().toMap();
+  expectedTotalBytes = checkpoint["url"]==job["url"] ? checkpoint.value("totalBytes", -1).toLongLong() : -1;
+  continuations = 0;
   request(true);
 }
 void DirectTransfer::request(bool resume) {
   accepted=false; restartPending=false; failure.clear();
+  expectedChunkBytes=-1; responseStatus=0;
   offset=resume && checkpoint["url"]==job["url"] && !checkpoint["validator"].toString().isEmpty() ? QFileInfo(file).size() : 0;
-  if (offset<0) offset=0;
+  if (offset<=0) { offset=0; expectedTotalBytes=-1; }
   QNetworkRequest req(QUrl(job["url"].toString()));
   req.setTransferTimeout(30000); // inactivity, never the total length of a song
   req.setMaximumRedirectsAllowed(8);
@@ -48,35 +52,93 @@ void DirectTransfer::request(bool resume) {
     drain();
     const auto error=current->error();
     const QString message=current->errorString();
-    reply=nullptr;
+    if (reply==current) reply=nullptr;
     current->deleteLater();
-    if (file.isOpen()) { file.flush(); file.close(); }
-    if (restartPending) { checkpoint.clear(); request(false); return; }
+    bool writeErr = false;
+    QString writeErrMsg;
+    if (file.isOpen()) {
+      if (!file.flush() || file.error() != QFileDevice::NoError) {
+        writeErr = true;
+        writeErrMsg = file.errorString();
+      }
+      file.close();
+    }
+    if (restartPending) { checkpoint.clear(); expectedTotalBytes=-1; continuations=0; request(false); return; }
     if (!failure.isEmpty()) { complete("Failed",{},failure); return; }
     if (error!=QNetworkReply::NoError || !accepted) {
       complete("Failed",{},"Audio transfer failed: "+message); return;
     }
+    if (writeErr) {
+      complete("Failed",{},"Cannot write audio: "+writeErrMsg); return;
+    }
+    const qint64 actualSize=QFileInfo(file).size();
+    const qint64 chunkReceived=actualSize-offset;
+    if (actualSize<=0) { complete("Failed",{},"Server returned an empty audio file"); return; }
+    if (expectedChunkBytes>=0 && chunkReceived!=expectedChunkBytes) {
+      complete("Failed",{},"Audio transfer ended before receiving the declared byte range"); return;
+    }
+    if (expectedTotalBytes>0) {
+      if (actualSize>expectedTotalBytes) {
+        complete("Failed",{},"Audio transfer exceeded declared total size"); return;
+      }
+      if (actualSize<expectedTotalBytes) {
+        // server returned a valid partial range shorter than the full file, continue fetching contiguous ranges
+        if (responseStatus==206 && chunkReceived>0 &&
+            !checkpoint["validator"].toString().isEmpty() && continuations<256) {
+          ++continuations;
+          request(true);
+          return;
+        }
+        complete("Failed",{},"Audio transfer ended incomplete"); return;
+      }
+    }
     validate();
   });
-  emit updated({{"state","Active"},{"progress",-1},{"receivedBytes",offset},{"totalBytes",0},{"error",""},{"stage",""}});
+  emit updated({{"state","Active"},{"progress",-1},{"receivedBytes",offset},{"totalBytes",expectedTotalBytes>0 ? expectedTotalBytes : 0},{"error",""},{"stage",""}});
 }
 bool DirectTransfer::acceptHeaders() {
   if (accepted) return true;
   const int status=reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
   if (!status || (status>=300 && status<400)) return false;
+  responseStatus=status;
   auto reject=[this](const QString &message) { failure=message; reply->abort(); return false; };
   if (offset>0 && (status==416 || status==206)) {
     const auto match=QRegularExpression("^bytes ([0-9]+)-([0-9]+)/([0-9]+|\\*)$").match(QString::fromLatin1(reply->rawHeader("Content-Range")));
     const auto validator=checkpoint["validator"].toByteArray();
     const bool matchingValidator=validator==reply->rawHeader(checkpoint["header"].toByteArray());
-    if (status==416 || !match.hasMatch() || match.captured(1).toLongLong()!=offset || !matchingValidator) {
-      if (restarted) return reject("Server returned an unsafe partial audio response");
+    bool rangeOk=false;
+    qint64 start=-1, end=-1, total=-1;
+    if (status==206 && match.hasMatch() && matchingValidator) {
+      bool okStart=false, okEnd=false, okTotal=false;
+      start=match.captured(1).toLongLong(&okStart);
+      end=match.captured(2).toLongLong(&okEnd);
+      const QString totalStr=match.captured(3);
+      if (totalStr!="*") total=totalStr.toLongLong(&okTotal);
+      bool hasLen=false;
+      const qint64 contentLen=reply->header(QNetworkRequest::ContentLengthHeader).toLongLong(&hasLen);
+      const qint64 rangeLen=(okStart && okEnd && end>=start) ? (end-start+1) : -1;
+      rangeOk=okStart && okEnd && okTotal && start==offset && end>=start && total>end &&
+              (expectedTotalBytes<=0 || total==expectedTotalBytes) &&
+              (!hasLen || contentLen==rangeLen);
+    }
+    if (status==416 || !rangeOk) {
+      if (restarted || continuations>0) return reject("Server returned an unsafe partial audio response");
       restarted=true; restartPending=true; reply->abort(); return false;
     }
+    expectedChunkBytes=end-start+1;
+    expectedTotalBytes=total;
   }
   if (status!=200 && status!=206) return reject(status==401 || status==403 ? "This audio URL requires authorization or is unavailable (HTTP "+QString::number(status)+")" : "Audio URL returned HTTP "+QString::number(status));
   if (status==206 && offset==0) return reject("Unexpected partial audio response");
-  if (status==200) offset=0; // if-Range unsupported or resource changed: restart safely otherwise goes kaboom
+  if (status==200) {
+    offset=0; // if-Range unsupported or resource changed: restart safely otherwise goes kaboom
+    continuations=0;
+    bool hasLen=false;
+    const qint64 contentLen=reply->header(QNetworkRequest::ContentLengthHeader).toLongLong(&hasLen);
+    if (hasLen && contentLen<=0) return reject("Server returned an empty audio response");
+    expectedChunkBytes=hasLen ? contentLen : -1;
+    expectedTotalBytes=hasLen ? contentLen : -1;
+  }
   const QByteArray type=reply->header(QNetworkRequest::ContentTypeHeader).toByteArray().toLower();
   const QString extension=QFileInfo(reply->url().path()).suffix().toLower();
   if (type.startsWith("text/") || type.contains("html") || type.contains("json") || type.contains("mpegurl") || type.contains("dash+xml") || type.contains("scpls") ||
@@ -87,6 +149,7 @@ bool DirectTransfer::acceptHeaders() {
   if (validator.startsWith("W/")) validator.clear();
   if (validator.isEmpty()) { header="Last-Modified"; validator=reply->rawHeader(header); }
   checkpoint={{"url",job["url"]},{"header",QString::fromLatin1(header)},{"validator",QString::fromLatin1(validator)}};
+  if (expectedTotalBytes>0) checkpoint["totalBytes"]=expectedTotalBytes;
   QSaveFile saved(stage+"/resume.json");
   if (!saved.open(QIODevice::WriteOnly) || saved.write(QJsonDocument::fromVariant(checkpoint).toJson())<0 || !saved.commit()) return reject("Cannot save download checkpoint");
   suggestedName=QFileInfo(reply->url().path()).fileName();
@@ -106,10 +169,13 @@ void DirectTransfer::drain() {
     const auto bytes=reply->read(128*1024);
     if (bytes.isEmpty()) break;
     if (file.write(bytes)!=bytes.size()) { failure="Cannot write audio: "+file.errorString(); reply->abort(); return; }
+    if (expectedChunkBytes>=0 && (file.pos()-offset)>expectedChunkBytes) {
+      failure="Server sent more audio bytes than declared"; reply->abort(); return;
+    }
   }
   bool known=false;
   const auto remaining=reply->header(QNetworkRequest::ContentLengthHeader).toLongLong(&known);
-  const auto total=known && remaining>0 ? offset+remaining : 0;
+  const auto total=expectedTotalBytes>0 ? expectedTotalBytes : (known && remaining>0 ? offset+remaining : 0);
   const auto received=file.pos();
   if (progressClock.isValid() && progressClock.elapsed()<100 && received!=total) return;
   progressClock.start();
@@ -118,13 +184,11 @@ void DirectTransfer::drain() {
 void DirectTransfer::validate() {
   emit updated({{"state","Post-processing"},{"progress",-1},{"stage","Checking audio"}});
   probe=new QProcess(this);
-#ifdef Q_OS_WIN
   configureToolProcess(probe);
-#endif
   connect(probe,&QProcess::errorOccurred,this,[this](auto error) {
     if (error==QProcess::FailedToStart) complete("Failed",{},"Cannot start bundled ffprobe to verify audio");
   });
-  connect(probe,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this](int code,QProcess::ExitStatus) {
+  connect(probe,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this](int code,QProcess::ExitStatus status) {
     if (done) return;
     const auto info=QJsonDocument::fromJson(probe->readAllStandardOutput()).toVariant().toMap();
     bool audio=false, video=false;
@@ -142,7 +206,7 @@ void DirectTransfer::validate() {
     else if (format.contains("wav")) ext="wav";
     else if (format.contains("aac")) ext="aac";
     else if (format.contains("mov") && QStringList{"aac","alac","mp3"}.contains(codec)) ext="m4a";
-    if (code || !audio || video || ext.isEmpty()) { complete("Failed",{},"The downloaded file is not a supported audio file (web pages, video and streams are unsupported)"); return; }
+    if (status!=QProcess::NormalExit || code!=0 || !audio || video || ext.isEmpty()) { complete("Failed",{},"The downloaded file is not a supported audio file (web pages, video and streams are unsupported)"); return; }
     QString name=suggestedName;
     name.replace(QRegularExpression("[\\x00-\\x1f\\x7f/\\\\:*?\"<>|]"),"_");
     name=name.trimmed();
@@ -152,6 +216,10 @@ void DirectTransfer::validate() {
     if (!suffix.isEmpty()) name.chop(suffix.size()+1);
     name=name.left(120).trimmed();
     if (name.isEmpty()) name="Audio download";
+    static const QRegularExpression reservedRx(
+        R"(^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$)",
+        QRegularExpression::CaseInsensitiveOption);
+    if (reservedRx.match(name.section('.', 0, 0).trimmed()).hasMatch()) name="_"+name;
     QString path=job["destination"].toString()+"/"+name+"."+ext;
     if (QFile::exists(path)) path=job["destination"].toString()+"/"+name+" "+job["id"].toString()+"."+ext;
     if (!QFile::rename(file.fileName(),path)) { complete("Failed",{},"Cannot save verified audio file without overwriting an existing file"); return; }
@@ -165,7 +233,7 @@ void DirectTransfer::validate() {
 void DirectTransfer::stop(const QString &state) {
   if (done) return;
   done=true; // abort signals must not accidentally validate an incomplete file
-  if (reply) { reply->disconnect(this); reply->abort(); reply->deleteLater(); reply=nullptr; }
+  if (auto *r = std::exchange(reply, nullptr)) { r->disconnect(this); r->abort(); r->deleteLater(); }
   if (probe) probe->kill();
   if (file.isOpen()) { file.flush(); file.close(); }
   if (state=="Cancelled") QDir(stage).removeRecursively();

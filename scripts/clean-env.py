@@ -22,7 +22,7 @@ def prune_dist(keep_count: int, dry: bool) -> int:
     rels = []
     for c in dist.iterdir():
         m = c.is_dir() and re.match(r"^v(\d+)\.(\d+)\.(\d+)(?:[-._](.+))?$", c.name)
-        if m: rels.append(((int(m[1]), int(m[2]), int(m[3]), m[4] or ""), c))
+        if m: rels.append(((int(m[1]), int(m[2]), int(m[3]), 0 if m[4] else 1, m[4] or ""), c))
     rels.sort(key=lambda x: x[0], reverse=True)
     # never drop below keeping the newest + 1 previous release
     return sum(rm_path(folder, dry) for _, folder in rels[max(2, keep_count):])

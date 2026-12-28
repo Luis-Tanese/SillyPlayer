@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHostInfo>
@@ -41,6 +42,7 @@
 #include <windows.h>
 #endif
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <openssl/crypto.h>
@@ -83,7 +85,23 @@ QString hashFile(const QString &path) {
   return QString::fromLatin1(h.result().toHex());
 }
 bool validHash(const QString &hash) {
-  return QRegularExpression("^[a-f0-9]{64}$").match(hash).hasMatch();
+  return QRegularExpression("^[a-f0-9]{64}\\z").match(hash).hasMatch();
+}
+bool syncValuesEqual(const QVariant &a, const QVariant &b) {
+  auto isNumeric = [](const QVariant &v) {
+    const int t = v.typeId();
+    return t == QMetaType::Double || t == QMetaType::Float ||
+           t == QMetaType::Int || t == QMetaType::UInt ||
+           t == QMetaType::LongLong || t == QMetaType::ULongLong;
+  };
+  if (a.typeId() != QMetaType::Bool && b.typeId() != QMetaType::Bool &&
+      isNumeric(a) && isNumeric(b)) {
+    bool aOk = false, bOk = false;
+    const double an = a.toDouble(&aOk), bn = b.toDouble(&bOk);
+    if (aOk && bOk)
+      return std::fabs(an - bn) <= 1e-6;
+  }
+  return a == b;
 }
 QString filePath(QString path) {
   return QUrl(path).isLocalFile() ? QUrl(path).toLocalFile() : path;
@@ -172,6 +190,9 @@ QVariantMap hashPrepareBatch(const QVariantList &items, const QVariantMap &byPat
                 {"kind", kind}};
           }
         } else {
+          // keep sync_dirty intact later if an existing file failed to hash transiently
+          if (!path.isEmpty() && pendingHashes.contains(path))
+            item["hashFailed"] = true;
           hash = item["previous"]
                      .toMap()
                      .value(field == QString("path") ? "audioHash" : "artHash", "")
@@ -215,6 +236,7 @@ SyncManager::SyncManager(Store *store, QObject *parent, quint16 port)
   keyPath = stateDir + "/private-key.pem";
   server.accept = [this](qintptr fd) { accept(fd); };
   discoveryAllowed = s->setting("syncDiscovery", false).toBool();
+  blacklistSyncAllowed = s->setting("syncShuffleBlacklist", false).toBool();
   connect(this, &SyncManager::devicesChanged, this, &SyncManager::refreshPairedKeys);
   statusThrottle.start();
   debounce.setInterval(1200);
@@ -265,9 +287,11 @@ SyncManager::SyncManager(Store *store, QObject *parent, quint16 port)
       return;
     }
     QString err;
-    const bool ok = commitPreparedResult(result, &err);
+    int committed = 0, deferred = 0;
+    const bool ok = commitPreparedResult(result, &err, &committed, &deferred);
     const qint64 remaining = ok ? s->rows("SELECT COUNT(*) AS n FROM sync_dirty").value(0).toMap()["n"].toLongLong() : 0;
-    const bool more = ok && remaining > 0 && enabled();
+    // stop looping if a batch only hit unreadable files so prepare does not spin every 15ms
+    const bool more = ok && remaining > 0 && (deferred == 0 || (committed > 0 && remaining > deferred)) && enabled();
     preparing = more;
     if (more) {
       if (prepareTotal < remaining) prepareTotal = remaining;
@@ -277,7 +301,14 @@ SyncManager::SyncManager(Store *store, QObject *parent, quint16 port)
     } else {
       prepareTotal = 0;
       progressValue = -1;
-      message = ok ? "Ready to sync" : (err.isEmpty() ? QStringLiteral("Could not save sync journal") : err);
+      if (!ok)
+        message = err.isEmpty() ? QStringLiteral("Could not save sync journal") : err;
+      else if (deferred > 0)
+        message = QString("Ready to sync (%1 %2 unreadable, will retry)")
+                      .arg(deferred)
+                      .arg(deferred == 1 ? QStringLiteral("file") : QStringLiteral("files"));
+      else
+        message = "Ready to sync";
     }
     emitStatus(!more);
     // yield briefly between batches so QML painting and scrolling remain smooth
@@ -792,12 +823,14 @@ QVariantList SyncManager::buildPrepareItems(const QVariantList &dirtyRows) const
   }
   return items;
 }
-bool SyncManager::commitPreparedResult(const QVariantMap &result, QString *errorOut) {
+bool SyncManager::commitPreparedResult(const QVariantMap &result, QString *errorOut,
+                                       int *committedOut, int *deferredOut) {
   if (!s->db().transaction()) {
     if (errorOut) *errorOut = "Cannot update sync journal";
     return false;
   }
   bool ok = true;
+  int committed = 0, deferred = 0;
   try {
     for (auto value : result["blobs"].toList()) {
       const auto b = value.toMap();
@@ -820,6 +853,10 @@ bool SyncManager::commitPreparedResult(const QVariantMap &result, QString *error
                 .toMap();
         if (dirty["generation"] != item["generation"])
           continue;
+      }
+      if (item.value("hashFailed").toBool()) {
+        ++deferred;
+        continue;
       }
       auto payload = item["payload"];
       if (item["entity"] == "tracks" && payload.isValid()) {
@@ -862,6 +899,7 @@ bool SyncManager::commitPreparedResult(const QVariantMap &result, QString *error
                      {item["entity"], item["key"]}) &&
              ok;
       }
+      ++committed;
     }
   } catch (const std::exception &e) {
     ok = false;
@@ -869,6 +907,8 @@ bool SyncManager::commitPreparedResult(const QVariantMap &result, QString *error
   }
   if (ok) ok = s->db().commit();
   if (!ok) s->db().rollback();
+  if (committedOut) *committedOut = ok ? committed : 0;
+  if (deferredOut) *deferredOut = ok ? deferred : 0;
   return ok;
 }
 void SyncManager::prepare() {
@@ -1158,14 +1198,68 @@ void SyncManager::handleScopedPull(QSslSocket *socket, const QStringList &reques
     return hashPrepareBatch(items, byPath, stop);
   }));
 }
-static QString findAdbExecutable() {
-  const QString fromPath = QStandardPaths::findExecutable("adb");
-  if (!fromPath.isEmpty()) return fromPath;
+static QString resolveAdbPath(const QString &raw) {
+  const QString trimmed = raw.trimmed();
+  if (trimmed.isEmpty()) return {};
 #ifdef Q_OS_WIN
   const QString bin = QStringLiteral("adb.exe");
 #else
   const QString bin = QStringLiteral("adb");
 #endif
+  auto validBinary = [](const QFileInfo &fi) {
+    if (!fi.exists() || !fi.isFile()) return false;
+#ifdef Q_OS_WIN
+    return fi.fileName().compare(QLatin1String("adb.exe"), Qt::CaseInsensitive) == 0;
+#else
+    return fi.fileName() == QLatin1String("adb") && fi.isExecutable();
+#endif
+  };
+  const QFileInfo fi(trimmed);
+  if (validBinary(fi)) return fi.absoluteFilePath();
+  if (fi.exists() && fi.isDir()) {
+    for (const QString &rel : {bin, QStringLiteral("platform-tools/") + bin}) {
+      const QFileInfo sub(QDir(fi.absoluteFilePath()).filePath(rel));
+      if (validBinary(sub)) return sub.absoluteFilePath();
+    }
+  }
+  return {};
+}
+
+QString SyncManager::findAdbExecutable(const QString &savedPath, const QStringList &extraRoots) {
+  if (const QString saved = resolveAdbPath(savedPath); !saved.isEmpty()) return saved;
+#ifdef Q_OS_WIN
+  const QString bin = QStringLiteral("adb.exe");
+#else
+  const QString bin = QStringLiteral("adb");
+#endif
+  // when tests supply explicit roots, search those first before host PATH or user folders
+  auto scanRoot = [&](const QString &root) -> QString {
+    if (root.trimmed().isEmpty()) return {};
+    const QDir dir(root);
+    if (!dir.exists()) return {};
+    for (const QString &direct : {bin, QStringLiteral("platform-tools/") + bin}) {
+      if (const QString hit = resolveAdbPath(dir.filePath(direct)); !hit.isEmpty()) return hit;
+    }
+    // catch extracted archives like Downloads/platform-tools-latest-windows/platform-tools/adb.exe
+    const auto subdirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const auto &sub : subdirs) {
+      const QString name = sub.fileName().toLower();
+      if (!name.contains(QLatin1String("platform-tools")) &&
+          !name.contains(QLatin1String("android")) &&
+          !name.contains(QLatin1String("adb")))
+        continue;
+      const QDir subDir(sub.absoluteFilePath());
+      for (const QString &rel : {bin, QStringLiteral("platform-tools/") + bin}) {
+        if (const QString hit = resolveAdbPath(subDir.filePath(rel)); !hit.isEmpty()) return hit;
+      }
+    }
+    return {};
+  };
+  for (const QString &root : extraRoots) {
+    if (const QString hit = scanRoot(root); !hit.isEmpty()) return hit;
+  }
+  const QString fromPath = QStandardPaths::findExecutable("adb");
+  if (!fromPath.isEmpty()) return fromPath;
   QStringList candidates;
   const QString appDir = QCoreApplication::applicationDirPath();
   candidates << appDir + "/" + bin << appDir + "/platform-tools/" + bin;
@@ -1176,13 +1270,32 @@ static QString findAdbExecutable() {
   const QString home = QDir::homePath();
 #ifdef Q_OS_WIN
   const QString localAppData = qEnvironmentVariable("LOCALAPPDATA").trimmed();
-  if (!localAppData.isEmpty()) candidates << localAppData + "/Android/Sdk/platform-tools/" + bin;
+  if (!localAppData.isEmpty()) {
+    candidates << localAppData + "/Android/Sdk/platform-tools/" + bin
+               << localAppData + "/Microsoft/WinGet/Links/" + bin;
+  }
   candidates << home + "/AppData/Local/Android/Sdk/platform-tools/" + bin
              << home + "/platform-tools/" + bin
-             << home + "/scoop/shims/" + bin
-             << QStringLiteral("C:/platform-tools/adb.exe")
-             << QStringLiteral("C:/Android/platform-tools/adb.exe")
-             << QStringLiteral("C:/Android/Sdk/platform-tools/adb.exe");
+             << home + "/scoop/shims/" + bin;
+  // check fixed local drives (C:, D:, ...) without touching removable or network drives that could stall
+  const DWORD driveMask = GetLogicalDrives();
+  for (int i = 0; i < 26; ++i) {
+    if (!(driveMask & (1u << i))) continue;
+    wchar_t rootW[4] = {wchar_t(L'A' + i), L':', L'\\', 0};
+    if (GetDriveTypeW(rootW) != DRIVE_FIXED) continue;
+    const QString drive = QString("%1:").arg(QChar('A' + i));
+    candidates << drive + "/platform-tools/adb.exe"
+               << drive + "/Android/platform-tools/adb.exe"
+               << drive + "/Android/Sdk/platform-tools/adb.exe";
+  }
+  for (const char *env : {"ProgramFiles", "ProgramFiles(x86)"}) {
+    const QString pf = qEnvironmentVariable(env).trimmed();
+    if (!pf.isEmpty()) {
+      candidates << pf + "/Android/android-sdk/platform-tools/" + bin
+                 << pf + "/Android/Sdk/platform-tools/" + bin
+                 << pf + "/platform-tools/" + bin;
+    }
+  }
   const QString programData = qEnvironmentVariable("ProgramData").trimmed();
   if (!programData.isEmpty()) candidates << programData + "/chocolatey/bin/" + bin;
 #else
@@ -1194,12 +1307,20 @@ static QString findAdbExecutable() {
              << QStringLiteral("/usr/lib/android-sdk/platform-tools/adb");
 #endif
   for (const QString &candidate : candidates) {
-    const QFileInfo fi(candidate);
+    if (const QString hit = resolveAdbPath(candidate); !hit.isEmpty()) return hit;
+  }
+  // also check common user download/extract folders and winget packages so extracting the official zip works without editing PATH
+  QStringList userRoots{
+      QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),
+      QStandardPaths::writableLocation(QStandardPaths::DesktopLocation),
+      QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),
+      home,
+  };
 #ifdef Q_OS_WIN
-    if (fi.exists() && fi.isFile()) return fi.absoluteFilePath();
-#else
-    if (fi.exists() && fi.isFile() && fi.isExecutable()) return fi.absoluteFilePath();
+  if (!localAppData.isEmpty()) userRoots << localAppData + "/Microsoft/WinGet/Packages";
 #endif
+  for (const QString &root : userRoots) {
+    if (const QString hit = scanRoot(root); !hit.isEmpty()) return hit;
   }
   return {};
 }
@@ -1207,6 +1328,7 @@ static QString findAdbExecutable() {
 static bool runAdbCommand(const QString &adbPath, const QStringList &args, int timeoutMs,
                           QString *stdoutOut, QString *stderrOut, bool *timedOut = nullptr) {
   QProcess proc;
+  proc.setWorkingDirectory(QFileInfo(adbPath).absolutePath());
 #ifdef Q_OS_WIN
   // hide the cmd flash without a kill-on-close job object so we dont spawn the adb daemon and immediately murder it
   proc.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) {
@@ -1227,6 +1349,33 @@ static bool runAdbCommand(const QString &adbPath, const QStringList &args, int t
   if (stdoutOut) *stdoutOut = QString::fromUtf8(proc.readAllStandardOutput());
   if (stderrOut) *stderrOut = QString::fromUtf8(proc.readAllStandardError()).trimmed();
   return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
+}
+
+bool SyncManager::setAdbPath(const QString &path) {
+  const QString resolved = resolveAdbPath(path);
+  if (resolved.isEmpty()) return false;
+  s->setSetting("adbPath", resolved);
+  return true;
+}
+
+QVariantMap SyncManager::chooseAdb() {
+  const QString startDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+#ifdef Q_OS_WIN
+  const QString filter = QStringLiteral("ADB executable (adb.exe);;All files (*)");
+  const QString title = QStringLiteral("Locate adb.exe");
+#else
+  const QString filter = QStringLiteral("ADB executable (adb);;All files (*)");
+  const QString title = QStringLiteral("Locate adb");
+#endif
+  const QString picked = QFileDialog::getOpenFileName(
+      nullptr, title, startDir.isEmpty() ? QDir::homePath() : startDir, filter);
+  if (picked.isEmpty()) return {};
+  if (!setAdbPath(picked)) {
+    return {{"ok", false},
+            {"adbNotFound", true},
+            {"message", "Select the adb executable inside your Android platform-tools folder"}};
+  }
+  return enableUsbSync();
 }
 
 QVariantMap SyncManager::parseAdbDevices(const QString &output) {
@@ -1259,13 +1408,14 @@ QVariantMap SyncManager::enableUsbSync() {
   if (!server.isListening()) return {{"ok", false}, {"message", "Could not start desktop sync server"}};
   refreshAddresses();
   const quint16 activePort = server.serverPort() ? server.serverPort() : listenPort;
-  const QString adbPath = findAdbExecutable();
+  const QString adbPath = findAdbExecutable(s->setting("adbPath").toString());
   if (adbPath.isEmpty())
     return {{"ok", false},
-            {"message", "adb not found — install Android Platform Tools for USB debugging sync, or turn on USB tethering on your phone"}};
+            {"adbNotFound", true},
+            {"message", "adb not found: click Locate ADB to pick it from your platform-tools folder, or choose your USB tethering IP above and pair directly"}};
   QString devicesOut, devicesErr;
   bool devicesTimeout = false;
-  if (!runAdbCommand(adbPath, {"devices"}, 8000, &devicesOut, &devicesErr, &devicesTimeout)) {
+  if (!runAdbCommand(adbPath, {"devices"}, 12000, &devicesOut, &devicesErr, &devicesTimeout)) {
     if (devicesTimeout) return {{"ok", false}, {"message", "adb timed out while checking USB devices"}};
     return {{"ok", false}, {"message", devicesErr.isEmpty() ? "Could not query USB devices via adb" : devicesErr}};
   }
@@ -1276,12 +1426,12 @@ QVariantMap SyncManager::enableUsbSync() {
   const int noPermissions = parsed.value("noPermissions").toInt();
   if (ready.isEmpty()) {
     if (unauthorized > 0)
-      return {{"ok", false}, {"message", "Phone connected, but USB debugging isn't allowed yet — unlock your phone and tap Allow"}};
+      return {{"ok", false}, {"message", "Phone connected, but USB debugging isn't allowed yet: unlock your phone and tap Allow"}};
     if (noPermissions > 0)
-      return {{"ok", false}, {"message", "USB phone detected without permission — install android-udev rules or reconnect the cable"}};
+      return {{"ok", false}, {"message", "USB phone detected without permission: install android-udev rules or reconnect the cable"}};
     if (offline > 0)
-      return {{"ok", false}, {"message", "Phone appears offline over USB — unplug and replug the cable, then try again"}};
-    return {{"ok", false}, {"message", "No Android phone detected over USB — enable USB debugging on your phone or use USB tethering"}};
+      return {{"ok", false}, {"message", "Phone appears offline over USB: unplug and replug the cable, then try again"}};
+    return {{"ok", false}, {"message", "No Android phone detected over USB: enable USB debugging on your phone or use USB tethering"}};
   }
   const QString portSpec = QString("tcp:%1").arg(activePort);
   int okCount = 0;
@@ -1301,10 +1451,10 @@ QVariantMap SyncManager::enableUsbSync() {
   if (okCount == 0)
     return {{"ok", false}, {"message", lastErr.isEmpty() ? "Could not create USB sync tunnel" : lastErr}};
   if (okCount > 1)
-    return {{"ok", true}, {"message", QString("USB sync ready on %1 devices (port %2) — tap Sync on your phone").arg(okCount).arg(activePort)}};
+    return {{"ok", true}, {"message", QString("USB sync ready on %1 devices (port %2) - tap Sync on your phone").arg(okCount).arg(activePort)}};
   if (unauthorized > 0)
-    return {{"ok", true}, {"message", QString("USB sync ready (port %1) — tap Sync on your phone (another USB device still needs Allow USB Debugging)").arg(activePort)}};
-  return {{"ok", true}, {"message", QString("USB sync ready (port %1) — tap Sync on your phone").arg(activePort)}};
+    return {{"ok", true}, {"message", QString("USB sync ready (port %1) - tap Sync on your phone (another USB device still needs Allow USB Debugging)").arg(activePort)}};
+  return {{"ok", true}, {"message", QString("USB sync ready (port %1) - tap Sync on your phone").arg(activePort)}};
 }
 
 void SyncManager::resetLocalState() {
@@ -1354,6 +1504,13 @@ void SyncManager::setDiscoveryEnabled(bool value) {
   if (enabled() && value) startDiscovery();
   else stopDiscovery();
   s->setSetting("syncDiscovery", discoveryAllowed);
+  emitStatus(true);
+}
+
+void SyncManager::setSyncShuffleBlacklist(bool value) {
+  if (blacklistSyncAllowed == value) return;
+  blacklistSyncAllowed = value;
+  s->setSetting("syncShuffleBlacklist", blacklistSyncAllowed);
   emitStatus(true);
 }
 

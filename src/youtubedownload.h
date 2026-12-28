@@ -63,15 +63,17 @@ private:
   qint64 totalBytes = 0;
   qint64 receivedBytes = 0;
   quint64 extractionToken = 0;
+  quint64 transferGen = 0;
   bool refreshedOnce = false;
   bool done = false;
   bool coverDone = false;
   bool slicesDone = false;
+  bool cleanupStageOnPostFinish = false;
   QByteArray coverJpeg;
   QFile outputFile;
   QVector<Slice> slices;
   int nextSlice = 0;
-  int completedSlices = 0;
+  QSet<int> completedSliceSet;
   QSet<QNetworkReply *> activeReplies;
   QNetworkReply *coverReply = nullptr;
   QElapsedTimer progressClock;

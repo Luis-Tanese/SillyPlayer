@@ -119,12 +119,12 @@ QVariantList Online::history() const {
   }
   return historyCache;
 }
-QStringList Online::baseArgs() {
+QStringList Online::baseArgs(int socketTimeoutSec) {
   QStringList a{"--ignore-config",
                 "--no-warnings",
                 "--no-playlist",
                 "--socket-timeout",
-                "20",
+                QString::number(qMax(5, socketTimeoutSec)),
                 "--retries",
                 "1"};
   const QString deno = tool("deno"), qjs = tool("qjs"), node = tool("node");
@@ -267,11 +267,11 @@ void Online::search(const QString &input, bool more) {
             }
           });
   connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-          [this, p, consume](int code, QProcess::ExitStatus) {
+          [this, p, consume](int code, QProcess::ExitStatus status) {
             searching = false;
             searchProcess = nullptr;
             consume(p->property("searchBuffer").toByteArray() + p->readAllStandardOutput());
-            if (code) {
+            if (status != QProcess::NormalExit || code != 0) {
               limit = qMax(0, limit - 20); // retry an interrupted page without skipping its remaining entries
               m_status = p->property("timedOut").toBool()
                              ? "Search timed out"
@@ -373,7 +373,8 @@ void Online::retryVideo() {
   if (closing || extracting || playbackUrl.isEmpty()) return;
   const auto url = playbackUrl;
   extraction->invalidate(url, true);
-  resolve(url, true, true);
+  // try fast innertube with a fresh visitor first instead of jumping straight into slow yt-dlp format probing
+  resolve(url, true, false);
 }
 int Online::jobIndex(const QString &id) const {
   for (int i = 0; i < m_jobs.size(); ++i)
@@ -442,7 +443,10 @@ void Online::cacheArtwork(const QVariantMap &details, int attempt) {
   const auto candidates = details.value("thumbnailCandidates").toStringList();
   if (attempt >= candidates.size()) return;
   QUrl url(candidates[attempt]);
-  if (url.scheme() != "https" && url.scheme() != "http") return;
+  if (url.scheme() != "https" && url.scheme() != "http") {
+    cacheArtwork(details, attempt + 1);
+    return;
+  }
   QNetworkRequest request(url); request.setTransferTimeout(5000);
   if (!images) images = new QNetworkAccessManager(this);
   auto reply = images->get(request); imageReply = reply;
@@ -871,7 +875,7 @@ void Online::startYtDlpJob(int index, bool useCache) {
       file->close();
     }
   }
-  if (!reused) args << j["url"].toString();
+  if (!reused) args << "--" << j["url"].toString();
   connect(p, &QProcess::readyReadStandardOutput, this, [this, p, id] {
     buffers[id] += p->readAllStandardOutput();
     auto &b = buffers[id];
@@ -921,7 +925,8 @@ void Online::startYtDlpJob(int index, bool useCache) {
             pump();
           });
   connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-          [this, p, id, reused](int code, QProcess::ExitStatus) {
+          [this, p, id, reused](int code, QProcess::ExitStatus status) {
+            const bool okExit = (status == QProcess::NormalExit && code == 0);
             const auto remaining=buffers.take(id);
             const auto stderrTail=buffers.take(id+":stderr");
             if (!remaining.isEmpty()) updateLine(id,remaining);
@@ -934,11 +939,11 @@ void Online::startYtDlpJob(int index, bool useCache) {
             auto j = m_jobs[i].toMap();
             if (!stderrTail.isEmpty())
               j["diagnostics"]=(j["diagnostics"].toString()+QString::fromUtf8(stderrTail)).right(2000);
-            if (code != 0 || j["diagnostics"].toString().contains("trying with URL"))
+            if (!okExit || j["diagnostics"].toString().contains("trying with URL"))
               extraction->invalidate(j["url"].toString());
             QString requested = requestedStops.take(id);
             // --load-info-json refreshes DownloadError cases itself, but a rejected format probe raises ExtractorError and does not refresh retry that specific cached-input failure once using the source URL
-            if (code != 0 && requested.isEmpty() && j.value("formatRefreshes", 0).toInt() < 1 &&
+            if (!okExit && requested.isEmpty() && j.value("formatRefreshes", 0).toInt() < 1 &&
                 (j["diagnostics"].toString().contains("HTTP Error 403") ||
                  (reused && j["diagnostics"].toString().contains("Requested format is not available"))) &&
                 !QFileInfo(j["path"].toString()).isFile()) {
@@ -950,7 +955,7 @@ void Online::startYtDlpJob(int index, bool useCache) {
               return;
             }
             // recover verified output path from UTF-8 marker file or destination scan if stdout encoding mangled non-ASCII names
-            if (code == 0 && requested.isEmpty() && !QFileInfo(j["path"].toString()).isFile()) {
+            if (okExit && requested.isEmpty() && !QFileInfo(j["path"].toString()).isFile()) {
               QFile marker(j["destination"].toString() + "/.sillyplayer/" + id + "/output.path");
               if (marker.open(QIODevice::ReadOnly)) {
                 for (const auto &rawLine : marker.readAll().split('\n')) {
@@ -973,7 +978,7 @@ void Online::startYtDlpJob(int index, bool useCache) {
             }
             if (!requested.isEmpty())
               j["state"] = requested;
-            else if (code == 0 && QFileInfo(j["path"].toString()).isFile()) {
+            else if (okExit && QFileInfo(j["path"].toString()).isFile()) {
               j["state"] = "Completed";
               j["progress"] = 100;
               if (j["kind"] == "MP3" || j["kind"] == "Original")
@@ -1118,8 +1123,11 @@ void Online::updateLine(const QString &id, const QByteArray &line) {
     j["state"] = "Active";
     bool ok = false;
     double total = parts.value(2).toDouble(&ok);
-    j["progress"] =
-        ok && total > 0 ? parts.value(1).toDouble() / total * 100 : -1;
+    if (!ok || total <= 0)
+      total = parts.value(3).toDouble(&ok);
+    bool dlOk = false;
+    const double downloaded = parts.value(1).toDouble(&dlOk);
+    j["progress"] = (dlOk && ok && total > 0) ? qBound(0.0, downloaded / total * 100.0, 100.0) : -1;
   } else if (l.startsWith("SP_STAGE ")) {
     j["state"] = "Post-processing";
     j["progress"] = -1;
@@ -1195,10 +1203,15 @@ void Online::retry(const QString &id) {
   pump();
 }
 void Online::clearCompleted() {
-  for (int i = m_jobs.size() - 1; i >= 0; --i)
-    if (QStringList{"Completed", "Cancelled"}.contains(
-            m_jobs[i].toMap()["state"].toString()))
+  for (int i = m_jobs.size() - 1; i >= 0; --i) {
+    const auto job = m_jobs[i].toMap();
+    const QString state = job["state"].toString();
+    if (state == "Completed" || state == "Cancelled") {
+      if (state == "Cancelled")
+        s->exec("DELETE FROM playlist_download_items WHERE job=? AND path=''", {job["id"]});
       m_jobs.removeAt(i);
+    }
+  }
   persist();
   emit jobsChanged();
 }
@@ -1280,14 +1293,56 @@ QVariantMap Online::repairDownloadedSongs() {
 }
 void Online::resetJobs() {
   cancelResolution();
+  const bool hadDownloadLookup = (downloadRequest != 0 || !downloadUrl.isEmpty());
+  if (downloadRequest) {
+    extraction->cancel(downloadRequest);
+    downloadRequest = 0;
+  }
+  downloadUrl.clear();
   if (searchProcess) { discardProcess(searchProcess, this); searchProcess = nullptr; }
   searching = false;
+  ++imageGeneration;
+  if (imageReply) {
+    imageReply->disconnect(this);
+    imageReply->abort();
+    imageReply->deleteLater();
+    imageReply = nullptr;
+  }
+  playlist->cancel();
+  spotify->cancel();
+  const auto activeDirect = transfers;
+  transfers.clear();
+  for (auto *transfer : activeDirect) {
+    transfer->disconnect(this);
+    transfer->stop("Cancelled");
+    transfer->deleteLater();
+  }
+  const auto activeFast = fastDownloads;
+  fastDownloads.clear();
+  for (auto *dl : activeFast) {
+    dl->disconnect(this);
+    dl->stop("Cancelled");
+    dl->deleteLater();
+  }
+  const auto pendingRequests = jobRequests;
+  jobRequests.clear();
+  for (const auto token : pendingRequests) extraction->cancel(token);
+  jobInfo.clear();
+  const auto activeWorkers = workers;
+  workers.clear();
+  for (auto *p : activeWorkers) discardProcess(p, this);
+  buffers.clear();
+  requestedStops.clear();
+  progressNotifications.stop();
   m_results.clear();
   m_details.clear();
+  detailError.clear();
+  playbackUrl.clear();
   searchStates.clear();
   m_jobs.clear();
   savedJobs.clear();
   historyValid = false;
+  if (hadDownloadLookup) emit downloadLookupChanged();
   emit searchChanged();
   emit detailsChanged();
   emit jobsChanged();

@@ -7,6 +7,10 @@ mkdir -p -- "$install_root"
 install_root="$(cd -- "$install_root" && pwd -P)"
 target="$install_root/opt/sillyplayer"
 data="${XDG_DATA_HOME:-$HOME/.local/share}/SillyPlayer/SillyPlayer"
+is_sillyplayer_pid() {
+  local pid="$1"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && [[ "$(cat "/proc/$pid/comm" 2>/dev/null || true)" == "sillyplayer" ]]
+}
 stop_running_sillyplayer() {
   local stopped=false
   local uid
@@ -15,14 +19,14 @@ stop_running_sillyplayer() {
   for instance_lock in "$data/instance.lock" "$target/bin/data/instance.lock"; do
     if [[ -f "$instance_lock" ]]; then
       read -r pid < "$instance_lock" || true
-      if [[ "${pid:-}" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      if is_sillyplayer_pid "${pid:-}"; then
         stopped=true
         kill -TERM "$pid" 2>/dev/null || true
         for _ in $(seq 1 25); do
-          kill -0 "$pid" 2>/dev/null || break
+          is_sillyplayer_pid "$pid" || break
           sleep 0.1
         done
-        if kill -0 "$pid" 2>/dev/null; then
+        if is_sillyplayer_pid "$pid"; then
           kill -KILL "$pid" 2>/dev/null || true
           sleep 0.2
         fi
@@ -46,7 +50,7 @@ stop_running_sillyplayer() {
   for instance_lock in "$data/instance.lock" "$target/bin/data/instance.lock"; do
     if [[ -f "$instance_lock" ]]; then
       read -r pid < "$instance_lock" || true
-      if [[ "${pid:-}" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+      if is_sillyplayer_pid "${pid:-}"; then
         printf 'Could not close running SillyPlayer (PID %s); exit it manually before installing.\n' "$pid" >&2
         exit 1
       fi
@@ -107,7 +111,7 @@ fi
 # validate the real executable, not just the environment-setting shell wrapper
 QT_QPA_PLATFORM=offscreen "$stage/app/bin/sillyplayer" --version
 # desktop Exec is not a shell: quote its path and escape desktop-entry special characters
-escaped="$(printf '%s' "$target/sillyplayer" | sed 's/\\/\\\\\\\\/g; s/"/\\\\"/g; s/`/\\\\`/g; s/\$/\\\\$/g; s/%/%%/g')"
+escaped="$(printf '%s' "$target/sillyplayer" | sed 's/\\/\\\\/g; s/"/\\"/g; s/`/\\`/g; s/\$/\\$/g; s/%/%%/g')"
 printf '[Desktop Entry]\nType=Application\nName=SillyPlayer\nExec="%s"\nIcon=sillyplayer\nCategories=AudioVideo;Audio;Player;\nTerminal=false\nStartupWMClass=SillyPlayer\n' "$escaped" > "$stage/desktop"
 ln -s -- "$target/sillyplayer" "$stage/launcher"
 cp -- "$stage/app/assets/sillyplayer.png" "$stage/icon"

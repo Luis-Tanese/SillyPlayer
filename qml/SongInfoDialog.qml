@@ -38,7 +38,7 @@ AppDialog {
                 }]
             Label {
                 required property var modelData
-                text: modelData.label + ": " + ((infoDialog.shell && infoDialog.shell.selectedTrack ? infoDialog.shell.selectedTrack[modelData.key] : "") || "—")
+                text: modelData.label + ": " + ((infoDialog.shell && infoDialog.shell.selectedTrack ? infoDialog.shell.selectedTrack[modelData.key] : "") || "-")
                 Layout.fillWidth: true
                 wrapMode: Text.WrapAnywhere
                 color: Theme.text

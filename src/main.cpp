@@ -21,6 +21,7 @@
 #include <QLockFile>
 #include <QMenu>
 #include <QPixmapCache>
+#include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -188,14 +189,17 @@ int main(int argc, char **argv) {
     qmlRegisterUncreatableType<Player>("SillyPlayer", 1, 0, "MediaBackend",
                                        "Provided by application");
     ArtworkNetworkFactory artworkNetwork(cache + "/remote-art");
-    QQmlApplicationEngine engine;
-    engine.setNetworkAccessManagerFactory(&artworkNetwork);
+    // keep idleTrimTimer alive longer than engine so async image provider callbacks cannot outlive it
     QTimer idleTrimTimer;
     idleTrimTimer.setSingleShot(true);
     idleTrimTimer.setInterval(900);
     QObject::connect(&idleTrimTimer, &QTimer::timeout, &app, [&app] { app.trimMemory(false); });
-    engine.addImageProvider("art", new RoundedArtProvider([&idleTrimTimer] {
-      QMetaObject::invokeMethod(&idleTrimTimer, qOverload<>(&QTimer::start), Qt::QueuedConnection);
+    QQmlApplicationEngine engine;
+    engine.setNetworkAccessManagerFactory(&artworkNetwork);
+    QPointer<QTimer> idleTrimTimerPtr(&idleTrimTimer);
+    engine.addImageProvider("art", new RoundedArtProvider([idleTrimTimerPtr] {
+      if (idleTrimTimerPtr)
+        QMetaObject::invokeMethod(idleTrimTimerPtr.data(), qOverload<>(&QTimer::start), Qt::QueuedConnection);
     }));
     engine.rootContext()->setContextProperty("artProviderReady", true);
     engine.rootContext()->setContextProperty("app", &app);
@@ -220,10 +224,18 @@ int main(int argc, char **argv) {
 #ifdef Q_OS_WIN
     WindowsChromeFilter windowsChrome(window);
     application.installNativeEventFilter(&windowsChrome);
+    windowsChrome.install();
 #endif
-    app.setTrimHook([&engine](bool) {
+    bool gcScheduled = false;
+    app.setTrimHook([&engine, &gcScheduled](bool) {
       // never call trimComponentCache while QML objects are alive or Qt 6 can unlink live runtimeStrings and explode
-      engine.collectGarbage();
+      // defer GC to a clean event-loop turn so JS frames invoking trimMemory never collect mid-call
+      if (gcScheduled) return;
+      gcScheduled = true;
+      QTimer::singleShot(0, &engine, [&engine, &gcScheduled] {
+        gcScheduled = false;
+        engine.collectGarbage();
+      });
     });
     new WindowRenderLifecycle(
         window, [&app] { app.trimMemory(true); },

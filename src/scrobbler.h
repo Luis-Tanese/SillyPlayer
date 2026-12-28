@@ -44,7 +44,9 @@ private:
   QNetworkRequest lbRequest(const QString &path, int timeoutMs = 15000) const;
   QNetworkReply *postLastFm(QMap<QString, QString> params, int timeoutMs = 15000);
   void dropQueued(const QList<qint64> &ids);
+  bool hasQueued(const QString &service) const;
   void flushListenBrainz();
+  void flushListenBrainzSingle(const QList<qint64> &ids, const QList<ScrobbleTrack> &tracks, int idx);
   void flushLastFm();
   void setStatus(const QString &text);
   bool lbReady() const { return lbEnabled && !lbToken.isEmpty(); }

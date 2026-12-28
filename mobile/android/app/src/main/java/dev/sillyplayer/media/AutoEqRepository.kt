@@ -22,12 +22,16 @@ private val filterRe = Regex("Filter\\s+\\d+:\\s*ON\\s+\\w+\\s+Fc\\s+(\\d+(?:\\.
 private val graphicRe = Regex("GraphicEQ:\\s*(.+)", RegexOption.IGNORE_CASE)
 private fun roundTenth(v: Double) = (((v * 10.0).roundToInt() / 10.0).coerceIn(-12.0, 12.0)).toFloat()
 
+// escape literal + before URLDecoder so headphone names with + do not turn into spaces
+private fun decodePathSegment(raw: String): String =
+    runCatching { URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }.getOrDefault(raw)
+
 private fun safeRelativeAutoEqPath(path: String): Boolean {
     if (path.isEmpty() || path.length > 512 || '\\' in path || '?' in path || '#' in path) return false
     val parts = path.split('/').filter { it.isNotEmpty() }
     if (parts.size < 2) return false
     return parts.all { raw ->
-        val decoded = runCatching { URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
+        val decoded = decodePathSegment(raw)
         decoded.isNotEmpty() && decoded != "." && decoded != ".." && '/' !in decoded && '\\' !in decoded &&
             decoded.all { it.code >= 0x20 && it.code != 0x7F }
     }
@@ -91,7 +95,7 @@ class AutoEqRepository(private val g: Graph) {
     @Volatile private var cachedIndex: List<AutoEqEntry> = emptyList()
 
     private fun pctEncode(seg: String) =
-        URLEncoder.encode(runCatching { URLDecoder.decode(seg, "UTF-8") }.getOrDefault(seg), "UTF-8").replace("+", "%20")
+        URLEncoder.encode(decodePathSegment(seg), "UTF-8").replace("+", "%20")
 
     suspend fun search(query: String): List<AutoEqEntry> = withContext(Dispatchers.IO) {
         val q = query.trim().lowercase()
@@ -112,7 +116,7 @@ class AutoEqRepository(private val g: Graph) {
         val cleanPath = entry.path.trim()
         require(safeRelativeAutoEqPath(cleanPath)) { "Invalid AutoEQ profile path" }
         val dir = cleanPath.split('/').filter { it.isNotEmpty() }.joinToString("/") { pctEncode(it) }
-        val leaf = runCatching { URLDecoder.decode(cleanPath.substringAfterLast('/'), "UTF-8") }.getOrDefault(cleanPath.substringAfterLast('/'))
+        val leaf = decodePathSegment(cleanPath.substringAfterLast('/'))
         val base = "$AUTOEQ_BASE$dir/"
         val text = fetchText(base + pctEncode("$leaf FixedBandEQ.txt"), 128 * 1024)
             ?: fetchText(base + pctEncode("$leaf GraphicEQ.txt"), 128 * 1024)

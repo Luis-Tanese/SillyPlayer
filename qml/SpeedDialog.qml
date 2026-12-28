@@ -13,9 +13,12 @@ AppDialog {
     property string trackId: ""
     property bool dirty: false
     function openForTrack(saved) {
+        if (!saved || !saved.id) return;
+        commit();
         trackId = saved.id;
         rate.value = saved.speed || 1.0;
         nightcore.checked = !!saved.nightcore;
+        dirty = false;
         open();
     }
     function commit() {
@@ -77,12 +80,19 @@ AppDialog {
             onPressedChanged: if (!pressed) speedDialog.commit()
         }
         AppField {
-            text: rate.value.toFixed(2)
+            id: speedInput
             validator: DoubleValidator {
                 bottom: 0.5
                 top: 2
                 decimals: 2
                 locale: "C"
+            }
+            Binding {
+                target: speedInput
+                property: "text"
+                value: rate.value.toFixed(2)
+                when: !speedInput.activeFocus
+                restoreMode: Binding.RestoreNone
             }
             onEditingFinished: {
                 const n = Number(text);
@@ -90,8 +100,7 @@ AppDialog {
                     rate.value = n;
                     speedDialog.dirty = true;
                     speedDialog.commit();
-                } else
-                    text = rate.value.toFixed(2);
+                }
             }
             Layout.preferredWidth: 90
             Accessible.name: Theme.t("player.speed")

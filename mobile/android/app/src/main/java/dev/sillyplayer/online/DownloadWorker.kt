@@ -129,6 +129,22 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                     g.dao.putJob(job)
                 }
             }
+            suspend fun markInterruptedIfActive() {
+                withContext(NonCancellable) {
+                    val current = g.dao.job(id)
+                    if (current != null && current.state !in listOf("Paused", "Cancelled")) {
+                        g.dao.putJob(
+                            current.copy(
+                                state = "Interrupted",
+                                stage = "Interrupted",
+                                error = "Retry to continue",
+                            )
+                        )
+                    } else if (current?.state == "Cancelled") {
+                        g.online.clearJobDuration(id)
+                    }
+                }
+            }
             try {
                 update(job.copy(state = "Resolving", stage = "Finding best audio", error = ""))
                 val isSpotify = job.provider == "spotify"
@@ -140,7 +156,11 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                         audioProvider = provider(override)
                         audioUrl = override
                     } else {
-                        val (matchedProv, matchedUrl) = g.online.matchSpotifyTrack(job.title, job.artist, 0.0)
+                        val (matchedProv, matchedUrl) = g.online.matchSpotifyTrack(
+                            job.title,
+                            job.artist,
+                            g.online.jobDuration(job.id),
+                        )
                         audioProvider = matchedProv
                         audioUrl = matchedUrl
                     }
@@ -308,6 +328,13 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                                 "Audio packaging failed"
                             }
                         }
+                    else if (job.provider != "direct" && file.extension == "mp4")
+                        File(stage, "audio.m4a").also { target ->
+                            require(NativeMedia.convert(file.path, target.path, false, "", "",
+                                object : NativeMedia.Progress { override fun update(done: Long, total: Long) = !isStopped })) {
+                                "Audio packaging failed"
+                            }
+                        }
                     else file
                 val cover = coverDeferred?.await()
                     ?: downloadCover(g.online.http, job.art, stage, job.sourceId.takeIf { job.provider == "youtube" }.orEmpty())
@@ -354,23 +381,17 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                 update(
                     job.copy(state = "Completed", stage = "Completed", progress = 100f, error = "")
                 )
+                g.online.clearJobDuration(id)
                 stage.deleteRecursively()
                 Result.success()
             } catch (e: CancellationException) {
-                withContext(NonCancellable) {
-                    val current = g.dao.job(id)
-                    if (current != null && current.state !in listOf("Paused", "Cancelled"))
-                        g.dao.putJob(
-                            current.copy(
-                                state = "Interrupted",
-                                stage = "Interrupted",
-                                error = "Retry to continue",
-                            )
-                        )
-                }
+                markInterruptedIfActive()
                 throw e
             } catch (e: Exception) {
-                if (isStopped) return@withContext Result.success()
+                if (isStopped) {
+                    markInterruptedIfActive()
+                    return@withContext Result.success()
+                }
                 val provider = job.provider.takeIf { it in setOf("youtube", "spotify", "soundcloud", "direct") } ?: "unknown"
                 g.errorLog.record("download/$provider/${job.state}", e)
                 update(

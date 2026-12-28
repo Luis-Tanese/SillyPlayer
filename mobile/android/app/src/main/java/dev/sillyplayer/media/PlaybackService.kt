@@ -35,6 +35,15 @@ class PlaybackService : MediaLibraryService() {
     private lateinit var engine: PlaybackEngine
     private var session: MediaLibrarySession? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    @Volatile private var destroyed = false
+    private var preparedBrowseItems: List<String>? = null
+    private val playWhenReady = MutableStateFlow(false)
+    private val widgetPlayListener =
+        object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                this@PlaybackService.playWhenReady.value = playWhenReady
+            }
+        }
 
     private fun buildNotificationButtons(liked: Boolean, mode: Int): ImmutableList<CommandButton> {
         // use Media3's built-in notification icons so SystemUI doesn't scale up full-bleed stroke vectors
@@ -193,7 +202,7 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    private suspend fun playFromBrowseId(mediaId: String): Boolean {
+    private suspend fun playFromBrowseId(mediaId: String, startPositionMs: Long = 0L): Boolean {
         if (!mediaId.startsWith("play:")) return false
         val rest = mediaId.removePrefix("play:")
         val sep = rest.lastIndexOf(':')
@@ -230,7 +239,13 @@ class PlaybackService : MediaLibraryService() {
         val target = queueTracks.firstOrNull { it.id == trackId } ?: byId[trackId] ?: return false
         val startIndex = queueTracks.indexOfFirst { it.id == target.id }.coerceAtLeast(0)
         engine.ready.await()
-        engine.playTrack(target, queueTracks.ifEmpty { listOf(target) }, contextLabel, startIndex)
+        engine.playTrack(
+            target,
+            queueTracks.ifEmpty { listOf(target) },
+            contextLabel,
+            startIndex,
+            startPositionMs = startPositionMs,
+        )
         return true
     }
 
@@ -245,6 +260,8 @@ class PlaybackService : MediaLibraryService() {
         provider.setSmallIcon(R.drawable.ic_music_2)
         setMediaNotificationProvider(provider)
         engine = PlaybackEngine(graph)
+        playWhenReady.value = engine.player.playWhenReady
+        engine.player.addListener(widgetPlayListener)
         graph.engine.value = engine
 
         val forwarding =
@@ -276,6 +293,19 @@ class PlaybackService : MediaLibraryService() {
                             .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
                             .build()
                     } else base
+                }
+                override fun setMediaItems(
+                    mediaItems: MutableList<MediaItem>,
+                    startIndex: Int,
+                    startPositionMs: Long,
+                ) {
+                    val expected = preparedBrowseItems
+                    if (expected != null) {
+                        preparedBrowseItems = null
+                        // skip the redundant Media3 setMediaItems call so shuffle order and start position stay intact
+                        if (mediaItems.map { it.mediaId } == expected) return
+                    }
+                    super.setMediaItems(mediaItems, startIndex, startPositionMs)
                 }
                 override fun play() = engine.resumeActive()
                 override fun pause() = engine.pause()
@@ -388,12 +418,21 @@ class PlaybackService : MediaLibraryService() {
                         val future = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
                         serviceScope.launch {
                             try {
-                                playFromBrowseId(chosen.mediaId)
+                                val pos = startPositionMs.takeIf { it > 0L && it != androidx.media3.common.C.TIME_UNSET } ?: 0L
+                                if (!playFromBrowseId(chosen.mediaId, pos)) {
+                                    // leave current playback untouched when the requested browse item is unavailable
+                                    future.setException(IllegalArgumentException("Song is unavailable"))
+                                    return@launch
+                                }
+                                val items = engine.resumptionItems()
+                                val activeIndex = engine.state.value.index.coerceIn(0, (items.size - 1).coerceAtLeast(0))
+                                val activePos = if (pos > 0L) pos else engine.state.value.musicPosition
+                                preparedBrowseItems = if (items.isNotEmpty()) items.map { it.mediaId } else null
                                 future.set(
                                     MediaSession.MediaItemsWithStartPosition(
-                                        engine.resumptionItems(),
-                                        engine.state.value.index,
-                                        0L,
+                                        items,
+                                        activeIndex,
+                                        activePos,
                                     )
                                 )
                             } catch (e: Exception) {
@@ -475,11 +514,11 @@ class PlaybackService : MediaLibraryService() {
                         s.online?.sourceProvider,
                         s.online?.art,
                         s.online != null,
-                        engine.player.playWhenReady,
                     )
                 }.distinctUntilChanged(),
+                playWhenReady,
                 graph.prefs.state.map { p -> p.palette to p.light }.distinctUntilChanged(),
-            ) { _, (paletteName, isLight) ->
+            ) { _, readyToPlay, (paletteName, isLight) ->
                     val state = engine.state.value
                     val palette = Palettes[canonicalPalette(paletteName)] ?: Palettes.getValue("Catppuccin")
                     val offset = if (isLight) 6 else 0
@@ -492,7 +531,7 @@ class PlaybackService : MediaLibraryService() {
                             onlineTrackSubtitle(activeOnline.uploader, activeOnline.artist, activeOnline.sourceProvider),
                             activeOnline.art,
                             true,
-                            engine.player.playWhenReady,
+                            readyToPlay,
                             color(0),
                             color(3),
                             color(5),
@@ -504,7 +543,7 @@ class PlaybackService : MediaLibraryService() {
                             state.music?.artist ?: "Choose a Song",
                             state.music?.art.orEmpty(),
                             state.music != null,
-                            state.owner == "music" && engine.player.playWhenReady,
+                            state.owner == "music" && readyToPlay,
                             color(0),
                             color(3),
                             color(5),
@@ -515,8 +554,9 @@ class PlaybackService : MediaLibraryService() {
                 .distinctUntilChanged()
                 .debounce(150)
                 .collect { state ->
+                    if (destroyed) return@collect
                     withContext(Dispatchers.IO) {
-                        PlayerWidget.publish(this@PlaybackService, state)
+                        if (!destroyed) PlayerWidget.publish(this@PlaybackService, state)
                     }
                 }
         }
@@ -552,30 +592,43 @@ class PlaybackService : MediaLibraryService() {
         if (action !in listOf(PlayerWidget.TOGGLE, PlayerWidget.PREVIOUS, PlayerWidget.NEXT))
             return result
         val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL,
-                getString(R.string.playback_channel),
-                NotificationManager.IMPORTANCE_LOW,
+        val alreadyForegroundPlaying =
+            ::engine.isInitialized &&
+                engine.ready.isCompleted &&
+                engine.player.isPlaying &&
+                Build.VERSION.SDK_INT >= 23 &&
+                runCatching {
+                    manager.activeNotifications.any {
+                        it.id == NOTIFICATION_ID &&
+                            (it.notification.flags and android.app.Notification.FLAG_FOREGROUND_SERVICE) != 0
+                    }
+                }.getOrDefault(false)
+        if (!alreadyForegroundPlaying) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL,
+                    getString(R.string.playback_channel),
+                    NotificationManager.IMPORTANCE_LOW,
+                )
             )
-        )
-        val notification =
-            NotificationCompat.Builder(this, CHANNEL)
-                .setSmallIcon(R.drawable.ic_music_2)
-                .setContentTitle("SillyPlayer")
-                .setContentText("Restoring music controls")
-                .setContentIntent(openPlayer())
-                .setStyle(session?.let { MediaStyleNotificationHelper.MediaStyle(it) })
-                .setOnlyAlertOnce(true)
-                .setOngoing(true)
-                .build()
-        if (Build.VERSION.SDK_INT >= 29)
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-            )
-        else startForeground(NOTIFICATION_ID, notification)
+            val notification =
+                NotificationCompat.Builder(this, CHANNEL)
+                    .setSmallIcon(R.drawable.ic_music_2)
+                    .setContentTitle("SillyPlayer")
+                    .setContentText("Restoring music controls")
+                    .setContentIntent(openPlayer())
+                    .setStyle(session?.let { MediaStyleNotificationHelper.MediaStyle(it) })
+                    .setOnlyAlertOnce(true)
+                    .setOngoing(true)
+                    .build()
+            if (Build.VERSION.SDK_INT >= 29)
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                )
+            else startForeground(NOTIFICATION_ID, notification)
+        }
         serviceScope.launch {
             try {
                 withTimeout(15000) { engine.ready.await() }
@@ -603,7 +656,9 @@ class PlaybackService : MediaLibraryService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
 
     override fun onDestroy() {
+        destroyed = true
         serviceScope.cancel()
+        if (::engine.isInitialized) engine.player.removeListener(widgetPlayListener)
         PlayerWidget.publish(this, PlayerWidget.load(this).copy(playing = false))
         graph.engine.value = null
         session?.release()

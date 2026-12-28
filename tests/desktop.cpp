@@ -21,10 +21,15 @@
 #include "spotify.h"
 #include "youtubeinnertube.h"
 #include "youtubedownload.h"
+#include "backup.h"
+#include <archive.h>
+#include <archive_entry.h>
 #include <QBuffer>
 #include <QDateTime>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 #include <QNetworkReply>
 #include <QEventLoop>
 #include <QTcpServer>
@@ -37,6 +42,7 @@
 #include <QFileInfo>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQmlExpression>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QQuickItem>
@@ -922,10 +928,32 @@ int main(int argc, char **argv) {
       for (const QString &targetPage : QStringList{"Downloads", "Me!", "Browse", "Settings", "Music"}) {
         CHECK(QMetaObject::invokeMethod(window, "navigate", Q_ARG(QVariant, QVariant(targetPage)))); settle();
       }
+      const double savedVol = app.music.volume();
       window->setProperty("expanded", true); settle();
-      CHECK(window->findChild<QObject*>("expandedVolume"));
+      auto expVol = window->findChild<QObject*>("expandedVolume");
+      CHECK(expVol && qRound(expVol->property("to").toDouble()) == 300);
+      expVol->setProperty("value", 240);
+      CHECK(QMetaObject::invokeMethod(expVol, "moved")); settle();
+      CHECK(qRound(app.music.volume()) == 240);
       window->setProperty("expanded", false); settle();
       CHECK(!window->findChild<QObject*>("expandedVolume"));
+      // bottom bar slider stays max 100 while preserving the 240% volume set in expanded player
+      auto barVol = window->findChild<QObject*>("musicVolume");
+      CHECK(barVol && qRound(barVol->property("to").toDouble()) == 100);
+      CHECK(qRound(barVol->property("value").toDouble()) == 100);
+      CHECK(qRound(app.music.volume()) == 240);
+      auto barObj = barVol->parent()->parent()->parent();
+      while (barObj && barObj->metaObject()->indexOfMethod("stepVolume(QVariant)") < 0) barObj = barObj->parent();
+      CHECK(barObj);
+      CHECK(QMetaObject::invokeMethod(barObj, "stepVolume", Q_ARG(QVariant, QVariant(120)))); settle();
+      CHECK(qRound(app.music.volume()) == 240);
+      CHECK(QMetaObject::invokeMethod(barObj, "stepVolume", Q_ARG(QVariant, QVariant(-120)))); settle();
+      CHECK(qRound(app.music.volume()) == 235);
+      CHECK(QMetaObject::invokeMethod(barObj, "toggleMute")); settle();
+      CHECK(qRound(app.music.volume()) == 0);
+      CHECK(QMetaObject::invokeMethod(barObj, "toggleMute")); settle();
+      CHECK(qRound(app.music.volume()) == 235);
+      app.music.setVolume(savedVol); settle();
     }
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     const QString firstTrackId = app.library.tracks().first().toMap()["id"].toString();
@@ -1860,9 +1888,302 @@ int main(int argc, char **argv) {
     CHECK(store.rows("SELECT id FROM tracks").isEmpty());
     CHECK(store.rows("SELECT id FROM collections").isEmpty());
   }
+  // regression checks for shuffle exclusions, drag during shuffle, previous() missing file, 45d streaks, ListenBrainz 400 retry, tag edit while playing, and big-player delete
+  {
+    const QByteArray prevTestAudio = qgetenv("SILLYPLAYER_TEST_AUDIO");
+    const QByteArray prevXdgData = qgetenv("XDG_DATA_HOME");
+    qputenv("SILLYPLAYER_TEST_AUDIO", "1");
+    QDir().mkpath(dir.path() + "/trash-xdg");
+    qputenv("XDG_DATA_HOME", (dir.path() + "/trash-xdg").toUtf8());
+    auto restoreEnv = qScopeGuard([&] {
+      if (prevTestAudio.isEmpty()) qunsetenv("SILLYPLAYER_TEST_AUDIO");
+      else qputenv("SILLYPLAYER_TEST_AUDIO", prevTestAudio);
+      if (prevXdgData.isEmpty()) qunsetenv("XDG_DATA_HOME");
+      else qputenv("XDG_DATA_HOME", prevXdgData);
+    });
+    const QByteArray wave = QByteArray::fromHex("524946462471020057415645666d74201000000001000100401f0000803e0000020010006461746100710200") + QByteArray(160000, '\0');
+    const QString audioDir = dir.path() + "/fix-audio";
+    QDir().mkpath(audioDir);
+    auto makeWav = [&](const QString &name) {
+      const QString p = audioDir + "/" + name + ".wav";
+      QFile f(p);
+      CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+      CHECK(f.write(wave) == wave.size());
+      f.close();
+      return p;
+    };
+    Store fixStore(dir.path() + "/bugfixes.sqlite3");
+    QStringList ids;
+    QStringList paths;
+    for (const QString &name : QStringList{"a", "b", "c", "d", "e"}) {
+      const QString p = makeWav(name);
+      const QString id = "fix-" + name;
+      ids << id;
+      paths << p;
+      CHECK(fixStore.exec(
+          "INSERT INTO tracks(id,path,title,artist,album,duration,available,deleted,added,mtime,size,identity,managed) "
+          "VALUES(?,?,?,?,?,1.0,1,0,1000,?,?,'',1)",
+          {id, p, "Song " + name, "Artist " + name, "Album",
+           QFileInfo(p).lastModified().toMSecsSinceEpoch(), QFileInfo(p).size()}));
+    }
+    App fixApp(&fixStore, dir.path() + "/fix-cache");
+    auto pump = [&](int ms = 120) {
+      QElapsedTimer t;
+      t.start();
+      while (t.elapsed() < ms) {
+        gui.processEvents();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QThread::msleep(5);
+      }
+    };
+    auto queueIds = [&] {
+      QStringList out;
+      for (const auto &v : fixApp.queue()) out << v.toMap()["id"].toString();
+      return out;
+    };
+
+    // shuffle exclusions hide blacklisted songs from Smart Shuffle queue and skip them on next/previous, then restore full order when shuffle turns off
+    QVariantList qInit;
+    for (const auto &id : ids) qInit << id;
+    fixApp.setSetting("smartShuffle", true);
+    fixApp.setSetting("excludedShuffleTracks", QStringList{"fix-c"});
+    fixApp.setSetting("excludedShuffleArtists", QStringList{"Artist d"});
+    fixApp.playTrack("fix-a", qInit, "Songs");
+    CHECK(queueIds() == (QStringList{"fix-a", "fix-b", "fix-c", "fix-d", "fix-e"}));
+    fixApp.cycleMode(); // 1 (repeat one)
+    fixApp.cycleMode(); // 2 (shuffle)
+    CHECK(fixApp.mode() == 2);
+    const auto shuffledWithExclusion = queueIds();
+    CHECK(shuffledWithExclusion.size() == 3);
+    CHECK(shuffledWithExclusion.first() == "fix-a");
+    CHECK(!shuffledWithExclusion.contains("fix-c"));
+    CHECK(!shuffledWithExclusion.contains("fix-d"));
+    // stepping next and previous repeatedly must never land on blacklisted tracks or artists
+    for (int step = 0; step < 8; ++step) {
+      fixApp.next();
+      CHECK(fixApp.currentTrackId() != "fix-c");
+      CHECK(fixApp.currentTrackId() != "fix-d");
+    }
+    for (int step = 0; step < 8; ++step) {
+      fixApp.previous();
+      CHECK(fixApp.currentTrackId() != "fix-c");
+      CHECK(fixApp.currentTrackId() != "fix-d");
+    }
+    fixApp.cycleMode(); // 0 (repeat queue -> restores original order including excluded tracks)
+    CHECK(fixApp.mode() == 0);
+    CHECK(queueIds() == (QStringList{"fix-a", "fix-b", "fix-c", "fix-d", "fix-e"}));
+    // fallback when every song in the queue is blacklisted must still show and play tracks
+    fixApp.setSetting("excludedShuffleTracks", QStringList{"fix-a", "fix-b", "fix-c", "fix-d", "fix-e"});
+    fixApp.cycleMode(); // 1
+    fixApp.cycleMode(); // 2
+    CHECK(queueIds().size() == 5);
+    fixApp.next();
+    CHECK(!fixApp.currentTrackId().isEmpty());
+    fixApp.cycleMode(); // 0
+    fixApp.clearShuffleExclusions();
+    fixApp.playTrack("fix-a", qInit, "Songs");
+
+    // dragging during shuffle must not overwrite the saved unshuffled order
+    fixApp.cycleMode(); // 1
+    fixApp.cycleMode(); // 2
+    CHECK(fixApp.mode() == 2);
+    const auto beforeDrag = queueIds();
+    fixApp.moveQueue(1, 4);
+    const auto afterDrag = queueIds();
+    CHECK(afterDrag.size() == 5 && afterDrag != beforeDrag);
+    fixApp.cycleMode(); // 0
+    CHECK(fixApp.mode() == 0);
+    CHECK(queueIds() == (QStringList{"fix-a", "fix-b", "fix-c", "fix-d", "fix-e"}));
+
+    // playIndex checks file before mutating index and previous() skips missing files
+    fixApp.playTrack("fix-c", QVariantList{"fix-a", "fix-b", "fix-c"}, "Songs");
+    CHECK(fixApp.currentTrackId() == "fix-c");
+    QString bEntryId;
+    for (const auto &v : fixApp.queue()) {
+      const auto m = v.toMap();
+      if (m["id"].toString() == "fix-b") bEntryId = m["entryId"].toString();
+    }
+    CHECK(!bEntryId.isEmpty());
+    CHECK(QFile::remove(paths[1])); // delete b on disk
+    QString lastErr;
+    auto errConn = QObject::connect(&fixApp, &App::error, [&](const QString &msg) { lastErr = msg; });
+    fixApp.queuePlay(bEntryId);
+    CHECK(!lastErr.isEmpty());
+    CHECK(fixApp.currentTrackId() == "fix-c");
+    lastErr.clear();
+    fixApp.previous();
+    CHECK(fixApp.currentTrackId() == "fix-a");
+    QObject::disconnect(errConn);
+
+    // listening_plays is not pruned at 30 days so streaks and all-time active days grow past 30
+    const QDate today = QDate::currentDate();
+    for (int d = 0; d < 45; ++d) {
+      const qint64 ts = QDateTime(today.addDays(-d), QTime(12, 0)).toMSecsSinceEpoch();
+      CHECK(fixStore.exec("INSERT OR REPLACE INTO listening_plays(session,track,playedAt) VALUES(?,?,?)",
+                          {QString("streak-%1").arg(d), "fix-a", ts}));
+    }
+    {
+      Listening freshListening(&fixStore, nullptr);
+      const auto allIns = freshListening.insights("all");
+      CHECK(allIns["streakDays"].toInt() == 45);
+      CHECK(allIns["activeDays"].toInt() == 45);
+    }
+
+    // ListenBrainz HTTP 400 retries one-by-one and drops only the bad entry
+    fixApp.music.stop();
+    {
+      QTcpServer lbServer;
+      CHECK(lbServer.listen(QHostAddress::LocalHost, 0));
+      QStringList acceptedSingles;
+      int badBatchCount = 0;
+      bool failThirdWith500 = false;
+      int singleCalls = 0;
+      QObject::connect(&lbServer, &QTcpServer::newConnection, &lbServer, [&] {
+        while (auto *sock = lbServer.nextPendingConnection()) {
+          auto buf = std::make_shared<QByteArray>();
+          QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &acceptedSingles, &badBatchCount, &failThirdWith500, &singleCalls] {
+            buf->append(sock->readAll());
+            const int headerEnd = buf->indexOf("\r\n\r\n");
+            if (headerEnd < 0) return;
+            int contentLen = 0;
+            for (const auto &line : buf->left(headerEnd).split('\n')) {
+              const QByteArray t = line.trimmed();
+              if (t.toLower().startsWith("content-length:")) contentLen = t.mid(15).trimmed().toInt();
+            }
+            if (buf->size() < headerEnd + 4 + contentLen) return;
+            const QByteArray body = buf->mid(headerEnd + 4, contentLen);
+            const auto doc = QJsonDocument::fromJson(body).object();
+            const QString type = doc["listen_type"].toString();
+            const auto payload = doc["payload"].toArray();
+            QByteArray statusLine = "HTTP/1.1 200 OK\r\n";
+            if (type == "import") {
+              if (body.contains("Bad Song")) {
+                ++badBatchCount;
+                statusLine = "HTTP/1.1 400 Bad Request\r\n";
+              }
+            } else if (type == "single") {
+              ++singleCalls;
+              const QString title = payload.first().toObject()["track_metadata"].toObject()["track_name"].toString();
+              if (failThirdWith500 && singleCalls == 3) {
+                statusLine = "HTTP/1.1 500 Internal Server Error\r\n";
+              } else if (title == "Bad Song") {
+                statusLine = "HTTP/1.1 400 Bad Request\r\n";
+              } else {
+                acceptedSingles << title;
+              }
+            }
+            sock->write(statusLine + "Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            sock->disconnectFromHost();
+          });
+          QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+        }
+      });
+      fixStore.setSetting("listenBrainzEnabled", true);
+      fixStore.setSetting("listenBrainzToken", "test-token");
+      fixStore.setSetting("listenBrainzUrl", QString("http://127.0.0.1:%1").arg(lbServer.serverPort()));
+      fixApp.scrobbler.reloadSettings();
+      // insert 4 queued listens directly then flush as one batch
+      for (const auto &pair : QList<QPair<QString, qint64>>{{"Good 1", 1700000001}, {"Bad Song", 1700000002}, {"Good 3", 1700000003}, {"Good 4", 1700000004}}) {
+        CHECK(fixStore.exec("INSERT INTO scrobble_queue(service,title,artist,album,duration,listenedAt,attempts) VALUES('listenbrainz',?,'Artist','',120,?,0)",
+                            {pair.first, pair.second}));
+      }
+      fixApp.scrobbler.flushQueue();
+      QElapsedTimer waitLb;
+      waitLb.start();
+      while (fixApp.scrobbler.queuedCount() > 0 && waitLb.elapsed() < 5000) pump(20);
+      CHECK(badBatchCount == 1);
+      CHECK(fixApp.scrobbler.queuedCount() == 0);
+      CHECK(acceptedSingles == (QStringList{"Good 1", "Good 3", "Good 4"}));
+
+      // when a 500 happens mid-retry after a 400 batch, remaining unsent entries stay queued
+      acceptedSingles.clear();
+      singleCalls = 0;
+      failThirdWith500 = true;
+      for (const auto &pair : QList<QPair<QString, qint64>>{{"Keep 1", 1700000101}, {"Bad Song", 1700000102}, {"Stay 3", 1700000103}, {"Stay 4", 1700000104}}) {
+        CHECK(fixStore.exec("INSERT INTO scrobble_queue(service,title,artist,album,duration,listenedAt,attempts) VALUES('listenbrainz',?,'Artist','',120,?,0)",
+                            {pair.first, pair.second}));
+      }
+      fixApp.scrobbler.flushQueue();
+      waitLb.restart();
+      while (singleCalls < 3 && waitLb.elapsed() < 5000) pump(20);
+      pump(150);
+      CHECK(acceptedSingles == (QStringList{"Keep 1"}));
+      CHECK(fixApp.scrobbler.queuedCount() == 2);
+      fixStore.setSetting("listenBrainzEnabled", false);
+      fixApp.scrobbler.reloadSettings();
+    }
+
+    // tag editing while playing releases mpv handle (windows path) and reloads cleanly
+    fixApp.setReleasePlayingOnTagWrite(true);
+    fixApp.playTrack("fix-a", QVariantList{"fix-a", "fix-d"}, "Songs");
+    pump(200);
+    QString tagEditErr;
+    auto tagErrConn = QObject::connect(&fixApp, &App::error, [&](const QString &msg) { tagEditErr = msg; });
+    fixApp.library.editTags("fix-a", QVariantMap{{"title", "Renamed Song A"}, {"artist", "New Artist"}});
+    QElapsedTimer waitTag;
+    waitTag.start();
+    while (fixApp.library.track("fix-a")["title"].toString() != "Renamed Song A" && waitTag.elapsed() < 5000) pump(20);
+    pump(200);
+    QObject::disconnect(tagErrConn);
+    CHECK(tagEditErr.isEmpty());
+    CHECK(fixApp.library.track("fix-a")["title"].toString() == "Renamed Song A");
+    CHECK(fixApp.library.track("fix-a")["artist"].toString() == "New Artist");
+    CHECK(fixApp.currentTrackId() == "fix-a");
+
+    // deleting songs from big player (both while playing with next track and as the last song) never crashes
+    {
+      QQmlApplicationEngine fixScene;
+      fixScene.rootContext()->setContextProperty("app", &fixApp);
+      fixScene.rootContext()->setContextProperty("i18n", &fixApp.i18n);
+      fixScene.rootContext()->setContextProperty("library", &fixApp.library);
+      fixScene.rootContext()->setContextProperty("music", &fixApp.music);
+      fixScene.rootContext()->setContextProperty("youtubePlayer", &fixApp.youtube);
+      fixScene.rootContext()->setContextProperty("online", &fixApp.online);
+      fixScene.rootContext()->setContextProperty("catalogue", &fixApp.catalogue);
+      fixScene.rootContext()->setContextProperty("trayAvailable", false);
+      fixScene.load(QUrl("qrc:/qml/Main.qml"));
+      CHECK(!fixScene.rootObjects().isEmpty());
+      auto *fixWindow = qobject_cast<QQuickWindow *>(fixScene.rootObjects().first());
+      CHECK(fixWindow);
+      pump(200);
+      fixApp.playTrack("fix-a", QVariantList{"fix-a", "fix-d"}, "Songs");
+      fixWindow->setProperty("expanded", true);
+      pump(250);
+      CHECK(fixApp.currentTrackId() == "fix-a");
+      CHECK(fixWindow->findChild<QObject *>("expandedVolume"));
+      auto *expMenu = fixWindow->findChild<QObject *>("expandedMenu");
+      auto *trashAction = fixWindow->findChild<QObject *>("expandedTrashAction");
+      auto *confirmTrash = fixWindow->findChild<QObject *>("confirmTrashSong");
+      CHECK(expMenu && trashAction && confirmTrash);
+      QString trashErr;
+      auto trashErrConn = QObject::connect(&fixApp, &App::error, [&](const QString &msg) { trashErr = msg; });
+      // delete currently playing fix-a from expanded player -> advances cleanly to fix-d
+      CHECK(QMetaObject::invokeMethod(trashAction, "triggered"));
+      pump(150);
+      CHECK(QMetaObject::invokeMethod(confirmTrash, "clicked"));
+      pump(300);
+      if (!trashErr.isEmpty()) qWarning("Big-player trash error: %s", qPrintable(trashErr));
+      CHECK(trashErr.isEmpty());
+      CHECK(fixApp.currentTrackId() == "fix-d");
+      CHECK(fixWindow->property("expanded").toBool());
+      // delete last remaining song fix-d from expanded player -> collapses expanded player cleanly without crashing
+      CHECK(QMetaObject::invokeMethod(trashAction, "triggered"));
+      pump(150);
+      CHECK(QMetaObject::invokeMethod(confirmTrash, "clicked"));
+      pump(350);
+      if (!trashErr.isEmpty()) qWarning("Big-player last trash error: %s", qPrintable(trashErr));
+      CHECK(trashErr.isEmpty());
+      QObject::disconnect(trashErrConn);
+      CHECK(fixApp.currentTrackId().isEmpty());
+      CHECK(!fixWindow->property("expanded").toBool());
+      CHECK(!fixWindow->findChild<QObject *>("expandedVolume"));
+      fixScene.collectGarbage();
+      pump(100);
+    }
+  }
   {
     QTcpServer server;CHECK(server.listen(QHostAddress::LocalHost));
-    const QByteArray wave = QByteArray::fromHex("52494646a43e000057415645666d74201000000001000100401f0000803e00000200100064617461803e0000") + QByteArray(16000, '\0');
+    const QByteArray wave = QByteArray::fromHex("524946462471020057415645666d74201000000001000100401f0000803e0000020010006461746100710200") + QByteArray(160000, '\0');
     QObject::connect(&server,&QTcpServer::newConnection,[&] {
       auto socket=server.nextPendingConnection();
       QObject::connect(socket,&QTcpSocket::readyRead,socket,[socket,wave] {
@@ -1930,6 +2251,11 @@ int main(int argc, char **argv) {
         R"({"playabilityStatus":{"status":"LOGIN_REQUIRED"}})", "qPeEmvDtBf8");
     CHECK(!login.ok);
     CHECK(login.needsVisitorRefresh);
+
+    const auto ageGate = YouTubeInnerTube::parsePlayerResponse(
+        R"({"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm your age"}})", "qPeEmvDtBf8");
+    CHECK(!ageGate.ok);
+    CHECK(!ageGate.needsVisitorRefresh);
 
     const QString frName = YouTubeDownload::safeFilename(
         QString::fromUtf8("Memories of You - Lyrics Français - Persona 3 Reload"), "qPeEmvDtBf8", "12345678-aaaa-bbbb", "opus");
@@ -2040,6 +2366,1186 @@ int main(int argc, char **argv) {
       QTimer::singleShot(5000, &loop, &QEventLoop::quit);
       if (!finished) loop.exec();
       CHECK(finished && gotFallback && visitorSeq == 5);
+    }
+
+    // verify YouTubeInnerTube aborts promptly when a server stalls past the total budget
+    {
+      QTcpServer stallServer;
+      CHECK(stallServer.listen(QHostAddress::LocalHost, 0));
+      const QString stallBase = QStringLiteral("http://127.0.0.1:%1").arg(stallServer.serverPort());
+      QList<QTcpSocket *> held;
+      QObject::connect(&stallServer, &QTcpServer::newConnection, &stallServer, [&] {
+        while (auto *sock = stallServer.nextPendingConnection()) held << sock;
+      });
+      YouTubeInnerTube yt;
+      yt.setEndpoints(stallBase + "/visitor", stallBase + "/player");
+      yt.setTimeouts(250, 250, 250, 500);
+      QElapsedTimer timer;
+      timer.start();
+      bool finished = false;
+      bool gotFallback = false;
+      QEventLoop loop;
+      yt.extract("qPeEmvDtBf8", [&](const QVariantMap &, const QString &err, bool fb) {
+        CHECK(err.isEmpty());
+        gotFallback = fb;
+        finished = true;
+        loop.quit();
+      });
+      QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+      if (!finished) loop.exec();
+      CHECK(finished && gotFallback && timer.elapsed() < 2000);
+      for (auto *sock : held) {
+        sock->abort();
+        sock->deleteLater();
+      }
+    }
+
+    // verify duplicate rejected visitor stops immediately instead of looping
+    {
+      QTcpServer dupServer;
+      CHECK(dupServer.listen(QHostAddress::LocalHost, 0));
+      const QString dupBase = QStringLiteral("http://127.0.0.1:%1").arg(dupServer.serverPort());
+      int playerCalls = 0;
+      QObject::connect(&dupServer, &QTcpServer::newConnection, &dupServer, [&] {
+        while (auto *sock = dupServer.nextPendingConnection()) {
+          auto buf = std::make_shared<QByteArray>();
+          QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &playerCalls, dupBase] {
+            buf->append(sock->readAll());
+            const int headerEnd = buf->indexOf("\r\n\r\n");
+            if (headerEnd < 0) return;
+            const QByteArray head = buf->left(headerEnd);
+            int contentLen = 0;
+            for (const auto &line : head.split('\n')) {
+              const QByteArray trimmed = line.trimmed();
+              if (trimmed.toLower().startsWith("content-length:"))
+                contentLen = trimmed.mid(15).trimmed().toInt();
+            }
+            if (buf->size() < headerEnd + 4 + contentLen) return;
+            const QList<QByteArray> parts = head.split('\n').first().trimmed().split(' ');
+            const QByteArray method = parts.value(0);
+            const QByteArray path = parts.value(1);
+            QByteArray statusLine = "HTTP/1.1 200 OK\r\n";
+            QByteArray body;
+            if (path.startsWith("/visitor")) {
+              body = R"({"responseContext":{"visitorData":"stuck-vis"}})";
+            } else if (path.startsWith("/player")) {
+              ++playerCalls;
+              body = QStringLiteral(
+                         R"({"playabilityStatus":{"status":"OK"},"videoDetails":{"videoId":"qPeEmvDtBf8","title":"Song","author":"Artist","lengthSeconds":"180","isLiveContent":false},"streamingData":{"adaptiveFormats":[{"itag":251,"url":"%1","mimeType":"audio/webm; codecs=\"opus\"","bitrate":136000,"averageBitrate":136000,"contentLength":"3400000"}]}})")
+                         .arg(dupBase + "/stream/stuck")
+                         .toUtf8();
+            } else {
+              statusLine = "HTTP/1.1 403 Forbidden\r\n";
+            }
+            QByteArray resp = statusLine + "Content-Type: application/json\r\nContent-Length: " +
+                              QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n";
+            if (method != "HEAD") resp += body;
+            sock->write(resp);
+            sock->disconnectFromHost();
+          });
+          QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+        }
+      });
+      YouTubeInnerTube yt;
+      yt.setEndpoints(dupBase + "/visitor", dupBase + "/player");
+      bool finished = false;
+      bool gotFallback = false;
+      QEventLoop loop;
+      yt.extract("qPeEmvDtBf8", [&](const QVariantMap &, const QString &err, bool fb) {
+        CHECK(err.isEmpty());
+        gotFallback = fb;
+        finished = true;
+        loop.quit();
+      });
+      QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+      if (!finished) loop.exec();
+      CHECK(finished && gotFallback && playerCalls == 1);
+    }
+  }
+  // regression checks for folder clearing safety, restored queue bounds, resumed partial downloads, lyrics state, and QML focus/selection
+  {
+    const QByteArray prevTestAudio = qgetenv("SILLYPLAYER_TEST_AUDIO");
+    const QByteArray prevXdgData = qgetenv("XDG_DATA_HOME");
+    const QByteArray prevHome = qgetenv("HOME");
+    QDir().mkpath(dir.path() + "/bugfix-xdg");
+    qputenv("SILLYPLAYER_TEST_AUDIO", "1");
+    qputenv("XDG_DATA_HOME", (dir.path() + "/bugfix-xdg").toUtf8());
+    auto restoreEnv = qScopeGuard([&] {
+      if (prevTestAudio.isEmpty()) qunsetenv("SILLYPLAYER_TEST_AUDIO");
+      else qputenv("SILLYPLAYER_TEST_AUDIO", prevTestAudio);
+      if (prevXdgData.isEmpty()) qunsetenv("XDG_DATA_HOME");
+      else qputenv("XDG_DATA_HOME", prevXdgData);
+      if (prevHome.isEmpty()) qunsetenv("HOME");
+      else qputenv("HOME", prevHome);
+    });
+    auto pump = [&](int ms = 120) {
+      QElapsedTimer t;
+      t.start();
+      while (t.elapsed() < ms) {
+        gui.processEvents();
+        QThread::msleep(5);
+      }
+    };
+    const QByteArray wave =
+        QByteArray::fromHex("524946462471020057415645666d74201000000001000100401f0000803e0000020010006461746100710200") +
+        QByteArray(160000, '\0');
+    auto writeBytes = [](const QString &p, const QByteArray &data) {
+      QFile f(p);
+      CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+      CHECK(f.write(data) == data.size());
+      f.close();
+    };
+
+    // bugs 1, 2, 3: clearMusicFolder verifies audio, refuses symlinks to home, and only drops DB/queue records for actually trashed files
+    {
+      Store cfStore(dir.path() + "/bugfix-clear.sqlite3");
+      App cfApp(&cfStore, dir.path() + "/bugfix-clear-cache");
+      const QString musicDir = dir.path() + "/bugfix-music";
+      CHECK(QDir().mkpath(musicDir));
+      const QString realSong = musicDir + "/real.wav";
+      const QString hiddenSong = musicDir + "/.hidden.wav";
+      const QString videoMp4 = musicDir + "/movie.mp4";
+      const QString fakeMp3 = musicDir + "/notes.mp3";
+      writeBytes(realSong, wave);
+      writeBytes(hiddenSong, wave);
+      writeBytes(videoMp4, "not an audio song");
+      writeBytes(fakeMp3, "plain text pretending to be mp3");
+
+      CHECK(cfStore.exec("INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto) VALUES(?,?,?,?,10,1,0,'')",
+                         {"cf-real", realSong, "Real Song", "Artist"}));
+      CHECK(cfStore.exec("INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto) VALUES(?,?,?,?,10,1,0,'')",
+                         {"cf-hidden", hiddenSong, "Hidden Song", "Artist"}));
+      cfApp.playTrack("cf-hidden", QVariantList{"cf-real", "cf-hidden"}, "Songs");
+      pump(100);
+
+      const auto preview = cfApp.previewClearMusicFolder(musicDir);
+      CHECK(preview["ok"].toBool());
+      CHECK(preview["count"].toInt() == 1);
+
+      const auto res = cfApp.clearMusicFolder(musicDir);
+      CHECK(res["ok"].toBool());
+      CHECK(res["trashed"].toInt() == 1);
+      CHECK(res["failed"].toInt() == 0);
+      CHECK(res["indexUpdated"].toBool());
+      CHECK(!QFile::exists(realSong));
+      CHECK(QFile::exists(videoMp4));
+      CHECK(QFile::exists(fakeMp3));
+      CHECK(QFile::exists(hiddenSong));
+      CHECK(cfApp.library.track("cf-real")["deleted"].toBool());
+      // skipped hidden song remained on disk so its DB row and queue entry must stay intact
+      CHECK(!cfApp.library.track("cf-hidden")["deleted"].toBool());
+      CHECK(cfApp.queue().size() == 1);
+      CHECK(cfApp.queue().first().toMap()["id"].toString() == "cf-hidden");
+
+      // bug 2: symlink pointing to HOME must be refused
+      const QString mockHome = dir.path() + "/bugfix-mock-home";
+      CHECK(QDir().mkpath(mockHome));
+      const QString homeSong = mockHome + "/keep.wav";
+      writeBytes(homeSong, wave);
+      const QString homeLink = dir.path() + "/bugfix-home-link";
+      CHECK(QFile::link(mockHome, homeLink));
+      qputenv("HOME", mockHome.toUtf8());
+      CHECK(QDir::homePath() == mockHome);
+      CHECK(!cfApp.clearMusicFolder(mockHome)["ok"].toBool());
+      CHECK(!cfApp.clearMusicFolder(homeLink)["ok"].toBool());
+      CHECK(QFile::exists(homeSong));
+      if (prevHome.isEmpty()) qunsetenv("HOME");
+      else qputenv("HOME", prevHome);
+      cfApp.shutdown();
+    }
+
+    // bug 5: out-of-bounds restored queueIndex normalizes safely and never crashes moveQueue or clearUpcoming
+    {
+      for (int badIndex : {-5, 2, 12}) {
+        const QString dbPath = dir.path() + QString("/bugfix-queue-%1.sqlite3").arg(badIndex);
+        {
+          Store seed(dbPath);
+          CHECK(seed.exec("INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto) VALUES(?,?,?,?,10,1,0,'')",
+                          {"q1", dir.path() + "/q1.wav", "One", "A"}));
+          CHECK(seed.exec("INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto) VALUES(?,?,?,?,10,1,0,'')",
+                          {"q2", dir.path() + "/q2.wav", "Two", "B"}));
+          seed.setSetting("queue", QVariantList{
+                                       QVariantMap{{"entryId", "e1"}, {"trackId", "q1"}},
+                                       QVariantMap{{"entryId", "e2"}, {"trackId", "q2"}},
+                                   });
+          seed.setSetting("queueIndex", badIndex);
+        }
+        Store qStore(dbPath);
+        App queueApp(&qStore, dir.path() + QString("/bugfix-queue-cache-%1").arg(badIndex));
+        CHECK(queueApp.currentTrackId().isEmpty());
+        queueApp.moveQueue(1, 0);
+        CHECK(queueApp.queue().size() == 2);
+        CHECK(queueApp.queue().first().toMap()["entryId"].toString() == "e2");
+        queueApp.clearUpcoming();
+        CHECK(queueApp.queue().size() == 2);
+        queueApp.shutdown();
+      }
+    }
+
+    // bug 6: resumed downloads continue across contiguous partial responses and reject incomplete or inconsistent ranges
+    {
+      QTcpServer server;
+      CHECK(server.listen(QHostAddress::LocalHost));
+      int badRequests = 0;
+      QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (auto *sock = server.nextPendingConnection()) {
+          QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, &wave, &badRequests] {
+            const QByteArray req = sock->readAll();
+            const QByteArray firstLine = req.split('\n').first().trimmed();
+            const QByteArray path = firstLine.split(' ').value(1);
+            qint64 start = 0;
+            const auto rangeMatch = QRegularExpression("Range:\\s*bytes=([0-9]+)-").match(QString::fromLatin1(req));
+            if (rangeMatch.hasMatch()) start = rangeMatch.captured(1).toLongLong();
+            if (path == "/multi") {
+              const qint64 chunkEnd = std::min<qint64>(wave.size() - 1, start + 65535);
+              const QByteArray slice = wave.mid(start, chunkEnd - start + 1);
+              const QByteArray hdr =
+                  "HTTP/1.1 206 Partial Content\r\n"
+                  "Content-Type: audio/wav\r\n"
+                  "ETag: \"v1\"\r\n"
+                  "Content-Range: bytes " + QByteArray::number(start) + "-" + QByteArray::number(chunkEnd) + "/" +
+                  QByteArray::number(wave.size()) + "\r\n"
+                  "Content-Length: " + QByteArray::number(slice.size()) + "\r\n"
+                  "Connection: close\r\n\r\n";
+              sock->write(hdr + slice);
+            } else if (path == "/truncated-mismatch") {
+              ++badRequests;
+              if (badRequests == 1) {
+                const qint64 chunkEnd = start + 4095;
+                const QByteArray slice = wave.mid(start, 4096);
+                const QByteArray hdr =
+                    "HTTP/1.1 206 Partial Content\r\n"
+                    "Content-Type: audio/wav\r\n"
+                    "ETag: \"v1\"\r\n"
+                    "Content-Range: bytes " + QByteArray::number(start) + "-" + QByteArray::number(chunkEnd) + "/" +
+                    QByteArray::number(wave.size()) + "\r\n"
+                    "Content-Length: " + QByteArray::number(slice.size()) + "\r\n"
+                    "Connection: close\r\n\r\n";
+                sock->write(hdr + slice);
+              } else {
+                // inconsistent total size on second chunk must fail instead of completing truncated file
+                const QByteArray slice = wave.mid(start, 4096);
+                const QByteArray hdr =
+                    "HTTP/1.1 206 Partial Content\r\n"
+                    "Content-Type: audio/wav\r\n"
+                    "ETag: \"v1\"\r\n"
+                    "Content-Range: bytes " + QByteArray::number(start) + "-" + QByteArray::number(start + 4095) + "/" +
+                    QByteArray::number(wave.size() + 100) + "\r\n"
+                    "Content-Length: " + QByteArray::number(slice.size()) + "\r\n"
+                    "Connection: close\r\n\r\n";
+                sock->write(hdr + slice);
+              }
+            }
+            sock->disconnectFromHost();
+          });
+          QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+        }
+      });
+
+      const QString dlDest = dir.path() + "/bugfix-dl";
+      auto seedPartial = [&](const QString &id, const QString &url) {
+        const QString st = dlDest + "/.sillyplayer/" + id;
+        CHECK(QDir().mkpath(st));
+        writeBytes(st + "/payload.part", wave.left(4096));
+        writeBytes(st + "/resume.json",
+                   QJsonDocument::fromVariant(QVariantMap{{"url", url}, {"header", "ETag"}, {"validator", "\"v1\""}}).toJson());
+      };
+
+      // multi-chunk contiguous resume completes with full file size
+      {
+        const QString url = QString("http://127.0.0.1:%1/multi").arg(server.serverPort());
+        seedPartial("multi-ok", url);
+        DirectTransfer transfer;
+        QString state, path, err;
+        QObject::connect(&transfer, &DirectTransfer::finished, [&](const QString &s, const QString &p, const QString &e) {
+          state = s; path = p; err = e;
+        });
+        transfer.start({{"id", "multi-ok"}, {"destination", dlDest}, {"url", url}});
+        QElapsedTimer t; t.start();
+        while (state.isEmpty() && t.elapsed() < 15000) { gui.processEvents(); QThread::msleep(5); }
+        CHECK(state == "Completed");
+        CHECK(QFileInfo(path).size() == wave.size());
+      }
+
+      // inconsistent total across partial responses must fail and never publish truncated audio
+      {
+        const QString url = QString("http://127.0.0.1:%1/truncated-mismatch").arg(server.serverPort());
+        seedPartial("multi-bad", url);
+        DirectTransfer transfer;
+        QString state, path, err;
+        QObject::connect(&transfer, &DirectTransfer::finished, [&](const QString &s, const QString &p, const QString &e) {
+          state = s; path = p; err = e;
+        });
+        transfer.start({{"id", "multi-bad"}, {"destination", dlDest}, {"url", url}});
+        QElapsedTimer t; t.start();
+        while (state.isEmpty() && t.elapsed() < 15000) { gui.processEvents(); QThread::msleep(5); }
+        CHECK(state == "Failed");
+        CHECK(path.isEmpty());
+      }
+    }
+
+    // bugs 7, 8, 9, 10, 14: lyrics manual override, clearLyrics persistence, private mode cancellation, track switch spinner, null receiver warning
+    {
+      static int nullReceiverWarnings = 0;
+      static QtMessageHandler prevHandler = nullptr;
+      nullReceiverWarnings = 0;
+      prevHandler = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &ctx, const QString &msg) {
+        if (msg.contains("Unexpected null receiver")) ++nullReceiverWarnings;
+        if (prevHandler) prevHandler(type, ctx, msg);
+      });
+      auto restoreHandler = qScopeGuard([] { qInstallMessageHandler(prevHandler); });
+
+      Store lyrStore(dir.path() + "/bugfix-lyrics.sqlite3");
+      App lyrApp(&lyrStore, dir.path() + "/bugfix-lyrics-cache");
+      const QString songA = dir.path() + "/lyr-a.wav";
+      const QString songB = dir.path() + "/lyr-b.wav";
+      writeBytes(songA, wave);
+      writeBytes(songB, wave);
+      CHECK(lyrStore.exec("INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto) VALUES(?,?,?,?,120,1,0,'')",
+                          {"lyr-a", songA, "Song Alpha", "Artist One"}));
+      CHECK(lyrStore.exec("INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto) VALUES(?,?,?,?,120,1,0,'')",
+                          {"lyr-b", songB, "Song Beta", "Artist Two"}));
+
+      QString activeTrackId = "lyr-a";
+      lyrApp.lyrics.setTrackProvider([&] {
+        return activeTrackId == "lyr-a"
+                   ? QVariantMap{{"id", "lyr-a"}, {"title", "Song Alpha"}, {"artist", "Artist One"}, {"path", songA}, {"duration", 120.0}}
+                   : QVariantMap{{"id", "lyr-b"}, {"title", "Song Beta"}, {"artist", "Artist Two"}, {"path", songB}, {"duration", 120.0}};
+      });
+
+      QTcpServer lyrServer;
+      CHECK(lyrServer.listen(QHostAddress::LocalHost));
+      lyrApp.lyrics.setApiBaseUrl(QString("http://127.0.0.1:%1").arg(lyrServer.serverPort()));
+
+      QList<QPointer<QTcpSocket>> heldSockets;
+      QStringList requestedPaths;
+      QObject::connect(&lyrServer, &QTcpServer::newConnection, &lyrServer, [&] {
+        while (auto *sock = lyrServer.nextPendingConnection()) {
+          heldSockets.append(sock);
+          QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, &requestedPaths] {
+            const QByteArray first = sock->readAll().split('\n').first().trimmed();
+            requestedPaths << QString::fromLatin1(first.split(' ').value(1));
+          });
+          QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+        }
+      });
+      auto waitForRequest = [&](int count) {
+        QElapsedTimer t; t.start();
+        while (requestedPaths.size() < count && t.elapsed() < 3000) { gui.processEvents(); QThread::msleep(5); }
+        CHECK(requestedPaths.size() >= count);
+      };
+      auto replyHeld = [&](const QByteArray &status, const QByteArray &body) {
+        for (auto &sock : heldSockets) {
+          if (sock && sock->state() == QAbstractSocket::ConnectedState) {
+            sock->write(status + "\r\nContent-Type: application/json\r\nContent-Length: " +
+                        QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+            sock->disconnectFromHost();
+          }
+        }
+        heldSockets.clear();
+      };
+
+      // bug 7: manual save during in-flight online lookup must not be overwritten by late reply
+      lyrApp.setSettings({{"autoFetchLyrics", true}, {"privateMode", false}});
+      lyrApp.lyrics.loadForCurrentTrack(false);
+      waitForRequest(1);
+      CHECK(lyrApp.lyrics.loading());
+      lyrApp.lyrics.saveManualLyrics("My manual lyrics");
+      CHECK(!lyrApp.lyrics.loading());
+      replyHeld("HTTP/1.1 200 OK", R"({"plainLyrics":"Server line 1\nServer line 2\nServer line 3\nServer line 4\nServer line 5"})");
+      pump(150);
+      CHECK(lyrApp.lyrics.rawText() == "My manual lyrics");
+      CHECK(lyrApp.lyrics.source() == "manual");
+      CHECK(lyrApp.lyrics.picked());
+
+      // bug 8: clearLyrics(true) persists non-null empty strings and stays cleared/suppressed after reload
+      lyrApp.lyrics.clearLyrics(true);
+      CHECK(lyrStore.error().isEmpty());
+      CHECK(lyrApp.lyrics.rawText().isEmpty());
+      CHECK(lyrApp.lyrics.suppressed());
+      const auto clearedRow = lyrStore.rows("SELECT lyrics,source,suppressed FROM track_lyrics WHERE track='lyr-a'").value(0).toMap();
+      CHECK(clearedRow["lyrics"].toString().isEmpty());
+      CHECK(clearedRow["source"].toString().isEmpty());
+      CHECK(clearedRow["suppressed"].toInt() == 1);
+      lyrApp.lyrics.loadForCurrentTrack(false);
+      CHECK(lyrApp.lyrics.rawText().isEmpty());
+      CHECK(lyrApp.lyrics.suppressed());
+
+      // bug 9: enabling private mode during exact lookup cancels it and never triggers fallback /api/search
+      CHECK(lyrStore.exec("DELETE FROM track_lyrics WHERE track='lyr-a'"));
+      requestedPaths.clear();
+      lyrApp.lyrics.loadForCurrentTrack(false);
+      waitForRequest(1);
+      CHECK(requestedPaths.first().startsWith("/api/get"));
+      lyrApp.setSetting("privateMode", true);
+      replyHeld("HTTP/1.1 404 Not Found", "{}");
+      pump(200);
+      CHECK(requestedPaths.size() == 1);
+      CHECK(!lyrApp.lyrics.loading());
+
+      // bug 10: switching to track B (suppressed, so no online lookup runs) while track A is loading resets loading immediately
+      CHECK(lyrStore.exec("INSERT OR REPLACE INTO track_lyrics(track,lyrics,isSynced,source,offsetMs,picked,suppressed,fetchedAt,updatedAt) VALUES('lyr-b','',0,'',0,0,1,0,0)"));
+      lyrApp.setSettings({{"privateMode", false}, {"autoFetchLyrics", true}});
+      requestedPaths.clear();
+      lyrApp.lyrics.loadForCurrentTrack(false);
+      waitForRequest(1);
+      CHECK(lyrApp.lyrics.loading());
+      activeTrackId = "lyr-b";
+      lyrApp.lyrics.loadForCurrentTrack(false);
+      CHECK(!lyrApp.lyrics.loading());
+      replyHeld("HTTP/1.1 200 OK", R"({"plainLyrics":"Late line 1\nLate line 2\nLate line 3\nLate line 4\nLate line 5"})");
+      pump(150);
+      CHECK(lyrApp.lyrics.trackId() == "lyr-b");
+      CHECK(!lyrApp.lyrics.loading());
+      CHECK(lyrApp.lyrics.rawText().isEmpty());
+
+      // bug 14: cancelling active lyrics fetch/search and Spotify import never logs null receiver warning
+      lyrApp.setSettings({{"privateMode", false}, {"autoFetchLyrics", true}});
+      activeTrackId = "lyr-a";
+      requestedPaths.clear();
+      lyrApp.lyrics.loadForCurrentTrack(false);
+      lyrApp.lyrics.searchOnline("Song Alpha", "Artist One");
+      waitForRequest(2);
+      auto *spotifyObj = qobject_cast<SpotifyImporter *>(lyrApp.online.spotifyObject());
+      CHECK(spotifyObj);
+      spotifyObj->load("https://open.spotify.com/track/37i9dQZF1DXcBWIGoYBM5M");
+      spotifyObj->dismiss();
+      lyrApp.lyrics.shutdown();
+      pump(100);
+      CHECK(nullReceiverWarnings == 0);
+      lyrApp.shutdown();
+    }
+
+    // bugs 11, 12, 13: narrow Split Ctrl+F focus, missing-row Shift selection, and BulkActions cleanup
+    {
+      Store uiStore(dir.path() + "/bugfix-ui.sqlite3");
+      App uiApp(&uiStore, dir.path() + "/bugfix-ui-cache");
+      const QString uiSong = dir.path() + "/ui-song.wav";
+      writeBytes(uiSong, wave);
+      CHECK(uiStore.exec("INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto) VALUES(?,?,?,?,10,1,0,'')",
+                         {"ui-1", uiSong, "UI Song", "Artist"}));
+
+      QQmlApplicationEngine uiScene;
+      uiScene.rootContext()->setContextProperty("app", &uiApp);
+      uiScene.rootContext()->setContextProperty("i18n", &uiApp.i18n);
+      uiScene.rootContext()->setContextProperty("library", &uiApp.library);
+      uiScene.rootContext()->setContextProperty("music", &uiApp.music);
+      uiScene.rootContext()->setContextProperty("youtubePlayer", &uiApp.youtube);
+      uiScene.rootContext()->setContextProperty("online", &uiApp.online);
+      uiScene.rootContext()->setContextProperty("catalogue", &uiApp.catalogue);
+      uiScene.rootContext()->setContextProperty("trayAvailable", false);
+      uiScene.load(QUrl("qrc:/qml/Main.qml"));
+      CHECK(!uiScene.rootObjects().isEmpty());
+      auto *win = qobject_cast<QQuickWindow *>(uiScene.rootObjects().first());
+      CHECK(win);
+      auto *musicPane = win->findChild<QObject *>("musicPane");
+      CHECK(musicPane);
+      pump(200);
+
+      // bug 12: Shift+click with a missing row does not throw a QML TypeError
+      {
+        QQmlExpression expr(qmlContext(musicPane), musicPane,
+                            "rowClick(visibleTracks[0], Qt.ControlModifier) && rowClick({id: 'gone'}, Qt.ShiftModifier)");
+        const QVariant val = expr.evaluate();
+        CHECK(!expr.hasError());
+        CHECK(val.toBool());
+        CHECK(QMetaObject::invokeMethod(musicPane, "clearSelection"));
+      }
+
+      // bug 13: non-dialog bulk action releases bulkKeepAlive after selection closes
+      {
+        CHECK(QMetaObject::invokeMethod(musicPane, "selectAll"));
+        CHECK(QMetaObject::invokeMethod(musicPane, "bulkAction", Q_ARG(QVariant, QVariant("queue"))));
+        CHECK(QMetaObject::invokeMethod(musicPane, "clearSelection"));
+        pump(150);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        CHECK(!musicPane->property("selectionMode").toBool());
+        CHECK(!musicPane->property("bulkKeepAlive").toBool());
+        auto *bulkLoader = win->findChild<QObject *>("bulkActionsLoader");
+        CHECK(bulkLoader);
+        CHECK(bulkLoader->property("item").value<QObject *>() == nullptr);
+        CHECK(!win->findChild<QObject *>("bulkActions"));
+      }
+
+      // bug 11: narrow Split focusQuickSearch routes to the visible pane, never an invisible search box
+      {
+        win->setProperty("page", "Split");
+        win->setWidth(720);
+        pump(150);
+        QQmlExpression switchBrowse(qmlContext(win), win, "narrowPane.currentIndex = 1");
+        switchBrowse.evaluate();
+        CHECK(!switchBrowse.hasError());
+        pump(150);
+        CHECK(QMetaObject::invokeMethod(win, "focusQuickSearch"));
+        pump(50);
+        auto *focused = win->activeFocusItem();
+        CHECK(focused && focused->isVisible());
+        CHECK(focused->objectName() != "musicTrackSearch");
+
+        QQmlExpression switchMusic(qmlContext(win), win, "narrowPane.currentIndex = 0");
+        switchMusic.evaluate();
+        CHECK(!switchMusic.hasError());
+        pump(100);
+        CHECK(QMetaObject::invokeMethod(win, "focusQuickSearch"));
+        pump(50);
+        focused = win->activeFocusItem();
+        CHECK(focused && focused->isVisible());
+        CHECK(focused->objectName() == "musicTrackSearch");
+      }
+
+      // removePlaylistDuplicatesAction shows translated text instead of raw i18n key
+      {
+        const QString noDupPl = uiApp.createCollection("No Dupes", "playlist");
+        CHECK(uiApp.addToCollection(noDupPl, "ui-1", false) == "added");
+        win->setProperty("selectedCollection", QVariantMap{{"id", noDupPl}, {"name", "No Dupes"}, {"kind", "playlist"}});
+        auto *rmDupAction = win->findChild<QObject *>("removePlaylistDuplicatesAction");
+        CHECK(rmDupAction);
+        musicPane->setProperty("resultMessage", "");
+        CHECK(QMetaObject::invokeMethod(rmDupAction, "triggered"));
+        pump(50);
+        const QString msg = musicPane->property("resultMessage").toString();
+        CHECK(!msg.isEmpty());
+        CHECK(msg != "music.removeDuplicates.nonePlaylist");
+        CHECK(msg == uiApp.i18n.t("music.removeDuplicates.nonePlaylist"));
+      }
+
+      // EqDialog preserves uncommitted slider gains when settingsChanged fires during debounce
+      {
+        CHECK(QMetaObject::invokeMethod(win, "openEqualizer"));
+        pump(60);
+        auto *eqDialog = win->findChild<QObject *>("eqDialog");
+        CHECK(eqDialog && eqDialog->property("visible").toBool());
+        const QVariantList customGains{5, 4, 3, 2, 1, 0, -1, -2, -3, -4};
+        CHECK(QMetaObject::invokeMethod(eqDialog, "preview", Q_ARG(QVariant, QVariant(customGains))));
+        CHECK(eqDialog->property("eqCommitPending").toBool());
+        int settingsSignals = 0;
+        auto sConn = QObject::connect(&uiApp, &App::settingsChanged, [&] { ++settingsSignals; });
+        uiApp.setSetting("smartShuffle", !uiApp.settings()["smartShuffle"].toBool());
+        QObject::disconnect(sConn);
+        CHECK(settingsSignals >= 1);
+        CHECK(eqDialog->property("eqCommitPending").toBool());
+        const QVariant rawGains = eqDialog->property("gains");
+        const QVariantList currentGains = rawGains.typeId() == QMetaType::fromType<QJSValue>().id()
+                                              ? rawGains.value<QJSValue>().toVariant().toList()
+                                              : rawGains.toList();
+        CHECK(currentGains.size() == 10);
+        CHECK(qFuzzyCompare(currentGains[0].toDouble(), 5.0));
+        CHECK(qFuzzyCompare(currentGains[9].toDouble(), -4.0));
+        CHECK(QMetaObject::invokeMethod(eqDialog, "close"));
+        pump(150);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        CHECK(qFuzzyCompare(uiApp.settings()["eqGains"].toList().first().toDouble(), 5.0));
+        CHECK(!win->findChild<QObject *>("eqDialog"));
+      }
+
+      uiScene.collectGarbage();
+      pump(100);
+      uiApp.shutdown();
+    }
+
+    // desktop core regressions: moveMember, non-ascii collections, soft-deleted videoId, reinstateFolder, listening, m3u
+    {
+      Store coreStore(dir.path() + "/fixes-core.sqlite3");
+      App coreApp(&coreStore, dir.path() + "/fixes-core-cache");
+
+      // moveMember keeps live playlist order accurate when soft-deleted members sit ahead of the target slot
+      CHECK(coreStore.exec(
+          "INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto) VALUES"
+          "('m-a','/offline/m-a.mp3','A','Artist',10,1,0,''),"
+          "('m-b','/offline/m-b.mp3','B','Artist',10,1,0,''),"
+          "('m-c','/offline/m-c.mp3','C','Artist',10,1,0,''),"
+          "('m-d','/offline/m-d.mp3','D','Artist',10,1,0,'')"));
+      const QString mmPl = coreApp.createCollection("Move Member", "playlist");
+      CHECK(!mmPl.isEmpty());
+      CHECK(coreStore.exec(
+          "INSERT INTO members(id,collection,track,position) VALUES"
+          "('mem-d',?,'m-d',0),('mem-a',?,'m-a',1),('mem-b',?,'m-b',2),('mem-c',?,'m-c',3)",
+          {mmPl, mmPl, mmPl, mmPl}));
+      CHECK(coreStore.exec("UPDATE tracks SET deleted=1 WHERE id='m-d'"));
+      coreApp.moveMember(mmPl, "mem-a", 2);
+      const auto mmRows = coreApp.collectionTracks(mmPl);
+      CHECK(mmRows.size() == 3);
+      CHECK(mmRows[0].toMap()["id"].toString() == "m-b");
+      CHECK(mmRows[1].toMap()["id"].toString() == "m-c");
+      CHECK(mmRows[2].toMap()["id"].toString() == "m-a");
+      CHECK(coreStore.rows("SELECT position FROM members WHERE id='mem-d'").value(0).toMap()["position"].toInt() == 3);
+
+      // non-ascii uppercase artist and album collections fold properly in collectionTracks
+      const QString nonAsciiArtist = QString::fromUtf8("\xc3\x89""dith Piaf");
+      const QString nonAsciiAlbum = QString::fromUtf8("\xc3\x9c""ber");
+      CHECK(coreStore.exec(
+          "INSERT INTO tracks(id,path,title,artist,album,albumArtist,duration,available,deleted,mergedInto) "
+          "VALUES('u1','/offline/u1.mp3','La Vie',?,?,'',10,1,0,'')",
+          {nonAsciiArtist, nonAsciiAlbum}));
+      emit coreApp.library.changed();
+      const QString artistColId = "artist:" + nonAsciiArtist.toLower();
+      const QString albumColId = "album:" + nonAsciiAlbum.toLower();
+      bool sawArtistCol = false;
+      bool sawAlbumCol = false;
+      for (const auto &v : coreApp.collections()) {
+        const QString cid = v.toMap()["id"].toString();
+        if (cid == artistColId) sawArtistCol = true;
+        if (cid == albumColId) sawAlbumCol = true;
+      }
+      CHECK(sawArtistCol && sawAlbumCol);
+      CHECK(coreApp.collectionTracks(artistColId).size() == 1);
+      CHECK(coreApp.collectionTracks(artistColId).first().toMap()["id"].toString() == "u1");
+      CHECK(coreApp.collectionTracks(albumColId).size() == 1);
+      CHECK(coreApp.collectionTracks(albumColId).first().toMap()["id"].toString() == "u1");
+
+      // addTracksToCollection ignores soft-deleted members when checking videoId duplicates
+      CHECK(coreStore.exec(
+          "INSERT INTO tracks(id,path,title,artist,videoId,duration,available,deleted,mergedInto) VALUES"
+          "('v-del','/offline/v-del.mp3','Old','Artist','vidDup123',10,1,0,''),"
+          "('v-live','/offline/v-live.mp3','New','Artist','vidDup123',10,1,0,'')"));
+      const QString vidPl = coreApp.createCollection("VideoId Check", "playlist");
+      CHECK(coreApp.addToCollection(vidPl, "v-del", false) == "added");
+      CHECK(coreStore.exec("UPDATE tracks SET deleted=1 WHERE id='v-del'"));
+      const auto vidRes = coreApp.addTracksToCollection(vidPl, {"v-live"}, "skip");
+      CHECK(vidRes["status"].toString() == "done");
+      CHECK(vidRes["added"].toInt() == 1 && vidRes["skipped"].toInt() == 0);
+      CHECK(coreApp.collectionTracks(vidPl).size() == 1);
+      CHECK(coreApp.collectionTracks(vidPl).first().toMap()["id"].toString() == "v-live");
+
+      // reinstateFolder skips sync-deleted rows and marks files outside watched roots as managed=1
+      {
+        const QString rfDir = dir.path() + "/reinstate-fixes";
+        CHECK(QDir().mkpath(rfDir));
+        const QString syncDelFile = rfDir + "/sync-deleted.mp3";
+        const QString freshOutsideFile = rfDir + "/fresh-outside.mp3";
+        QProcess ff;
+        ff.start("ffmpeg", {"-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.1",
+                            "-metadata", "title=Sync Deleted", "-metadata", "artist=Artist", syncDelFile});
+        CHECK(ff.waitForFinished(10000) && ff.exitCode() == 0);
+        CHECK(QFile::copy(syncDelFile, freshOutsideFile));
+        const QString syncDelPath = QFileInfo(syncDelFile).absoluteFilePath();
+        const QString freshOutsidePath = QFileInfo(freshOutsideFile).absoluteFilePath();
+        CHECK(coreStore.rows("SELECT id FROM roots").isEmpty());
+        CHECK(coreStore.exec(
+            "INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto,managed) "
+            "VALUES('rf-sync-del',?,'Sync Deleted','Artist',0.1,0,1,'sync-deleted',0)",
+            {syncDelPath}));
+        const auto rfRes = coreApp.library.reinstateFolder(rfDir);
+        CHECK(rfRes["ok"].toBool());
+        CHECK(rfRes["checked"].toInt() == 2);
+        CHECK(rfRes["reinstated"].toInt() == 1);
+        const auto delRow = coreStore.rows("SELECT deleted,mergedInto FROM tracks WHERE id='rf-sync-del'").value(0).toMap();
+        CHECK(delRow["deleted"].toInt() == 1 && delRow["mergedInto"].toString() == "sync-deleted");
+        const auto freshRow = coreStore.rows("SELECT deleted,managed FROM tracks WHERE path=?", {freshOutsidePath}).value(0).toMap();
+        CHECK(!freshRow.isEmpty() && freshRow["deleted"].toInt() == 0 && freshRow["managed"].toInt() == 1);
+      }
+
+      // Listening skips listeningSession writes in privateMode and flush does not bump settingsSerial
+      {
+        CHECK(coreStore.exec("DELETE FROM settings WHERE key='listeningSession'"));
+        Listening listener(&coreStore, nullptr);
+        listener.setPrivateMode(true);
+        listener.begin("m-a");
+        listener.flush();
+        CHECK(coreStore.rows("SELECT value FROM settings WHERE key='listeningSession'").isEmpty());
+        listener.setPrivateMode(false);
+        listener.begin("m-a");
+        CHECK(!coreStore.rows("SELECT value FROM settings WHERE key='listeningSession'").isEmpty());
+        CHECK(coreStore.setting("listeningSession").toMap()["track"].toString() == "m-a");
+        const quint64 settingsBefore = coreStore.settingsSerial();
+        listener.observe({1, 0, 0.0, 120.0, true, 1.0}, 1000, 1700002000000LL);
+        listener.observe({1, 0, 12.0, 120.0, true, 1.0}, 13000, 1700002012000LL);
+        listener.flush();
+        CHECK(coreStore.settingsSerial() == settingsBefore);
+        listener.begin("m-a");
+        CHECK(coreStore.settingsSerial() == settingsBefore);
+      }
+
+      // formatM3u strips CR/LF from title and artist and drops paths containing newlines
+      {
+        const QString formatted = formatM3u(QVariantList{
+            QVariantMap{{"path", "/music/clean.mp3"}, {"title", "Line1\r\nLine2"}, {"artist", "Art\r\nist"}, {"duration", 100.0}},
+            QVariantMap{{"path", "/music/evil\n#EXTINF:1,Injected\n/tmp/x.mp3"}, {"title", "Bad"}, {"artist", "Bad"}, {"duration", 10.0}},
+            QVariantMap{{"path", "/music/cr\rbad.mp3"}, {"title", "Bad2"}, {"artist", "Bad2"}, {"duration", 10.0}},
+        });
+        CHECK(formatted == "#EXTM3U\n#EXTINF:100,Art  ist - Line1  Line2\n/music/clean.mp3\n");
+        CHECK(!formatted.contains("evil") && !formatted.contains("Injected") && !formatted.contains("cr") && !formatted.contains('\r'));
+      }
+
+      coreApp.shutdown();
+    }
+
+    // desktop feature regressions: lyrics path guard, 404 refresh preservation, sibling clear, backup traversal and shared media merge
+    {
+      const QString lyrMusicDir = dir.path() + "/lyr-fixes-music";
+      CHECK(LyricsManager::managedSidecarPath("../../evil", lyrMusicDir).isEmpty());
+      CHECK(LyricsManager::managedSidecarPath("a/b", lyrMusicDir).isEmpty());
+      CHECK(LyricsManager::managedSidecarPath("a\\b", lyrMusicDir).isEmpty());
+      CHECK(!LyricsManager::managedSidecarPath("valid-id-1", lyrMusicDir).isEmpty());
+
+      Store lyrFixStore(dir.path() + "/fixes-lyrics.sqlite3");
+      App lyrFixApp(&lyrFixStore, dir.path() + "/fixes-lyrics-cache");
+      const QString rfSong = dir.path() + "/lyr-rf.wav";
+      writeBytes(rfSong, wave);
+      CHECK(lyrFixStore.exec(
+          "INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto) "
+          "VALUES('lyr-rf',?,'Saved Song','Saved Artist',120,1,0,'')",
+          {rfSong}));
+      lyrFixApp.setSettings({{"musicDir", lyrMusicDir}, {"autoFetchLyrics", false}, {"saveLyricsSidecar", true}, {"privateMode", false}});
+      lyrFixApp.lyrics.setTrackProvider([&] {
+        return QVariantMap{{"id", "lyr-rf"}, {"title", "Saved Song"}, {"artist", "Saved Artist"}, {"path", rfSong}, {"duration", 120.0}};
+      });
+
+      QTcpServer lyr404Server;
+      CHECK(lyr404Server.listen(QHostAddress::LocalHost));
+      lyrFixApp.lyrics.setApiBaseUrl(QString("http://127.0.0.1:%1").arg(lyr404Server.serverPort()));
+      QStringList lyrPaths;
+      QObject::connect(&lyr404Server, &QTcpServer::newConnection, &lyr404Server, [&] {
+        while (auto *sock = lyr404Server.nextPendingConnection()) {
+          auto buf = std::make_shared<QByteArray>();
+          QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buf, &lyrPaths] {
+            buf->append(sock->readAll());
+            const int lineEnd = buf->indexOf('\n');
+            if (lineEnd < 0 || sock->property("replied").toBool()) return;
+            sock->setProperty("replied", true);
+            const QString reqPath = QString::fromLatin1(buf->left(lineEnd).trimmed().split(' ').value(1));
+            lyrPaths << reqPath;
+            const bool isSearch = reqPath.startsWith("/api/search");
+            const QByteArray status = isSearch ? QByteArray("HTTP/1.1 200 OK\r\n") : QByteArray("HTTP/1.1 404 Not Found\r\n");
+            const QByteArray body = isSearch ? QByteArray("[]") : QByteArray("{}");
+            sock->write(status + "Content-Type: application/json\r\nContent-Length: " +
+                        QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+            sock->disconnectFromHost();
+          });
+          QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+        }
+      });
+
+      lyrFixApp.lyrics.loadForCurrentTrack(false);
+      lyrFixApp.lyrics.saveManualLyrics("Saved manual verse");
+      const QString managedLrc = LyricsManager::managedSidecarPath("lyr-rf", lyrMusicDir);
+      CHECK(!managedLrc.isEmpty() && QFileInfo::exists(managedLrc));
+      lyrFixApp.lyrics.refresh();
+      QElapsedTimer waitLyr;
+      waitLyr.start();
+      while ((lyrPaths.size() < 2 || lyrFixApp.lyrics.loading()) && waitLyr.elapsed() < 3000) pump(10);
+      CHECK(lyrPaths.size() == 2 && !lyrFixApp.lyrics.loading());
+      CHECK(lyrFixApp.lyrics.rawText() == "Saved manual verse");
+      CHECK(lyrFixApp.lyrics.source() == "manual");
+      CHECK(lyrFixApp.lyrics.picked());
+      CHECK(lyrFixApp.lyrics.status() == "No lyrics found");
+      CHECK(QFileInfo::exists(managedLrc));
+      const auto savedLyrRow = lyrFixStore.rows("SELECT lyrics,source,picked FROM track_lyrics WHERE track='lyr-rf'").value(0).toMap();
+      CHECK(savedLyrRow["lyrics"].toString() == "Saved manual verse" && savedLyrRow["source"].toString() == "manual" && savedLyrRow["picked"].toInt() == 1);
+
+      // clearLyrics(true) stays cleared on reload even when a sibling lrc exists
+      const QString siblingLrc = LyricsManager::siblingSidecarPath(rfSong);
+      writeBytes(siblingLrc, "[00:01.00]Sibling line\n[00:05.00]Second line");
+      lyrFixApp.lyrics.clearLyrics(true);
+      CHECK(lyrFixApp.lyrics.rawText().isEmpty() && lyrFixApp.lyrics.suppressed());
+      CHECK(QFileInfo::exists(siblingLrc));
+      lyrFixApp.lyrics.loadForCurrentTrack(false);
+      CHECK(lyrFixApp.lyrics.rawText().isEmpty() && lyrFixApp.lyrics.suppressed() && !lyrFixApp.lyrics.hasLyrics());
+      lyrFixApp.lyrics.reloadFromStore();
+      CHECK(lyrFixApp.lyrics.rawText().isEmpty() && lyrFixApp.lyrics.suppressed());
+
+      lyrFixApp.lyrics.shutdown();
+      lyrFixApp.shutdown();
+
+      // Backup rejects traversal track IDs and merges two missing tracks sharing one deduplicated asset
+      auto writeTestZip = [](const QString &zipPath, const QList<QPair<QString, QByteArray>> &entries) {
+        QFile out(zipPath);
+        CHECK(out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        archive *a = archive_write_new();
+        CHECK(a != nullptr);
+        auto freeArchive = qScopeGuard([&] { archive_write_free(a); });
+        CHECK(archive_write_set_format_zip(a) == ARCHIVE_OK);
+        CHECK(archive_write_set_options(a, "zip:compression=store,zip:zip64") == ARCHIVE_OK);
+        CHECK(archive_write_open_fd(a, out.handle()) == ARCHIVE_OK);
+        for (const auto &item : entries) {
+          archive_entry *e = archive_entry_new();
+          CHECK(e != nullptr);
+          auto freeEntry = qScopeGuard([&] { archive_entry_free(e); });
+          const QByteArray nameUtf8 = item.first.toUtf8();
+          archive_entry_set_pathname_utf8(e, nameUtf8.constData());
+          archive_entry_set_size(e, item.second.size());
+          archive_entry_set_filetype(e, AE_IFREG);
+          archive_entry_set_perm(e, 0600);
+          CHECK(archive_write_header(a, e) == ARCHIVE_OK);
+          if (!item.second.isEmpty())
+            CHECK(archive_write_data(a, item.second.constData(), static_cast<size_t>(item.second.size())) == item.second.size());
+        }
+        CHECK(archive_write_close(a) == ARCHIVE_OK);
+        out.close();
+      };
+
+      Store bakStore(dir.path() + "/fixes-backup.sqlite3");
+      Library bakLib(&bakStore, dir.path() + "/fixes-backup-cache");
+      Backup bak(&bakStore, &bakLib);
+      const QString localOrigin = bakStore.setting("libraryIdentity").toString();
+      const QString mediaHash = QString::fromLatin1(QCryptographicHash::hash(wave, QCryptographicHash::Sha256).toHex());
+      const QString mediaEntry = "media/" + mediaHash + ".wav";
+      const QString restoreMusicDir = dir.path() + "/fixes-restore-music";
+      auto waitBak = [&] {
+        QElapsedTimer t;
+        t.start();
+        while ((bak.state() == "Reading backup" || bak.state() == "Restoring" || bak.state() == "Finalizing restore") &&
+               t.elapsed() < 10000) {
+          gui.processEvents();
+          QThread::msleep(5);
+        }
+      };
+
+      const QByteArray badManifest = QJsonDocument(QJsonObject{
+          {"format", "SillyPlayer Library"},
+          {"version", 1},
+          {"libraryId", localOrigin},
+          {"assets", QJsonArray{QJsonObject{{"path", mediaEntry}, {"sha256", mediaHash}, {"size", wave.size()}}}},
+          {"tracks", QJsonArray{QJsonObject{{"id", "../evil"}, {"title", "Evil"}, {"artist", "A"}, {"media", mediaEntry}, {"art", ""}, {"speed", 1.0}, {"volumePercent", 100.0}}}},
+          {"collections", QJsonArray{}},
+          {"members", QJsonArray{}},
+          {"likes", QJsonArray{}},
+      }).toJson(QJsonDocument::Compact);
+      const QString badZip = dir.path() + "/bad-traversal.zip";
+      writeTestZip(badZip, {{"manifest.json", badManifest}, {mediaEntry, wave}});
+      bak.prepareRestore(badZip, restoreMusicDir);
+      waitBak();
+      CHECK(bak.state() == "Failed" && bak.message().contains("Invalid or duplicate tracks identity"));
+
+      CHECK(bakStore.exec(
+          "INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto) VALUES"
+          "('bk-t1',?,'One','A',1.0,0,0,''),"
+          "('bk-t2',?,'Two','A',1.0,0,0,'')",
+          {dir.path() + "/bak-missing-1.wav", dir.path() + "/bak-missing-2.wav"}));
+      const QByteArray sharedManifest = QJsonDocument(QJsonObject{
+          {"format", "SillyPlayer Library"},
+          {"version", 1},
+          {"libraryId", localOrigin},
+          {"assets", QJsonArray{QJsonObject{{"path", mediaEntry}, {"sha256", mediaHash}, {"size", wave.size()}}}},
+          {"tracks", QJsonArray{
+              QJsonObject{{"id", "bk-t1"}, {"title", "One"}, {"artist", "A"}, {"media", mediaEntry}, {"art", ""}, {"speed", 1.0}, {"volumePercent", 100.0}},
+              QJsonObject{{"id", "bk-t2"}, {"title", "Two"}, {"artist", "A"}, {"media", mediaEntry}, {"art", ""}, {"speed", 1.0}, {"volumePercent", 100.0}},
+          }},
+          {"collections", QJsonArray{}},
+          {"members", QJsonArray{}},
+          {"likes", QJsonArray{}},
+      }).toJson(QJsonDocument::Compact);
+      const QString sharedZip = dir.path() + "/shared-media.zip";
+      writeTestZip(sharedZip, {{"manifest.json", sharedManifest}, {mediaEntry, wave}});
+      while (bakLib.scanning()) { gui.processEvents(); QThread::msleep(5); }
+      bak.prepareRestore(sharedZip, restoreMusicDir);
+      waitBak();
+      CHECK(bak.state() == "Restore ready");
+      bak.confirm();
+      waitBak();
+      CHECK(bak.state() == "Completed");
+      const auto bk1 = bakStore.rows("SELECT path,available,deleted FROM tracks WHERE id='bk-t1'").value(0).toMap();
+      const auto bk2 = bakStore.rows("SELECT path,available,deleted FROM tracks WHERE id='bk-t2'").value(0).toMap();
+      CHECK(bk1["available"].toInt() == 1 && bk1["deleted"].toInt() == 0);
+      CHECK(bk2["available"].toInt() == 1 && bk2["deleted"].toInt() == 0);
+      CHECK(bk1["path"].toString() != bk2["path"].toString());
+      CHECK(QFileInfo(bk1["path"].toString()).size() == wave.size());
+      CHECK(QFileInfo(bk2["path"].toString()).size() == wave.size());
+      bak.shutdown();
+    }
+
+    // sync regressions: deleted 3-way conflict, review omitting disc/videoId, finishUpload dirty/deleted guards
+    {
+      Store syncStore(dir.path() + "/fixes-sync.sqlite3");
+      syncStore.setSetting("musicDir", dir.path() + "/fixes-sync-music");
+      SyncManager sync(&syncStore, nullptr, 0);
+      sync.setEnabled(true);
+      auto *listener = sync.findChild<QTcpServer *>();
+      CHECK(listener && listener->isListening());
+      auto waitSync = [&](auto condition, int limit = 3000) {
+        QElapsedTimer t;
+        t.start();
+        while (!condition() && t.elapsed() < limit) {
+          gui.processEvents();
+          QThread::msleep(1);
+        }
+        return condition();
+      };
+      auto sendTls = [&](const QByteArray &method, const QByteArray &path, const QByteArray &body,
+                         const QList<QPair<QByteArray, QByteArray>> &extraHeaders = {},
+                         const QByteArray &authToken = {}) {
+        QSslSocket client;
+        client.setPeerVerifyMode(QSslSocket::VerifyNone);
+        client.connectToHostEncrypted("127.0.0.1", listener->serverPort());
+        CHECK(waitSync([&] { return client.isEncrypted(); }));
+        QByteArray req = method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n";
+        if (!authToken.isEmpty()) req += "Authorization: Bearer " + authToken + "\r\n";
+        for (const auto &hdr : extraHeaders) req += hdr.first + ": " + hdr.second + "\r\n";
+        req += "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n" + body;
+        client.write(req);
+        CHECK(waitSync([&] { return client.state() == QAbstractSocket::UnconnectedState; }, 5000));
+        return client.readAll();
+      };
+      auto parseJsonBody = [](const QByteArray &raw) {
+        return QJsonDocument::fromJson(raw.mid(raw.indexOf("\r\n\r\n") + 4)).object();
+      };
+
+      sync.pair("127.0.0.1");
+      const QString pairToken = QUrlQuery(QUrl(sync.pairingLink())).queryItemValue("token");
+      CHECK(!pairToken.isEmpty());
+      const QString peerId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+      const QByteArray pairBody = QJsonDocument(QJsonObject{
+          {"deviceId", peerId}, {"name", "Phone"}, {"token", pairToken}}).toJson(QJsonDocument::Compact);
+      const QByteArray pairResp = sendTls("POST", "/sync/v1/pair", pairBody);
+      CHECK(pairResp.startsWith("HTTP/1.1 200"));
+      const QByteArray credential = parseJsonBody(pairResp)["credential"].toString().toUtf8();
+      CHECK(!credential.isEmpty());
+
+      // 3-way conflict against a deleted desktop entity keeps local null and preserves full incoming remote payload
+      const QString upAudioHash = QString::fromLatin1(QCryptographicHash::hash(wave, QCryptographicHash::Sha256).toHex());
+      const QVariantMap baseTrack{
+          {"id", "c-del-track"}, {"title", "Original"}, {"artist", "Orig Artist"}, {"album", "Orig Album"},
+          {"duration", 1.0}, {"speed", 1.0}, {"volumePercent", 100.0}, {"audioHash", upAudioHash}};
+      const QVariantMap phoneTrack{
+          {"id", "c-del-track"}, {"title", "Phone Edited"}, {"artist", "Phone Artist"}, {"album", "Phone Album"},
+          {"duration", 1.0}, {"speed", 1.0}, {"volumePercent", 100.0}, {"audioHash", upAudioHash}};
+      CHECK(syncStore.exec("DELETE FROM sync_dirty"));
+      CHECK(syncStore.exec("INSERT INTO sync_changes(revision,entity,key,payload,author) VALUES(1,'tracks','c-del-track',?,'desktop-origin')",
+                           {QString::fromUtf8(QJsonDocument::fromVariant(baseTrack).toJson(QJsonDocument::Compact))}));
+      CHECK(syncStore.exec("INSERT OR REPLACE INTO sync_entities(entity,key,revision,payload,author) VALUES('tracks','c-del-track',2,'null','desktop-origin')"));
+      const auto confRes = sync.exchange(
+          peerId,
+          QVariantList{QVariantMap{{"opId", "del-conf-1"}, {"entity", "tracks"}, {"key", "c-del-track"}, {"base", 1}, {"payload", phoneTrack}}},
+          true);
+      const auto confItem = confRes["results"].toList().value(0).toMap();
+      CHECK(confItem["status"].toString() == "conflict");
+      CHECK(confItem["local"].isNull() || !confItem["local"].isValid());
+      CHECK(confItem["remote"].toMap()["title"].toString() == "Phone Edited");
+      CHECK(confItem["remote"].toMap()["audioHash"].toString() == upAudioHash);
+      const auto confDb = syncStore.rows("SELECT local,remote FROM sync_conflicts WHERE entity='tracks' AND key='c-del-track'").value(0).toMap();
+      CHECK(confDb["local"].toString() == "null");
+      const auto confRemoteDb = QJsonDocument::fromJson(confDb["remote"].toString().toUtf8()).object();
+      CHECK(confRemoteDb["title"].toString() == "Phone Edited" && confRemoteDb["artist"].toString() == "Phone Artist");
+
+      // review ignores absent disc/videoId and Keep Phone preserves desktop disc/videoId
+      const QString libId = syncStore.setting("libraryIdentity").toString();
+      CHECK(syncStore.exec("UPDATE sync_control SET applying=1 WHERE id=1"));
+      CHECK(syncStore.exec(
+          "INSERT INTO tracks(id,path,title,artist,album,albumArtist,genre,year,number,disc,duration,speed,nightcore,volumePercent,"
+          "sourceUrl,uploader,videoTitle,videoId,sourceProvider,sourceItemId,available,deleted,mergedInto) "
+          "VALUES('rev-track','/offline/rev.mp3','Desktop Title','Artist','','','',0,0,2,0,1.0,0,100.0,'','','','dQw4w9WgXcQ','unknown','',1,0,'')"));
+      const QVariantMap revDesktop{
+          {"id", "rev-track"}, {"title", "Desktop Title"}, {"artist", "Artist"}, {"album", ""}, {"albumArtist", ""},
+          {"genre", ""}, {"year", 0}, {"number", 0}, {"disc", 2}, {"duration", 0}, {"speed", 1.0}, {"nightcore", false},
+          {"volumePercent", 100.0}, {"sourceUrl", ""}, {"uploader", ""}, {"videoTitle", ""}, {"videoId", "dQw4w9WgXcQ"},
+          {"sourceProvider", "unknown"}, {"sourceItemId", ""}, {"audioHash", ""}, {"artHash", ""}};
+      CHECK(syncStore.exec(
+          "INSERT OR REPLACE INTO sync_entities(entity,key,revision,payload,author) VALUES('tracks','rev-track',10,?,?)",
+          {QString::fromUtf8(QJsonDocument::fromVariant(revDesktop).toJson(QJsonDocument::Compact)), libId}));
+      CHECK(syncStore.exec("UPDATE sync_control SET applying=0 WHERE id=1"));
+      CHECK(syncStore.exec("DELETE FROM sync_dirty"));
+
+      QVariantMap phoneSame = revDesktop;
+      phoneSame.remove("disc");
+      phoneSame.remove("videoId");
+      const QByteArray revSameResp = sendTls(
+          "POST", "/sync/v1/review",
+          QJsonDocument::fromVariant(QVariantMap{{"key", "rev-track"}, {"phone", phoneSame}}).toJson(QJsonDocument::Compact),
+          {}, credential);
+      CHECK(revSameResp.startsWith("HTTP/1.1 200"));
+      CHECK(parseJsonBody(revSameResp)["unchanged"].toBool());
+      CHECK(syncStore.rows("SELECT id FROM sync_conflicts WHERE key='rev-track'").isEmpty());
+
+      QVariantMap phoneEdited = phoneSame;
+      phoneEdited["title"] = "Phone Title";
+      const QByteArray revDiffResp = sendTls(
+          "POST", "/sync/v1/review",
+          QJsonDocument::fromVariant(QVariantMap{{"key", "rev-track"}, {"phone", phoneEdited}}).toJson(QJsonDocument::Compact),
+          {}, credential);
+      CHECK(revDiffResp.startsWith("HTTP/1.1 200"));
+      const QString revConflictId = parseJsonBody(revDiffResp)["conflict"].toString();
+      CHECK(!revConflictId.isEmpty());
+      const QString revFields = syncStore.rows("SELECT fields FROM sync_conflicts WHERE id=?", {revConflictId}).value(0).toMap()["fields"].toString();
+      CHECK(revFields.contains("title") && !revFields.contains("disc") && !revFields.contains("videoId"));
+
+      const QByteArray resolveResp = sendTls(
+          "POST", "/sync/v1/resolve",
+          QJsonDocument(QJsonObject{{"id", revConflictId}, {"usePhone", true}, {"revision", 10}}).toJson(QJsonDocument::Compact),
+          {}, credential);
+      CHECK(resolveResp.startsWith("HTTP/1.1 200"));
+      CHECK(parseJsonBody(resolveResp)["ok"].toBool());
+      const auto resolvedTrack = syncStore.rows("SELECT title,disc,videoId FROM tracks WHERE id='rev-track'").value(0).toMap();
+      CHECK(resolvedTrack["title"].toString() == "Phone Title");
+      CHECK(resolvedTrack["disc"].toInt() == 2);
+      CHECK(resolvedTrack["videoId"].toString() == "dQw4w9WgXcQ");
+
+      // finishUpload keeps uncommitted sync_dirty edits and never resurrects deleted tracks
+      const QString liveWavPath = dir.path() + "/up-live.wav";
+      const QString existingArtPath = dir.path() + "/up-existing-art.png";
+      writeBytes(liveWavPath, wave);
+      writeBytes(existingArtPath, "existing-art-bytes");
+      const QString existingArtUrl = QUrl::fromLocalFile(existingArtPath).toString();
+      const QByteArray upArtBytes("new-remote-art-bytes");
+      const QString upArtHash = QString::fromLatin1(QCryptographicHash::hash(upArtBytes, QCryptographicHash::Sha256).toHex());
+      CHECK(syncStore.exec("UPDATE sync_control SET applying=1 WHERE id=1"));
+      CHECK(syncStore.exec(
+          "INSERT INTO tracks(id,path,title,artist,duration,art,available,deleted,mergedInto) VALUES"
+          "('up-deleted','/gone/up-deleted.wav','Deleted Local','Artist',1.0,'',0,1,'sync-deleted'),"
+          "('up-live-dirty',?,'Local Uncommitted','Artist',1.0,?,1,0,'')",
+          {liveWavPath, existingArtUrl}));
+      CHECK(syncStore.exec(
+          "INSERT OR REPLACE INTO sync_entities(entity,key,revision,payload,author) VALUES"
+          "('tracks','up-deleted',20,?,?),"
+          "('tracks','up-missing-dirty',21,?,?),"
+          "('tracks','up-live-dirty',22,?,?)",
+          {QString::fromUtf8(QJsonDocument(QJsonObject{{"id", "up-deleted"}, {"title", "Remote Alive"}, {"audioHash", upAudioHash}, {"fileName", "remote.wav"}}).toJson(QJsonDocument::Compact)), libId,
+           QString::fromUtf8(QJsonDocument(QJsonObject{{"id", "up-missing-dirty"}, {"title", "Should Not Resurrect"}, {"audioHash", upAudioHash}, {"fileName", "remote.wav"}}).toJson(QJsonDocument::Compact)), libId,
+           QString::fromUtf8(QJsonDocument(QJsonObject{{"id", "up-live-dirty"}, {"title", "Old Synced Title"}, {"audioHash", upAudioHash}, {"artHash", upArtHash}, {"fileName", "live.wav"}}).toJson(QJsonDocument::Compact)), libId}));
+      CHECK(syncStore.exec("UPDATE sync_control SET applying=0 WHERE id=1"));
+      CHECK(syncStore.exec(
+          "INSERT OR REPLACE INTO sync_dirty(entity,key,generation) VALUES"
+          "('tracks','up-missing-dirty',1),('tracks','up-live-dirty',1)"));
+
+      const QList<QPair<QByteArray, QByteArray>> uploadHeaders{{"X-Offset", "0"}, {"X-Reset", "1"}, {"X-Complete", "1"}};
+      const QByteArray audioUpResp = sendTls("PUT", "/sync/v1/blobs/" + upAudioHash.toLatin1(), wave, uploadHeaders, credential);
+      CHECK(audioUpResp.startsWith("HTTP/1.1 200") && parseJsonBody(audioUpResp)["complete"].toBool());
+      const QByteArray artUpResp = sendTls("PUT", "/sync/v1/blobs/" + upArtHash.toLatin1(), upArtBytes, uploadHeaders, credential);
+      CHECK(artUpResp.startsWith("HTTP/1.1 200") && parseJsonBody(artUpResp)["complete"].toBool());
+
+      const auto delCheck = syncStore.rows("SELECT deleted,mergedInto,path FROM tracks WHERE id='up-deleted'").value(0).toMap();
+      CHECK(delCheck["deleted"].toInt() == 1 && delCheck["mergedInto"].toString() == "sync-deleted" && delCheck["path"].toString() == "/gone/up-deleted.wav");
+      CHECK(syncStore.rows("SELECT id FROM tracks WHERE id='up-missing-dirty'").isEmpty());
+      const auto liveCheck = syncStore.rows("SELECT title,art FROM tracks WHERE id='up-live-dirty'").value(0).toMap();
+      CHECK(liveCheck["title"].toString() == "Local Uncommitted");
+      CHECK(liveCheck["art"].toString() == existingArtUrl);
+
+      // shuffle blacklist merge unit rules: initial union, LWW additions/removals, case-insensitive artist dedupe
+      {
+        const auto firstUnion = SyncManager::mergeShuffleBlacklist(
+            {{"tracks", QStringList{"t1"}}, {"artists", QStringList{"Alpha"}}, {"updatedAt", 0}},
+            {{"tracks", QStringList{"t1", "t2"}}, {"artists", QStringList{"alpha", "Beta"}}, {"updatedAt", 0}});
+        CHECK(firstUnion["tracks"].toStringList() == QStringList({"t1", "t2"}));
+        CHECK(firstUnion["artists"].toStringList() == QStringList({"Alpha", "Beta"}));
+        CHECK(firstUnion["updatedAt"].toLongLong() == 0);
+
+        const auto newerRemoval = SyncManager::mergeShuffleBlacklist(
+            {{"tracks", QStringList{"t1", "t2"}}, {"artists", QStringList{"Alpha"}}, {"updatedAt", 100}},
+            {{"tracks", QStringList{"t2"}}, {"artists", QStringList{}}, {"updatedAt", 200}});
+        CHECK(newerRemoval["tracks"].toStringList() == QStringList({"t2"}));
+        CHECK(newerRemoval["artists"].toStringList().isEmpty());
+        CHECK(newerRemoval["updatedAt"].toLongLong() == 200);
+
+        const auto olderIgnored = SyncManager::mergeShuffleBlacklist(
+            {{"tracks", QStringList{"t2"}}, {"artists", QStringList{"Beta"}}, {"updatedAt", 300}},
+            {{"tracks", QStringList{"t1"}}, {"artists", QStringList{"Alpha"}}, {"updatedAt", 250}});
+        CHECK(olderIgnored["tracks"].toStringList() == QStringList({"t2"}));
+        CHECK(olderIgnored["artists"].toStringList() == QStringList({"Beta"}));
+        CHECK(olderIgnored["updatedAt"].toLongLong() == 300);
+      }
+
+      // /sync/v1/presets respects opt-in syncShuffleBlacklist, remaps aliased track ids, and handles LWW removals
+      {
+        syncStore.setSetting("excludedShuffleTracks", QStringList{"desk-orig"});
+        syncStore.setSetting("excludedShuffleArtists", QStringList{"Local Artist"});
+        syncStore.setSetting("shuffleBlacklistUpdatedAt", 1000);
+        CHECK(!sync.syncShuffleBlacklist());
+        int blacklistSignals = 0;
+        QObject::connect(&sync, &SyncManager::shuffleBlacklistChanged, &sync, [&] { ++blacklistSignals; });
+
+        const QByteArray offResp = sendTls(
+            "POST", "/sync/v1/presets",
+            QJsonDocument(QJsonObject{
+                {"eqPresets", QJsonArray{}},
+                {"shuffleBlacklist", QJsonObject{{"tracks", QJsonArray{"phone-x"}}, {"artists", QJsonArray{"Phone Artist"}}, {"updatedAt", 5000}}},
+            }).toJson(QJsonDocument::Compact),
+            {}, credential);
+        CHECK(offResp.startsWith("HTTP/1.1 200"));
+        const auto offBody = parseJsonBody(offResp);
+        CHECK(!offBody.contains("shuffleBlacklist"));
+        CHECK(syncStore.setting("excludedShuffleTracks").toStringList() == QStringList({"desk-orig"}));
+        CHECK(blacklistSignals == 0);
+
+        sync.setSyncShuffleBlacklist(true);
+        CHECK(sync.syncShuffleBlacklist());
+
+        // older phone or opted-out phone omitting shuffleBlacklist leaves desktop unchanged
+        const QByteArray noFieldResp = sendTls(
+            "POST", "/sync/v1/presets",
+            QJsonDocument(QJsonObject{{"eqPresets", QJsonArray{}}}).toJson(QJsonDocument::Compact),
+            {}, credential);
+        CHECK(noFieldResp.startsWith("HTTP/1.1 200"));
+        CHECK(!parseJsonBody(noFieldResp).contains("shuffleBlacklist"));
+        CHECK(syncStore.setting("excludedShuffleTracks").toStringList() == QStringList({"desk-orig"}));
+
+        // enabled on both sides: remap aliased phone track id to canonical desktop id and apply newer blacklist
+        CHECK(syncStore.exec(
+            "INSERT OR REPLACE INTO sync_aliases(peer,entity,remote,canonical) VALUES(?,'tracks','phone-alias-1','desk-canon-1')",
+            {peerId}));
+        const QByteArray onResp = sendTls(
+            "POST", "/sync/v1/presets",
+            QJsonDocument(QJsonObject{
+                {"eqPresets", QJsonArray{}},
+                {"shuffleBlacklist", QJsonObject{
+                    {"tracks", QJsonArray{"phone-alias-1", "desk-t2"}},
+                    {"artists", QJsonArray{"Remote Artist"}},
+                    {"updatedAt", 5000},
+                }},
+            }).toJson(QJsonDocument::Compact),
+            {}, credential);
+        CHECK(onResp.startsWith("HTTP/1.1 200"));
+        const auto onBl = parseJsonBody(onResp)["shuffleBlacklist"].toObject();
+        CHECK(onBl["updatedAt"].toVariant().toLongLong() == 5000);
+        CHECK(syncStore.setting("excludedShuffleTracks").toStringList() == QStringList({"desk-canon-1", "desk-t2"}));
+        CHECK(syncStore.setting("excludedShuffleArtists").toStringList() == QStringList({"Remote Artist"}));
+        CHECK(syncStore.setting("shuffleBlacklistUpdatedAt").toLongLong() == 5000);
+        CHECK(blacklistSignals == 1);
+
+        // stale phone payload does not overwrite newer desktop blacklist
+        const QByteArray staleResp = sendTls(
+            "POST", "/sync/v1/presets",
+            QJsonDocument(QJsonObject{
+                {"eqPresets", QJsonArray{}},
+                {"shuffleBlacklist", QJsonObject{
+                    {"tracks", QJsonArray{"old-track"}},
+                    {"artists", QJsonArray{"Old Artist"}},
+                    {"updatedAt", 4000},
+                }},
+            }).toJson(QJsonDocument::Compact),
+            {}, credential);
+        CHECK(staleResp.startsWith("HTTP/1.1 200"));
+        CHECK(parseJsonBody(staleResp)["shuffleBlacklist"].toObject()["updatedAt"].toVariant().toLongLong() == 5000);
+        CHECK(syncStore.setting("excludedShuffleTracks").toStringList() == QStringList({"desk-canon-1", "desk-t2"}));
+        CHECK(blacklistSignals == 1);
+
+        // newer empty list clears desktop blacklist without resurrecting old items
+        const QByteArray clearResp = sendTls(
+            "POST", "/sync/v1/presets",
+            QJsonDocument(QJsonObject{
+                {"eqPresets", QJsonArray{}},
+                {"shuffleBlacklist", QJsonObject{
+                    {"tracks", QJsonArray{}},
+                    {"artists", QJsonArray{}},
+                    {"updatedAt", 6000},
+                }},
+            }).toJson(QJsonDocument::Compact),
+            {}, credential);
+        CHECK(clearResp.startsWith("HTTP/1.1 200"));
+        CHECK(syncStore.setting("excludedShuffleTracks").toStringList().isEmpty());
+        CHECK(syncStore.setting("excludedShuffleArtists").toStringList().isEmpty());
+        CHECK(syncStore.setting("shuffleBlacklistUpdatedAt").toLongLong() == 6000);
+        CHECK(blacklistSignals == 2);
+      }
+
+      // findAdbExecutable discovers extracted platform-tools archives in user folders and saved custom paths
+      {
+        const QString fakeDownloads = dir.path() + "/fake-downloads";
+        const QString extractedDir = fakeDownloads + "/platform-tools-latest-windows/platform-tools";
+        CHECK(QDir().mkpath(extractedDir));
+#ifdef Q_OS_WIN
+        const QString fakeAdb = extractedDir + "/adb.exe";
+#else
+        const QString fakeAdb = extractedDir + "/adb";
+#endif
+        writeBytes(fakeAdb, "#!/bin/sh\nexit 0\n");
+#ifndef Q_OS_WIN
+        CHECK(QFile::setPermissions(fakeAdb, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+#endif
+        CHECK(SyncManager::findAdbExecutable({}, {fakeDownloads}) == QFileInfo(fakeAdb).absoluteFilePath());
+        CHECK(sync.setAdbPath(extractedDir));
+        CHECK(SyncManager::findAdbExecutable(syncStore.setting("adbPath").toString()) == QFileInfo(fakeAdb).absoluteFilePath());
+      }
+
+      sync.shutdown();
     }
   }
   puts("Desktop regression checks passed");

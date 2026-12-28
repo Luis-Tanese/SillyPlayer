@@ -44,11 +44,15 @@ class Graph(val context: Context) {
 
     suspend fun <T> withExclusiveDownloads(block: suspend () -> T): T =
         downloadMutex.withLock {
-            repeat(4) { downloadSlots.acquire() }
+            var acquired = 0
             try {
+                while (acquired < 4) {
+                    downloadSlots.acquire()
+                    acquired++
+                }
                 block()
             } finally {
-                repeat(4) { downloadSlots.release() }
+                repeat(acquired) { downloadSlots.release() }
             }
         }
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

@@ -121,8 +121,9 @@ quint64 ExtractionService::request(const QString &url, Completion complete, bool
   consumers.insert(token, {k, std::move(complete)});
   const auto inputUrl=QUrl(url);
   const auto parts=inputUrl.path().split('/',Qt::SkipEmptyParts);
+  const bool privateTrack = (parts.size() == 3 && parts[2].startsWith("s-"));
   if (QStringList{"soundcloud.com","www.soundcloud.com","m.soundcloud.com"}.contains(inputUrl.host().toLower()) &&
-      (parts.size()!=2 || parts.contains("sets"))) {
+      ((parts.size()!=2 && !privateTrack) || parts.contains("sets"))) {
     QTimer::singleShot(0,this,[this,token] { deliver(token,{},"Use an individual SoundCloud track link; profiles and collections are unsupported",false); });
     return token;
   }
@@ -154,17 +155,18 @@ quint64 ExtractionService::request(const QString &url, Completion complete, bool
             finish(k, details, {});
             return;
           }
-          // age-restricted, geo-limited, or edge-case videos fall back cleanly to yt-dlp
-          startYtDlp(k, identity, url, verifyFormats);
+          // age-restricted, geo-limited, or edge-case videos fall back cleanly to yt-dlp without retrying visionos again
+          startYtDlp(k, identity, url, verifyFormats, true);
         });
     if (auto op = pending.find(k); op != pending.end()) op->innerTubeToken = itToken;
     return token;
   }
   pending.insert(k, {nullptr, 0, {token}});
-  startYtDlp(k, identity, url, verifyFormats);
+  startYtDlp(k, identity, url, verifyFormats, verifyFormats && identity.startsWith("youtube:"));
   return token;
 }
-void ExtractionService::startYtDlp(const QString &k, const QString &identity, const QString &url, bool verifyFormats) {
+void ExtractionService::startYtDlp(const QString &k, const QString &identity, const QString &url,
+                                   bool verifyFormats, bool skipVisionOs) {
   auto op = pending.find(k);
   if (op == pending.end() || closing) return;
   auto p = new QProcess(this);
@@ -177,10 +179,10 @@ void ExtractionService::startYtDlp(const QString &k, const QString &identity, co
     }
   });
   connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-          [this, k, identity, p](int code, QProcess::ExitStatus) {
+          [this, k, identity, p](int code, QProcess::ExitStatus status) {
     auto doc = QJsonDocument::fromJson(p->readAllStandardOutput());
     QString error;
-    if (code || !doc.isObject()) {
+    if (status != QProcess::NormalExit || code != 0 || !doc.isObject()) {
       error = p->property("timedOut").toBool() ? "Video lookup timed out"
         : QString::fromUtf8(p->readAllStandardError()).trimmed().right(1500);
       if (error.isEmpty()) error = "Video lookup did not return usable information";
@@ -196,11 +198,11 @@ void ExtractionService::startYtDlp(const QString &k, const QString &identity, co
     finish(k, error.isEmpty() ? details : QVariantMap{}, error);
     p->deleteLater();
   });
-  auto args = Online::baseArgs();
-  if (identity.startsWith("youtube:"))
+  auto args = Online::baseArgs(10);
+  if (identity.startsWith("youtube:") && !skipVisionOs)
     args << "--extractor-args" << "youtube:player_client=visionos,default";
   if (verifyFormats) args << "--check-formats";
-  args << "--dump-single-json" << "--skip-download" << "-f" << "bestaudio/best" << url;
+  args << "--dump-single-json" << "--skip-download" << "-f" << "bestaudio/best" << "--" << url;
   p->start(Online::tool("yt-dlp"), args);
   deadline(p, 60000);
 }

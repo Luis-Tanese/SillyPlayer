@@ -66,25 +66,34 @@ class MainActivity : ComponentActivity() {
         }
     private val image =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) {
-                graph.library.grant(uri)
-                imageCallback?.invoke(uri.toString())
-            }
+            val callback = imageCallback
             imageCallback = null
+            if (uri != null) {
+                graph.task {
+                    graph.library.grant(uri)
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        callback?.invoke(uri.toString())
+                    }
+                }
+            }
         }
     private val backup =
         registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri
             ->
             if (uri != null) {
-                graph.library.grant(uri)
-                graph.backup.start(uri.toString(), false)
+                graph.task {
+                    graph.library.grant(uri)
+                    graph.backup.start(uri.toString(), false)
+                }
             }
         }
     private val restore =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
-                graph.library.grant(uri)
-                graph.backup.start(uri.toString(), true)
+                graph.task {
+                    graph.library.grant(uri)
+                    graph.backup.start(uri.toString(), true)
+                }
             }
         }
     private val exportM3u =
@@ -128,7 +137,7 @@ class MainActivity : ComponentActivity() {
         locateId = savedInstanceState?.getString("locateId") ?: ""
         exportCollectionId = savedInstanceState?.getString("exportCollectionId") ?: ""
         enableEdgeToEdge()
-        handle(intent)
+        if (savedInstanceState == null) handle(intent)
         val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
         val future = MediaController.Builder(this, token).buildAsync()
         controllerFuture = future

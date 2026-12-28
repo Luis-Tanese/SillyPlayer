@@ -48,6 +48,10 @@ internal data class PortableSettings(
     val fadeMs: Int = 300,
     val crossfadeMs: Int = 0,
     val smartShuffle: Boolean = false,
+    val excludedShuffleTracks: List<String> = emptyList(),
+    val excludedShuffleArtists: List<String> = emptyList(),
+    val shuffleBlacklistUpdatedAt: Long = 0L,
+    val syncShuffleBlacklist: Boolean = false,
     val duckAudio: Boolean = true,
     val allowPlaylistDuplicates: Boolean = false,
     val useUploaderAsArtist: Boolean = true,
@@ -55,8 +59,21 @@ internal data class PortableSettings(
     val pinnedPlaylists: List<String> = emptyList(),
     val pinnedArtists: List<String> = emptyList(),
 ) {
-    fun applyTo(prefs: Preferences): Preferences =
-        prefs.copy(
+    fun applyTo(prefs: Preferences): Preferences {
+        val mergedBlacklist =
+            mergeShuffleBlacklist(
+                ShuffleBlacklistSync(
+                    prefs.excludedShuffleTracks,
+                    prefs.excludedShuffleArtists,
+                    prefs.shuffleBlacklistUpdatedAt,
+                ),
+                ShuffleBlacklistSync(
+                    excludedShuffleTracks,
+                    excludedShuffleArtists,
+                    shuffleBlacklistUpdatedAt,
+                ),
+            )
+        return prefs.copy(
             palette = palette.ifBlank { prefs.palette },
             light = light,
             language = language.ifBlank { prefs.language },
@@ -75,6 +92,10 @@ internal data class PortableSettings(
             fadeMs = fadeMs.coerceIn(50, 5000),
             crossfadeMs = crossfadeMs.coerceIn(0, 8000),
             smartShuffle = smartShuffle,
+            excludedShuffleTracks = mergedBlacklist.tracks,
+            excludedShuffleArtists = mergedBlacklist.artists,
+            shuffleBlacklistUpdatedAt = mergedBlacklist.updatedAt,
+            syncShuffleBlacklist = syncShuffleBlacklist,
             duckAudio = duckAudio,
             allowPlaylistDuplicates = allowPlaylistDuplicates,
             useUploaderAsArtist = useUploaderAsArtist,
@@ -82,6 +103,7 @@ internal data class PortableSettings(
             pinnedPlaylists = pinnedPlaylists.distinct(),
             pinnedArtists = pinnedArtists.distinct(),
         )
+    }
 
     companion object {
         fun from(prefs: Preferences): PortableSettings =
@@ -102,6 +124,10 @@ internal data class PortableSettings(
                 fadeMs = prefs.fadeMs,
                 crossfadeMs = prefs.crossfadeMs,
                 smartShuffle = prefs.smartShuffle,
+                excludedShuffleTracks = prefs.excludedShuffleTracks,
+                excludedShuffleArtists = prefs.excludedShuffleArtists,
+                shuffleBlacklistUpdatedAt = prefs.shuffleBlacklistUpdatedAt,
+                syncShuffleBlacklist = prefs.syncShuffleBlacklist,
                 duckAudio = prefs.duckAudio,
                 allowPlaylistDuplicates = prefs.allowPlaylistDuplicates,
                 useUploaderAsArtist = prefs.useUploaderAsArtist,
@@ -119,6 +145,7 @@ internal data class RecoveryLibrary(
     val collections: List<Collection>,
     val members: List<Member>,
     val likes: List<Like>,
+    val lyrics: List<TrackLyrics> = emptyList(),
     val counters: List<Counter> = emptyList(),
     val plays: List<Play> = emptyList(),
     val jobs: List<DownloadJob> = emptyList(),
@@ -173,8 +200,8 @@ internal fun validateRecoveryLibrary(library: RecoveryLibrary) {
             it.volumePercent in 0f..300f && (it.hash.isEmpty() || HEX_64_REGEX.matches(it.hash))
     }) { "Invalid recovered song settings" }
     require(library.members.all { it.track in trackIds && it.collection in collectionIds } &&
-        library.likes.all { it.track in trackIds } && library.counters.all { it.track in trackIds } &&
-        library.plays.all { it.track in trackIds }) { "Broken recovery reference" }
+        library.likes.all { it.track in trackIds } && library.lyrics.all { it.track in trackIds } &&
+        library.counters.all { it.track in trackIds } && library.plays.all { it.track in trackIds }) { "Broken recovery reference" }
 }
 
 // keep edited metadata when verified audio repairs an unavailable row, across process restarts
@@ -197,6 +224,7 @@ class LibraryRecovery(private val g: Graph) {
     @Volatile private var statsDirty = false
     @Volatile private var lastStatsSaveAt = 0L
     private val gate = Mutex()
+    private val snapshotMutex = Mutex()
     private var cachedFolder = ""
     private var sqliteSlots = arrayOfNulls<DocumentFile>(2)
     private var legacyJsonSlots = arrayOfNulls<DocumentFile>(2)
@@ -256,6 +284,7 @@ class LibraryRecovery(private val g: Graph) {
                         "collections",
                         "members",
                         "likes",
+                        "track_lyrics",
                         "jobs",
                         "searches",
                         "restore_ids",
@@ -424,6 +453,33 @@ class LibraryRecovery(private val g: Graph) {
             db.rawQuery("SELECT track FROM likes", null).use { c ->
                 while (c.moveToNext()) likes += Like(c.getString(0))
             }
+            val lyrics = mutableListOf<TrackLyrics>()
+            val hasLyricsTable =
+                db.rawQuery(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='track_lyrics'",
+                    null,
+                ).use { it.moveToFirst() }
+            if (hasLyricsTable) {
+                db.rawQuery(
+                    "SELECT track,lyrics,isSynced,source,offsetMs,picked,suppressed,fetchedAt,updatedAt FROM track_lyrics",
+                    null,
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        lyrics +=
+                            TrackLyrics(
+                                track = c.getString(0),
+                                lyrics = c.getString(1) ?: "",
+                                isSynced = c.getInt(2) != 0,
+                                source = c.getString(3) ?: "",
+                                offsetMs = c.getInt(4),
+                                picked = c.getInt(5) != 0,
+                                suppressed = c.getInt(6) != 0,
+                                fetchedAt = c.getLong(7),
+                                updatedAt = c.getLong(8),
+                            )
+                    }
+                }
+            }
             val counters = mutableListOf<Counter>()
             db.rawQuery("SELECT device,track,milliseconds,plays,lastPlayed,component FROM counters", null).use { c ->
                 while (c.moveToNext()) {
@@ -438,9 +494,12 @@ class LibraryRecovery(private val g: Graph) {
             }
             val jobs = mutableListOf<DownloadJob>()
             runCatching {
+                val extraCols =
+                    if (db.version >= 3) ",album,year,trackNumber,overrideUrl"
+                    else ",'',0,0,''"
+                val activityCol = if (db.version >= 4) ",activityAt" else ",created"
                 db.rawQuery(
-                    "SELECT id,provider,sourceId,url,title,uploader,artist,art,kind,destination,state,bytes,total,progress,error,output,stage,created,refreshes," +
-                        (if (db.version >= 4) "activityAt" else "created") + " FROM jobs",
+                    "SELECT id,provider,sourceId,url,title,uploader,artist,art,kind,destination,state,bytes,total,progress,error,output,stage,created,refreshes$extraCols$activityCol FROM jobs",
                     null,
                 ).use { c ->
                     while (c.moveToNext()) {
@@ -469,7 +528,11 @@ class LibraryRecovery(private val g: Graph) {
                                 stage = c.getString(16),
                                 created = c.getLong(17),
                                 refreshes = c.getInt(18),
-                                activityAt = c.getLong(19),
+                                album = c.getString(19) ?: "",
+                                year = c.getInt(20),
+                                trackNumber = c.getInt(21),
+                                overrideUrl = c.getString(22) ?: "",
+                                activityAt = c.getLong(23),
                             )
                     }
                 }
@@ -503,6 +566,7 @@ class LibraryRecovery(private val g: Graph) {
                     collections = collections,
                     members = members.filter { it.track in trackIds && it.collection in collectionIds },
                     likes = likes.filter { it.track in trackIds },
+                    lyrics = lyrics.filter { it.track in trackIds },
                     counters = counters.filter { it.track in trackIds },
                     plays = plays.filter { it.track in trackIds },
                     jobs = jobs,
@@ -578,7 +642,8 @@ class LibraryRecovery(private val g: Graph) {
                                 val sqliteIdx = SQLITE_SLOT_NAMES.indexOfFirst { name == it || name.startsWith("$it.") }
                                 val jsonIdx = if (sqliteIdx < 0) LEGACY_JSON_SLOT_NAMES.indexOf(name) else -1
                                 if (sqliteIdx < 0 && jsonIdx < 0) continue
-                                val childUri = DocumentsContract.buildDocumentUriUsingTree(uri, c.getString(0))
+                                val docId = c.getString(0) ?: continue
+                                val childUri = DocumentsContract.buildDocumentUriUsingTree(uri, docId)
                                 val doc = DocumentFile.fromSingleUri(g.context, childUri) ?: continue
                                 if (sqliteIdx >= 0) sqliteSlots[sqliteIdx] = doc
                                 else legacyJsonSlots[jsonIdx] = doc
@@ -682,6 +747,7 @@ class LibraryRecovery(private val g: Graph) {
             for (collection in saved.collections) g.dao.putCollection(collection.copy(art = ""))
             for (member in saved.members) g.dao.putMember(member)
             for (like in saved.likes) g.dao.putLike(like)
+            for (lyric in saved.lyrics) g.dao.putLyrics(lyric)
             for (counter in saved.counters) g.dao.putCounter(counter)
             for (play in saved.plays) g.dao.putPlay(play)
             for (job in saved.jobs) g.dao.putJob(job)
@@ -713,8 +779,25 @@ class LibraryRecovery(private val g: Graph) {
             } else false
         if (!vacuumed) {
             if (stage.exists()) stage.delete()
-            g.db.withTransaction {
-                writable.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
+            // wal_checkpoint(TRUNCATE) must run outside a transaction or SQLite reports busy=1
+            snapshotMutex.withLock {
+                var busy = 1
+                var logFrames = 0
+                var checkpointed = -1
+                for (attempt in 0 until 3) {
+                    writable.query("PRAGMA wal_checkpoint(TRUNCATE)").use { c ->
+                        if (c.moveToFirst()) {
+                            busy = c.getInt(0)
+                            logFrames = c.getInt(1)
+                            checkpointed = c.getInt(2)
+                        }
+                    }
+                    if (busy == 0 && (logFrames < 0 || checkpointed == logFrames)) break
+                    if (attempt < 2) delay(100)
+                }
+                check(busy == 0 && (logFrames < 0 || checkpointed == logFrames)) {
+                    "Database checkpoint incomplete (busy=$busy)"
+                }
                 g.context.getDatabasePath("library.sqlite3").copyTo(stage, overwrite = true)
             }
         }
@@ -783,17 +866,30 @@ class LibraryRecovery(private val g: Graph) {
                 buildPortableSqliteSnapshot(stage, created, settingsJson)
                 val expectedHash = stage.inputStream().use { it.sha256() }
                 val targetIndex = if (newestSlot == 0) 1 else 0
+                val existingSlot = sqliteSlots[targetIndex]
+                val usedCachedSlot = existingSlot != null
                 val target =
-                    sqliteSlots[targetIndex]
+                    existingSlot
                         ?: root.createFile(PORTABLE_DB_MIME, SQLITE_SLOT_NAMES[targetIndex])
                             ?.also { sqliteSlots[targetIndex] = it }
                         ?: error("Cannot create library database file in audio folder")
-                g.output(target.uri.toString()).use { out ->
-                    stage.inputStream().use { it.copyTo(out, 256 * 1024) }
-                    out.flush()
-                }
-                require(g.input(target.uri.toString()).use { it.sha256() } == expectedHash) {
-                    "Cannot verify library database file in audio folder"
+                try {
+                    g.output(target.uri.toString()).use { out ->
+                        stage.inputStream().use { it.copyTo(out, 256 * 1024) }
+                        out.flush()
+                    }
+                    require(g.input(target.uri.toString()).use { it.sha256() } == expectedHash) {
+                        "Cannot verify library database file in audio folder"
+                    }
+                } catch (e: Exception) {
+                    if (usedCachedSlot) {
+                        // drop cached slot refs so externally deleted mirror files are recreated on next save
+                        cachedFolder = ""
+                        sqliteSlots = arrayOfNulls(2)
+                        legacyJsonSlots = arrayOfNulls(2)
+                        newestSlot = -1
+                    }
+                    throw e
                 }
                 newestSlot = targetIndex
                 newestCreated = created

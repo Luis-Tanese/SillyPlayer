@@ -11,6 +11,7 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.min
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.*
 import okhttp3.Cookie
@@ -351,8 +352,13 @@ object SpotifyFetcher {
             parsed = parseUrl(resolved)?.takeIf { it.kind != "short" } ?: error("Could not resolve Spotify short link")
         }
         if (parsed.kind != "playlist") return fetchEmbed(baseHttp, parsed.kind, parsed.id)
-        return runCatching { fetchPlaylistPathfinder(baseHttp, parsed.id) }
-            .getOrElse { fetchEmbed(baseHttp, "playlist", parsed.id) }
+        return try {
+            fetchPlaylistPathfinder(baseHttp, parsed.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            fetchEmbed(baseHttp, "playlist", parsed.id)
+        }
     }
 
     private fun fetchEmbed(http: OkHttpClient, kind: String, id: String): FetchedCollection {

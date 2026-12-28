@@ -1,7 +1,10 @@
 package dev.sillyplayer.online
 
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import okhttp3.Call
@@ -17,6 +20,15 @@ internal const val EXTRACTOR_USER_AGENT =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 internal class ExtractorTransport(private val http: OkHttpClient) : Downloader() {
+    // keep per-request fallback timeouts tight so one hung socket inside newpipe cannot eat the entire 90s lookup budget
+    private val extractorHttp =
+        http.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
+
     private class Session {
         val calls = ConcurrentHashMap.newKeySet<Call>()
         val cancelled = AtomicBoolean(false)
@@ -59,7 +71,7 @@ internal class ExtractorTransport(private val http: OkHttpClient) : Downloader()
             values.forEach { builder.addHeader(name, it) }
         }
         builder.method(request.httpMethod(), request.dataToSend()?.toRequestBody(null))
-        return withResponse(builder.build()) { response ->
+        return withResponse(builder.build(), extractorHttp) { response ->
             val data = response.body?.source()?.let {
                 it.request(16 * 1024 * 1024L + 1)
                 require(it.buffer.size <= 16 * 1024 * 1024L) { "Extractor response exceeded 16 MiB" }
@@ -71,13 +83,25 @@ internal class ExtractorTransport(private val http: OkHttpClient) : Downloader()
         }
     }
 
-    fun <T> withResponse(request: okhttp3.Request, read: (okhttp3.Response) -> T): T {
-        val call = http.newCall(request)
+    fun <T> withResponse(
+        request: okhttp3.Request,
+        client: OkHttpClient = http,
+        read: (okhttp3.Response) -> T,
+    ): T {
+        val call = client.newCall(request)
         val session = active.get()
         session?.calls?.add(call)
         if (session?.cancelled?.get() == true) call.cancel()
         try {
             return call.execute().use(read)
+        } catch (error: IOException) {
+            // drop stale pooled connections after a non-cancelled timeout so retries open a clean socket
+            if (session?.cancelled?.get() != true && !call.isCanceled() &&
+                (error is SocketTimeoutException || error is InterruptedIOException)
+            ) {
+                client.connectionPool.evictAll()
+            }
+            throw error
         } finally { session?.calls?.remove(call) }
     }
 }

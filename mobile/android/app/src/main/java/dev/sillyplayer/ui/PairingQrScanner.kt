@@ -48,8 +48,6 @@ import dev.sillyplayer.sync.validPairingQr
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 
 @Composable
 fun PairingQrScanner(onDismiss: () -> Unit, onScanned: (String) -> Unit) {
@@ -143,32 +141,6 @@ private fun LivePairingCamera(modifier: Modifier, onScanned: (String) -> Unit) {
     var torch by remember { mutableStateOf(false) }
     var zoomRatio by remember { mutableFloatStateOf(1f) }
     var maxZoom by remember { mutableFloatStateOf(1f) }
-
-    // lock center AF/AE once on startup and let continuous AF track steadily without 2s focus-hunting blur
-    LaunchedEffect(camera) {
-        val active = camera ?: return@LaunchedEffect
-        delay(250)
-        var first = true
-        while (isActive) {
-            if (previewView.width > 0 && previewView.height > 0) {
-                val center =
-                    previewView.meteringPointFactory.createPoint(
-                        previewView.width / 2f,
-                        previewView.height / 2f,
-                    )
-                val action =
-                    FocusMeteringAction.Builder(
-                            center,
-                            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
-                        )
-                        .setAutoCancelDuration(4, TimeUnit.SECONDS)
-                        .build()
-                runCatching { active.cameraControl.startFocusAndMetering(action) }
-            }
-            delay(if (first) 6500L else 8000L)
-            first = false
-        }
-    }
 
     DisposableEffect(owner, previewView, retry) {
         val main = ContextCompat.getMainExecutor(context)

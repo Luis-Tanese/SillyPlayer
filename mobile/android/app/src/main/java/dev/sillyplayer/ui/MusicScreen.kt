@@ -566,29 +566,35 @@ fun MusicScreen(
                 }
             }
             val canDragReorder = editing && query.isBlank() && (playlistSort == "Playlist Order" || playlistSort == "Playlist order") && playlistSortAsc && collectionId.isNotBlank() && collections.any { it.id == collectionId }
-            var liveOrder by remember(rows, canDragReorder) { mutableStateOf(rows) }
-            val displayedRows = if (canDragReorder) liveOrder else rows
             // fresh list state per sort key keeps the view at the top instead of following item 0 to the bottom
             val songListState = rememberSaveable(tab, collectionId, rowsState.first, saver = LazyListState.Saver) { LazyListState() }
+            // keep a single MutableState per reorderState so drag callbacks never mutate a stale closure
+            val liveOrderState = remember(songListState, scope, collectionId) { mutableStateOf(rows) }
+            val liveOrder = liveOrderState.value
+            val displayedRows = if (canDragReorder) liveOrder else rows
             val reorderState =
                 remember(songListState, scope, collectionId) {
                     DragReorderState(
                         listState = songListState,
                         scope = scope,
-                        canSwapTo = { idx -> idx in liveOrder.indices && liveOrder[idx].member != null },
+                        canSwapTo = { idx -> idx in liveOrderState.value.indices && liveOrderState.value[idx].member != null },
                         onMove = { from, to ->
-                            if (from in liveOrder.indices && to in liveOrder.indices && from != to) {
-                                liveOrder = liveOrder.toMutableList().apply { add(to, removeAt(from)) }
+                            val currentOrder = liveOrderState.value
+                            if (from in currentOrder.indices && to in currentOrder.indices && from != to) {
+                                liveOrderState.value = currentOrder.toMutableList().apply { add(to, removeAt(from)) }
                             }
                         },
                         onDragEnd = {
-                            val updatedMembers = liveOrder.mapNotNull { it.member }
+                            val updatedMembers = liveOrderState.value.mapNotNull { it.member }
                             if (updatedMembers.isNotEmpty()) {
                                 g.task { g.library.reorder(updatedMembers) }
                             }
                         },
                     )
                 }
+            LaunchedEffect(rows, canDragReorder, reorderState) {
+                if (reorderState.draggedKey == null) liveOrderState.value = rows
+            }
             val latestDisplayedRows by rememberUpdatedState(displayedRows)
             val latestSelectedList by rememberUpdatedState(selected)
             val latestSelecting by rememberUpdatedState(selecting)
@@ -943,6 +949,7 @@ fun MusicScreen(
                 "" to emptyList(), tab, albumType, tracks, membersByCollection, collections, likes, recent, artistSort, artistSortAsc, playlistsTabSort, playlistsTabSortAsc, pinnedPlaylists, pinnedArtists,
             ) {
                 value = withContext(Dispatchers.Default) {
+                val byId = if (tab == "Playlists" || (tab == "Albums" && albumType == "Custom")) tracks.associateBy { it.id } else emptyMap()
                 val computed: List<GroupRow> = when (tab) {
                     "Artists" -> {
                         val buckets = LinkedHashMap<String, Triple<String, Int, String>>()
@@ -977,7 +984,7 @@ fun MusicScreen(
                             collections
                                 .filter { it.kind == "custom" }
                                 .map { c ->
-                                    val memberTracks = (membersByCollection[c.id] ?: emptyList()).mapNotNull { trackById[it.track] }
+                                    val memberTracks = (membersByCollection[c.id] ?: emptyList()).mapNotNull { byId[it.track] }
                                     val cover = c.art.ifBlank { memberTracks.firstOrNull { it.art.isNotBlank() }?.art ?: "" }
                                     GroupRow(c.id, c.name, memberTracks.size, cover)
                                 }
@@ -1001,7 +1008,7 @@ fun MusicScreen(
                             collections
                                 .filter { it.kind == "playlist" }
                                 .mapIndexed { idx, c ->
-                                    val memberTracks = (membersByCollection[c.id] ?: emptyList()).mapNotNull { trackById[it.track] }
+                                    val memberTracks = (membersByCollection[c.id] ?: emptyList()).mapNotNull { byId[it.track] }
                                     val cover = c.art.ifBlank { memberTracks.firstOrNull { it.art.isNotBlank() }?.art ?: "" }
                                     val totalDur = memberTracks.sumOf { it.duration }
                                     val latest = memberTracks.maxOfOrNull { it.added } ?: 0L

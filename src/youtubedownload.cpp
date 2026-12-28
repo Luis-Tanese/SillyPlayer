@@ -15,6 +15,7 @@
 #include <QRegularExpression>
 #include <QTimer>
 #include <QUrl>
+#include <QUuid>
 #include <QtConcurrent>
 #include <taglib/attachedpictureframe.h>
 #include <taglib/fileref.h>
@@ -33,6 +34,11 @@
 namespace {
 constexpr qint64 kProbeBytes = 256 * 1024;
 constexpr qint64 kSliceBytes = 512 * 1024;
+constexpr qint64 kMaxCoverBytes = 8 * 1024 * 1024;
+constexpr qint64 kMaxAudioBytes = 2LL * 1024 * 1024 * 1024;
+constexpr qint64 kMaxProbeFallbackBytes = 64LL * 1024 * 1024;
+constexpr qsizetype kMaxFfmpegErrBytes = 16 * 1024;
+constexpr qint64 kFfmpegTimeoutMs = 120 * 1000;
 constexpr int kParallelWorkers = 6;
 constexpr int kMaxSliceRetries = 3;
 
@@ -99,12 +105,24 @@ bool writeTagsAndCover(const QString &path, const QVariantMap &meta, const QStri
 bool moveAudioToDestination(const QString &src, const QString &dst, QString *errOut) {
   const QString err = replaceAudioFile(src, dst);
   if (err.isEmpty()) return true;
-  // fall back to copy + remove across filesystems or mounted drives
-  QFile::remove(dst);
-  if (QFile::copy(src, dst)) {
-    QFile::remove(src);
-    return true;
+  // only fall back to cross-device copy when dst does not exist so EACCES/EEXIST never wipes an existing file
+  if (QFileInfo::exists(dst)) {
+    if (errOut) *errOut = err;
+    return false;
   }
+  const QFileInfo dstInfo(dst);
+  const QString tmpPath = dstInfo.dir().filePath(
+      "." + dstInfo.fileName() + ".part-" + QUuid::createUuid().toString(QUuid::WithoutBraces).left(8));
+  if (QFile::copy(src, tmpPath)) {
+    if (QFile::rename(tmpPath, dst)) {
+      QFile::remove(src);
+      return true;
+    }
+    QFile::remove(tmpPath);
+    if (errOut) *errOut = QStringLiteral("Destination file already exists or could not be moved into place");
+    return false;
+  }
+  QFile::remove(tmpPath);
   if (errOut) *errOut = err;
   return false;
 }
@@ -142,6 +160,10 @@ YouTubeDownload::~YouTubeDownload() {
   }
   abortNetwork();
   if (postWatcher && postWatcher->isRunning()) postWatcher->waitForFinished();
+  if (cleanupStageOnPostFinish) {
+    cleanupStageOnPostFinish = false;
+    QDir(stage).removeRecursively();
+  }
   if (outputFile.isOpen()) outputFile.close();
 }
 
@@ -183,6 +205,8 @@ void YouTubeDownload::requestExtraction(bool useCache) {
 }
 
 void YouTubeDownload::beginTransfer(const QVariantMap &details) {
+  ++transferGen;
+  completedSliceSet.clear();
   extractedDetails = details;
   QString audioUrl = details.value("url").toString();
   QString ext = details.value("ext").toString().toLower();
@@ -256,6 +280,10 @@ void YouTubeDownload::beginTransfer(const QVariantMap &details) {
   emit updated({{"state", "Active"}, {"progress", 0}, {"source", source}, {"title", job["title"]}, {"videoId", job["videoId"]}});
 
   if (totalBytes > 0) {
+    if (totalBytes > kMaxAudioBytes) {
+      failOrFallback("Audio file exceeds maximum supported size", false);
+      return;
+    }
     if (!outputFile.resize(totalBytes)) {
       failOrFallback("Cannot allocate download file: " + outputFile.errorString(), false);
       return;
@@ -280,15 +308,20 @@ void YouTubeDownload::startCoverFetch(const QStringList &candidates, int attempt
   QNetworkRequest req(url);
   req.setTransferTimeout(3000);
   req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+  const quint64 gen = transferGen;
   auto *reply = net->get(req);
   coverReply = reply;
-  connect(reply, &QNetworkReply::finished, this, [this, reply, candidates, attempt] {
+  connect(reply, &QNetworkReply::readyRead, reply, [reply] {
+    if (reply->bytesAvailable() > kMaxCoverBytes) reply->abort();
+  });
+  connect(reply, &QNetworkReply::finished, this, [this, reply, candidates, attempt, gen] {
     if (coverReply == reply) coverReply = nullptr;
-    const bool ok = !done && reply->error() == QNetworkReply::NoError;
+    const bool stale = (done || gen != transferGen);
+    const bool ok = !stale && reply->error() == QNetworkReply::NoError;
     const QByteArray raw = ok ? reply->readAll() : QByteArray();
     reply->deleteLater();
-    if (done) return;
-    if (!ok || raw.isEmpty() || raw.size() > 8 * 1024 * 1024) {
+    if (stale) return;
+    if (!ok || raw.isEmpty() || raw.size() > kMaxCoverBytes) {
       startCoverFetch(candidates, attempt + 1);
       return;
     }
@@ -329,16 +362,24 @@ void YouTubeDownload::runProbe() {
   req.setRawHeader("Range", "bytes=0-" + QByteArray::number(kProbeBytes - 1));
   req.setTransferTimeout(12000);
   req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+  const quint64 gen = transferGen;
   auto *reply = net->get(req);
   activeReplies.insert(reply);
-  connect(reply, &QNetworkReply::finished, this, [this, reply] {
+  connect(reply, &QNetworkReply::readyRead, this, [this, reply, gen] {
+    if (done || gen != transferGen) return;
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const qint64 cap = (status == 206) ? kProbeBytes : kMaxProbeFallbackBytes;
+    if (reply->bytesAvailable() > cap) reply->abort();
+  });
+  connect(reply, &QNetworkReply::finished, this, [this, reply, gen] {
     activeReplies.remove(reply);
+    const bool stale = (done || gen != transferGen);
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const auto err = reply->error();
     const QByteArray cr = reply->rawHeader("Content-Range");
-    const QByteArray data = (err == QNetworkReply::NoError) ? reply->readAll() : QByteArray();
+    const QByteArray data = (!stale && err == QNetworkReply::NoError) ? reply->readAll() : QByteArray();
     reply->deleteLater();
-    if (done) return;
+    if (stale) return;
     if (status == 403 || status == 410) {
       handleTransferAuthError(status);
       return;
@@ -365,10 +406,15 @@ void YouTubeDownload::runProbe() {
       failOrFallback("Invalid range response", true);
       return;
     }
-    const qint64 probeEnd = m.captured(1).toLongLong();
-    const qint64 total = m.captured(2).toLongLong();
-    if (probeEnd + 1 != data.size() || total <= 0) {
+    bool okEnd = false, okTotal = false;
+    const qint64 probeEnd = m.captured(1).toLongLong(&okEnd);
+    const qint64 total = m.captured(2).toLongLong(&okTotal);
+    if (!okEnd || !okTotal || probeEnd + 1 != data.size() || total <= 0 || probeEnd >= total) {
       failOrFallback("Truncated audio probe", true);
+      return;
+    }
+    if (total > kMaxAudioBytes) {
+      failOrFallback("Audio file exceeds maximum supported size", false);
       return;
     }
     totalBytes = total;
@@ -389,7 +435,7 @@ void YouTubeDownload::runProbe() {
 void YouTubeDownload::startParallelSlices(qint64 startOffset, qint64 totalLength) {
   slices.clear();
   nextSlice = 0;
-  completedSlices = 0;
+  completedSliceSet.clear();
   for (qint64 cursor = startOffset; cursor < totalLength; cursor += kSliceBytes) {
     const qint64 end = qMin(totalLength - 1, cursor + kSliceBytes - 1);
     slices.append(Slice{cursor, end, 0});
@@ -409,7 +455,10 @@ void YouTubeDownload::pumpSlices() {
 }
 
 void YouTubeDownload::launchSlice(int sliceIdx) {
+  if (done || sliceIdx < 0 || sliceIdx >= slices.size()) return;
   const auto &sl = slices[sliceIdx];
+  const quint64 gen = transferGen;
+  const qint64 expected = sl.end - sl.start + 1;
   QNetworkRequest req{QUrl(streamUrl)};
   req.setRawHeader("User-Agent", userAgent.toUtf8());
   req.setRawHeader("Accept-Encoding", "identity");
@@ -419,12 +468,23 @@ void YouTubeDownload::launchSlice(int sliceIdx) {
   auto *reply = net->get(req);
   activeReplies.insert(reply);
   auto chunkBuf = std::make_shared<QByteArray>();
-  chunkBuf->reserve(int(sl.end - sl.start + 1));
+  chunkBuf->reserve(int(expected));
 
-  connect(reply, &QNetworkReply::readyRead, this, [this, reply, chunkBuf] {
-    if (done) return;
+  connect(reply, &QNetworkReply::readyRead, this, [this, reply, sliceIdx, chunkBuf, expected, gen] {
+    if (done || gen != transferGen || sliceIdx < 0 || sliceIdx >= slices.size()) return;
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (status != 0 && status != 206) {
+      reply->abort();
+      return;
+    }
     const QByteArray bytes = reply->readAll();
     if (bytes.isEmpty()) return;
+    if (chunkBuf->size() + bytes.size() > expected) {
+      receivedBytes = qMax<qint64>(0, receivedBytes - chunkBuf->size());
+      chunkBuf->clear();
+      reply->abort();
+      return;
+    }
     chunkBuf->append(bytes);
     receivedBytes += bytes.size();
     if (totalBytes > 0 && progressClock.elapsed() >= 100) {
@@ -434,27 +494,52 @@ void YouTubeDownload::launchSlice(int sliceIdx) {
     }
   });
 
-  connect(reply, &QNetworkReply::finished, this, [this, reply, sliceIdx, chunkBuf] {
+  connect(reply, &QNetworkReply::finished, this, [this, reply, sliceIdx, chunkBuf, expected, gen] {
     activeReplies.remove(reply);
+    const bool stale = (done || gen != transferGen || sliceIdx < 0 || sliceIdx >= slices.size());
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const auto err = reply->error();
-    const QByteArray tail = (err == QNetworkReply::NoError) ? reply->readAll() : QByteArray();
-    if (!tail.isEmpty()) {
-      chunkBuf->append(tail);
-      receivedBytes += tail.size();
-    }
+    const QByteArray cr = reply->rawHeader("Content-Range");
+    const QByteArray tail = (!stale && err == QNetworkReply::NoError && status == 206) ? reply->readAll() : QByteArray();
     reply->deleteLater();
-    if (done) return;
+    if (stale) return;
 
     auto &sl = slices[sliceIdx];
-    const qint64 expected = sl.end - sl.start + 1;
-    if (err == QNetworkReply::NoError && status == 206 && chunkBuf->size() == expected) {
+    bool sizeOverflow = false;
+    if (!tail.isEmpty()) {
+      if (chunkBuf->size() + tail.size() > expected) {
+        sizeOverflow = true;
+      } else {
+        chunkBuf->append(tail);
+        receivedBytes += tail.size();
+      }
+    }
+
+    bool rangeValid = false;
+    if (status == 206) {
+      static const QRegularExpression crRx("^bytes ([0-9]+)-([0-9]+)/([0-9]+)$");
+      const auto m = crRx.match(QString::fromLatin1(cr));
+      if (m.hasMatch()) {
+        bool okS = false, okE = false, okT = false;
+        const qint64 rStart = m.captured(1).toLongLong(&okS);
+        const qint64 rEnd = m.captured(2).toLongLong(&okE);
+        const qint64 rTotal = m.captured(3).toLongLong(&okT);
+        rangeValid = okS && okE && okT && rStart == sl.start && rEnd == sl.end &&
+                     (totalBytes <= 0 || rTotal == totalBytes) && rEnd < rTotal;
+      }
+    }
+
+    if (err == QNetworkReply::NoError && status == 206 && rangeValid && !sizeOverflow && chunkBuf->size() == expected) {
+      if (completedSliceSet.contains(sliceIdx)) {
+        pumpSlices();
+        return;
+      }
       if (!outputFile.seek(sl.start) || outputFile.write(*chunkBuf) != expected) {
         failOrFallback("Cannot write downloaded audio: " + outputFile.errorString(), false);
         return;
       }
-      ++completedSlices;
-      if (completedSlices >= slices.size()) {
+      completedSliceSet.insert(sliceIdx);
+      if (completedSliceSet.size() >= slices.size()) {
         slicesDone = true;
         emit updated({{"state", "Active"}, {"progress", 100}});
         checkTransferComplete();
@@ -472,8 +557,9 @@ void YouTubeDownload::launchSlice(int sliceIdx) {
     }
     if (sl.retries < kMaxSliceRetries) {
       ++sl.retries;
-      QTimer::singleShot(250 * sl.retries, this, [this, sliceIdx] {
-        if (!done) launchSlice(sliceIdx);
+      QTimer::singleShot(250 * sl.retries, this, [this, sliceIdx, gen] {
+        if (!done && gen == transferGen && sliceIdx >= 0 && sliceIdx < slices.size())
+          launchSlice(sliceIdx);
       });
       return;
     }
@@ -482,6 +568,7 @@ void YouTubeDownload::launchSlice(int sliceIdx) {
 }
 
 void YouTubeDownload::handleTransferAuthError(int statusCode) {
+  ++transferGen;
   abortNetwork();
   if (outputFile.isOpen()) outputFile.close();
   if (!refreshedOnce) {
@@ -530,7 +617,13 @@ void YouTubeDownload::runPostProcess() {
     const auto res = postWatcher->result();
     postWatcher->deleteLater();
     postWatcher = nullptr;
-    if (done) return;
+    if (done) {
+      if (cleanupStageOnPostFinish) {
+        cleanupStageOnPostFinish = false;
+        QDir(stage).removeRecursively();
+      }
+      return;
+    }
     if (res.value("ok").toBool()) {
       done = true;
       QDir(stage).removeRecursively();
@@ -570,25 +663,53 @@ void YouTubeDownload::runPostProcess() {
             return {{"ok", false}, {"error", "ffmpeg unavailable"}, {"fallback", true}};
           QProcess proc;
           configureToolProcess(&proc, true);
+          // send stdout to null device and drain stderr continuously so ffmpeg can never block on a full pipe
+          proc.setStandardOutputFile(QProcess::nullDevice());
           proc.start(ffmpegPath, ffArgs);
           if (!proc.waitForStarted(5000))
             return {{"ok", false}, {"error", "Cannot start ffmpeg"}, {"fallback", true}};
+          proc.closeReadChannel(QProcess::StandardOutput);
+          QByteArray errTail;
+          auto drainErr = [&] {
+            const QByteArray chunk = proc.readAllStandardError();
+            if (chunk.isEmpty()) return;
+            errTail.append(chunk);
+            if (errTail.size() > kMaxFfmpegErrBytes)
+              errTail = errTail.right(kMaxFfmpegErrBytes);
+          };
+          QElapsedTimer ffClock;
+          ffClock.start();
           while (!proc.waitForFinished(150)) {
+            drainErr();
             if (cancelled->load()) {
               terminateGroup(&proc, true);
               proc.waitForFinished(1000);
+              drainErr();
               return {{"ok", false}, {"error", "Cancelled"}, {"fallback", false}};
             }
+            if (ffClock.elapsed() >= kFfmpegTimeoutMs) {
+              terminateGroup(&proc, true);
+              proc.waitForFinished(1000);
+              drainErr();
+              return {{"ok", false}, {"error", "Audio packaging timed out"}, {"fallback", true}};
+            }
           }
-          if (proc.exitCode() != 0 || !QFileInfo(stagedOut).isFile() || QFileInfo(stagedOut).size() <= 0) {
-            const QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+          drainErr();
+          if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0 ||
+              !QFileInfo(stagedOut).isFile() || QFileInfo(stagedOut).size() <= 0) {
+            const QString err = QString::fromUtf8(errTail).trimmed();
             return {{"ok", false}, {"error", err.isEmpty() ? "Audio packaging failed" : err}, {"fallback", true}};
           }
         }
 
         if (cancelled->load()) return {{"ok", false}, {"error", "Cancelled"}, {"fallback", false}};
 
-        writeTagsAndCover(stagedOut, meta, comment, cover);
+        const bool tagged = writeTagsAndCover(stagedOut, meta, comment, cover);
+        if (!tagged) {
+          qWarning("YouTubeDownload: failed to write tags/cover for %s", qPrintable(stagedOut));
+        }
+
+        if (cancelled->load()) return {{"ok", false}, {"error", "Cancelled"}, {"fallback", false}};
 
         QString destName = YouTubeDownload::safeFilename(fileTitle, videoId, jobId, finalExt);
         QString destPath = destDir + "/" + destName;
@@ -604,7 +725,9 @@ void YouTubeDownload::runPostProcess() {
         if (!QFileInfo(destPath).isFile() || QFileInfo(destPath).size() <= 0)
           return {{"ok", false}, {"error", "Download did not produce a verified output file"}, {"fallback", false}};
 
-        return {{"ok", true}, {"path", destPath}};
+        QVariantMap okRes{{"ok", true}, {"path", destPath}};
+        if (!tagged) okRes["tagWarning"] = QStringLiteral("Metadata or cover art could not be written");
+        return okRes;
       }));
 }
 
@@ -627,6 +750,7 @@ void YouTubeDownload::abortNetwork() {
 void YouTubeDownload::failOrFallback(const QString &reason, bool allowFallback) {
   if (done) return;
   done = true;
+  ++transferGen;
   cancelFlag->store(true);
   abortNetwork();
   if (outputFile.isOpen()) outputFile.close();
@@ -640,6 +764,7 @@ void YouTubeDownload::failOrFallback(const QString &reason, bool allowFallback) 
 void YouTubeDownload::stop(const QString &state) {
   if (done) return;
   done = true;
+  ++transferGen;
   cancelFlag->store(true);
   if (extractionToken && extraction) {
     extraction->cancel(extractionToken);
@@ -647,6 +772,12 @@ void YouTubeDownload::stop(const QString &state) {
   }
   abortNetwork();
   if (outputFile.isOpen()) outputFile.close();
-  if (state == "Cancelled") QDir(stage).removeRecursively();
+  if (state == "Cancelled") {
+    // defer stage cleanup when post-process is still running so ffmpeg never loses its folder mid-write
+    if (postWatcher && postWatcher->isRunning())
+      cleanupStageOnPostFinish = true;
+    else
+      QDir(stage).removeRecursively();
+  }
   emit finished(state, {}, {});
 }

@@ -26,7 +26,7 @@ internal fun extractYouTubeVideoIdFromUrl(input: String): String {
         val seg = uri.path.orEmpty().removePrefix("/").substringBefore('/')
         return if (YT_ID_RE.matches(seg)) seg else ""
     }
-    if ("youtube.com" in host) {
+    if (host == "youtube.com" || host.endsWith(".youtube.com")) {
         val query = uri.rawQuery.orEmpty()
         for (part in query.split('&')) {
             val eq = part.indexOf('=')
@@ -76,7 +76,7 @@ internal fun extractSourceMetadata(tagValues: List<String>, fileName: String): E
         }
         if (candidateUrl.isEmpty()) continue
         val host = runCatching { URI(candidateUrl).host?.lowercase().orEmpty() }.getOrDefault("")
-        if (host == "youtu.be" || host.endsWith("youtube.com")) {
+        if (host == "youtu.be" || host == "youtube.com" || host.endsWith(".youtube.com")) {
             val vid = extractYouTubeVideoIdFromUrl(candidateUrl)
             if (vid.isNotEmpty()) {
                 sourceUrl = "https://www.youtube.com/watch?v=$vid"

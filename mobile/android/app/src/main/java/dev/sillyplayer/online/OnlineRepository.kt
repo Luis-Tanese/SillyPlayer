@@ -81,10 +81,13 @@ internal fun normalizeYoutubeCollectionUrl(raw: String): String {
     }
 }
 
-internal fun selectAudio(streams: List<AudioStream>): AudioStream =
+internal fun selectAudioOrNull(streams: List<AudioStream>): AudioStream? =
     streams.filter { it.isUrl && it.content.isNotBlank() }
         .maxWithOrNull(compareBy<AudioStream> { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
             .thenBy { it.averageBitrate })
+
+internal fun selectAudio(streams: List<AudioStream>): AudioStream =
+    selectAudioOrNull(streams)
         ?: error("No accessible audio stream is available; the content may require authentication")
 
 data class SearchState(
@@ -141,17 +144,32 @@ class OnlineRepository(private val g: Graph) {
     private val transport = ExtractorTransport(http)
     internal val innerTube = YouTubeInnerTube(http)
     private val catalogue = Mutex()
+    private val jobDurations = java.util.concurrent.ConcurrentHashMap<String, Double>()
+
+    fun jobDuration(id: String): Double = jobDurations[id] ?: 0.0
+    fun clearJobDuration(id: String) { jobDurations.remove(id) }
 
     @Volatile private var newPipeReady = false
 
     init {
         g.task {
-            for (job in g.dao.jobs()) if (
-                job.state in listOf("Active", "Resolving", "Post-processing")
-            )
-                g.dao.putJob(
-                    job.copy(state = "Interrupted", error = "Interrupted; retry to continue")
-                )
+            val wm = WorkManager.getInstance(g.context)
+            for (job in g.dao.jobs()) {
+                if (job.state in listOf("Active", "Resolving", "Post-processing")) {
+                    g.dao.putJob(
+                        job.copy(state = "Interrupted", error = "Interrupted; retry to continue")
+                    )
+                } else if (job.state == "Queued") {
+                    // recover orphaned queued rows when WorkManager has no live work for them
+                    val active = withContext(Dispatchers.IO) {
+                        runCatching {
+                            wm.getWorkInfosForUniqueWork("download:" + job.id).get()
+                                .any { !it.state.isFinished }
+                        }.getOrDefault(false)
+                    }
+                    if (!active) schedule(job.id)
+                }
+            }
         }
     }
 
@@ -324,11 +342,25 @@ class OnlineRepository(private val g: Graph) {
                 )
             }
             if (source.provider == "youtube" && !video && !skipInnerTube) {
-                // try direct visionos innertube first so playback and downloads resolve in ~0.3s without js challenges
+                // try direct innertube first (visionos, ios_producer, hls, ipv4) so playback and downloads resolve fast without js
                 innerTube.extractAudio(source, transport)?.let { return@lookup it }
             }
             val extractor = service(source.provider).getStreamExtractor(source.url)
-            extractor.fetchPage()
+            try {
+                extractor.fetchPage()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // newpipe v0.27.1 only queries visionos for youtube, which returns UNPLAYABLE on made-for-kids videos
+                if (source.provider == "youtube") {
+                    if (video) {
+                        innerTube.extractVideoHls(source, transport)?.let { return@lookup it }
+                    } else if (skipInnerTube) {
+                        innerTube.extractAudio(source, transport, skipVisionOs = true)?.let { return@lookup it }
+                    }
+                }
+                throw e
+            }
             require(
                 extractor.streamType !in
                     listOf(StreamType.LIVE_STREAM, StreamType.AUDIO_LIVE_STREAM)
@@ -362,29 +394,154 @@ class OnlineRepository(private val g: Graph) {
                         .maxByOrNull {
                             it.resolution.takeWhile { c -> c.isDigit() }.toIntOrNull() ?: 0
                         }
-                        ?: error(
-                            "No accessible combined MP4 video stream is available. Audio may still be available."
-                        )
-                return@lookup Stream(
-                    actual,
-                    selected.content,
-                    "video/mp4",
-                    "mp4",
-                    headers = mapOf("User-Agent" to "Mozilla/5.0"),
-                    expires = streamExpiry(selected.content),
+                if (selected != null) {
+                    return@lookup Stream(
+                        actual,
+                        selected.content,
+                        "video/mp4",
+                        "mp4",
+                        headers = mapOf("User-Agent" to "Mozilla/5.0"),
+                        expires = streamExpiry(selected.content),
+                    )
+                }
+                innerTube.extractVideoHls(actual, transport)?.let { return@lookup it }
+                error(
+                    "No accessible combined MP4 video stream is available. Audio may still be available."
                 )
             }
-            val audio = selectAudio(extractor.audioStreams)
-            Stream(
-                actual,
-                audio.content,
-                audio.format?.mimeType ?: "",
-                (audio.format?.suffix ?: "m4a").replace("webma", "webm"),
-                audio.averageBitrate,
-                mapOf("User-Agent" to EXTRACTOR_USER_AGENT),
-                streamExpiry(audio.content),
-                delivery = audio.deliveryMethod.name,
-            )
+            fun userAgentForYouTubeStream(url: String, isHls: Boolean): String =
+                when {
+                    url.contains("c=IOS_PRODUCER") -> IOS_PRODUCER_USER_AGENT
+                    isHls || url.contains("c=VISIONOS") || url.contains("manifest.googlevideo.com") -> VISIONOS_USER_AGENT
+                    url.contains("c=IOS") -> IOS_USER_AGENT
+                    else -> EXTRACTOR_USER_AGENT
+                }
+            fun probePlayableUrl(url: String, userAgent: String): Boolean {
+                val family = extractSignedIpFamily(url)
+                val probeClient =
+                    http.newBuilder()
+                        .connectTimeout(4, TimeUnit.SECONDS)
+                        .readTimeout(4, TimeUnit.SECONDS)
+                        .writeTimeout(4, TimeUnit.SECONDS)
+                        .callTimeout(5, TimeUnit.SECONDS)
+                        .retryOnConnectionFailure(true)
+                        .apply { if (family != 0) dns(GoogleVideoFamilyDns { family }) }
+                        .build()
+                val headReq =
+                    okhttp3.Request.Builder()
+                        .url(url)
+                        .head()
+                        .header("User-Agent", userAgent)
+                        .header("Accept-Encoding", "identity")
+                        .build()
+                val headCode =
+                    runCatching { transport.withResponse(headReq, probeClient) { it.code } }.getOrNull()
+                if (headCode != null && headCode in 200..299) return true
+                if (headCode == 405 || headCode == 501) {
+                    val rangeReq =
+                        headReq.newBuilder().get().header("Range", "bytes=0-1023").build()
+                    val rangeCode =
+                        runCatching { transport.withResponse(rangeReq, probeClient) { it.code } }.getOrNull()
+                    return rangeCode != null && rangeCode in 200..299
+                }
+                return false
+            }
+
+            val orderedAudio =
+                extractor.audioStreams
+                    .filter { it.isUrl && it.content.isNotBlank() }
+                    .distinctBy { it.content }
+                    .sortedWith(
+                        compareByDescending<AudioStream> { it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP }
+                            .thenByDescending { it.averageBitrate }
+                    )
+            // verify youtube fallback candidates before handing them to exoplayer so 403 streams get skipped cleanly
+            var verifiedHlsUrl: String? = null
+            val audio =
+                if (source.provider == "youtube") {
+                    orderedAudio.firstOrNull { candidate ->
+                        val isHls = candidate.deliveryMethod == DeliveryMethod.HLS
+                        val ua = userAgentForYouTubeStream(candidate.content, isHls)
+                        if (isHls) {
+                            verifiedHlsUrl = innerTube.resolvePlayableHls(candidate.content, ua, transport, 5_000L)
+                            verifiedHlsUrl != null
+                        } else {
+                            probePlayableUrl(candidate.content, ua)
+                        }
+                    }
+                } else {
+                    orderedAudio.firstOrNull()
+                }
+            if (audio != null) {
+                val isHls = audio.deliveryMethod == DeliveryMethod.HLS
+                val ua = if (source.provider == "youtube") userAgentForYouTubeStream(audio.content, isHls) else EXTRACTOR_USER_AGENT
+                return@lookup Stream(
+                    actual,
+                    if (isHls) (verifiedHlsUrl ?: audio.content) else audio.content,
+                    audio.format?.mimeType?.takeIf { it.isNotBlank() }
+                        ?: if (isHls) "application/x-mpegURL" else "",
+                    (audio.format?.suffix ?: "m4a").replace("webma", "webm"),
+                    audio.averageBitrate,
+                    mapOf("User-Agent" to ua),
+                    streamExpiry(audio.content),
+                    delivery = audio.deliveryMethod.name,
+                )
+            }
+            // fall back to verified audio-only hls playlist or combined progressive stream when standalone audio streams fail
+            val hls = runCatching { extractor.hlsUrl.orEmpty() }.getOrDefault("")
+            if (hls.startsWith("https://") || hls.startsWith("http://")) {
+                val usableHls =
+                    if (source.provider == "youtube") innerTube.resolvePlayableHls(hls, VISIONOS_USER_AGENT, transport, 5_000L)
+                    else hls
+                if (usableHls != null) {
+                    return@lookup Stream(
+                        actual,
+                        usableHls,
+                        "application/x-mpegURL",
+                        "m4a",
+                        0,
+                        mapOf("User-Agent" to VISIONOS_USER_AGENT),
+                        streamExpiry(usableHls),
+                        delivery = "HLS",
+                    )
+                }
+            }
+            val combinedCandidates =
+                extractor.videoStreams
+                    .filter {
+                        it.isUrl &&
+                            !it.isVideoOnly &&
+                            it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP &&
+                            it.content.isNotBlank()
+                    }
+                    .distinctBy { it.content }
+                    .sortedByDescending { it.resolution.takeWhile { c -> c.isDigit() }.toIntOrNull() ?: 0 }
+            val combined =
+                if (source.provider == "youtube") {
+                    combinedCandidates.firstOrNull {
+                        probePlayableUrl(it.content, userAgentForYouTubeStream(it.content, false))
+                    }
+                } else {
+                    combinedCandidates.firstOrNull()
+                }
+            if (combined != null) {
+                val ua = if (source.provider == "youtube") userAgentForYouTubeStream(combined.content, false) else EXTRACTOR_USER_AGENT
+                return@lookup Stream(
+                    actual,
+                    combined.content,
+                    combined.format?.mimeType?.takeIf { it.isNotBlank() } ?: "video/mp4",
+                    combined.format?.suffix?.takeIf { it.isNotBlank() } ?: "mp4",
+                    0,
+                    mapOf("User-Agent" to ua),
+                    streamExpiry(combined.content),
+                    delivery = combined.deliveryMethod.name,
+                )
+            }
+            // when a playback retry skipped innertube and newpipe yielded nothing usable, still try ios_producer before giving up
+            if (source.provider == "youtube" && skipInnerTube) {
+                innerTube.extractAudio(actual, transport, skipVisionOs = true)?.let { return@lookup it }
+            }
+            error("No accessible audio stream is available; the content may require authentication")
         }
 
     private fun streamExpiry(url: String): Long {
@@ -445,7 +602,12 @@ class OnlineRepository(private val g: Graph) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    g.errorLog.record("stream lookup", e)
+                    val diag =
+                        if (source.provider == "youtube")
+                            innerTube.lastDiagnostic.filter { it.isLetterOrDigit() || it in "=_,-" }.take(48)
+                        else ""
+                    val tag = if (diag.isNotEmpty()) "stream lookup [$diag]" else "stream lookup"
+                    g.errorLog.record(tag, e)
                     g.message.value = e.message ?: "Could not load audio"
                 } finally {
                     if (isActive) resolving.value = false
@@ -633,13 +795,17 @@ class OnlineRepository(private val g: Graph) {
         for (prov in listOf("youtube", "soundcloud")) {
             val svc = service(prov)
             val items =
-                runCatching {
+                try {
                     transport.lookup {
                         val extractor = svc.getSearchExtractor(query, emptyList(), "")
                         extractor.fetchPage()
                         extractor.initialPage.items.filterIsInstance<StreamInfoItem>().take(10)
                     }
-                }.getOrDefault(emptyList())
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
             val cands =
                 items.filter { it.streamType !in listOf(StreamType.LIVE_STREAM, StreamType.AUDIO_LIVE_STREAM) }
                     .map { item ->
@@ -659,11 +825,15 @@ class OnlineRepository(private val g: Graph) {
         error("No accurate audio match found on YouTube or SoundCloud")
     }
 
+    private fun isOutputReadable(output: String): Boolean =
+        output.isNotBlank() && runCatching { g.input(output).use { f -> f.read() } }.isSuccess
+
     suspend fun enqueue(
         source: Source,
         kind: String = "Original",
         again: Boolean = false,
         scheduleNow: Boolean = true,
+        verifiedReadableOutputs: Set<String>? = null,
     ): String {
         require(kind in listOf("Original", "MP3")) { "Only audio downloads are supported" }
         require(source.provider != "direct" || kind == "Original") {
@@ -678,10 +848,18 @@ class OnlineRepository(private val g: Graph) {
                     it.kind == kind &&
                     it.state !in listOf("Failed", "Cancelled", "Interrupted") &&
                     (it.state != "Completed" ||
-                        it.output.isNotBlank() &&
-                            runCatching { g.input(it.output).use { f -> f.read() } }.isSuccess)
+                        (verifiedReadableOutputs?.contains(it.output) ?: isOutputReadable(it.output)))
             }
-        if (existing != null && (!again || existing.state != "Completed")) return existing.id
+        if (existing != null && (!again || existing.state != "Completed")) {
+            if (source.duration > 0.0) jobDurations.putIfAbsent(existing.id, source.duration)
+            if (existing.state == "Paused" && scheduleNow) {
+                g.dao.putJob(
+                    existing.copy(state = "Queued", error = "", stage = "", activityAt = System.currentTimeMillis())
+                )
+                schedule(existing.id)
+            }
+            return existing.id
+        }
         val job =
             DownloadJob(
                 provider = source.provider,
@@ -698,6 +876,7 @@ class OnlineRepository(private val g: Graph) {
                 kind = kind,
                 destination = g.prefs.state.value.musicDir,
             )
+        if (source.duration > 0.0) jobDurations[job.id] = source.duration
         g.dao.putJob(job)
         if (scheduleNow) schedule(job.id)
         return job.id
@@ -707,12 +886,23 @@ class OnlineRepository(private val g: Graph) {
         val c = collection.value ?: return
         val ids = c.selected.sorted()
         require(ids.isNotEmpty()) { "Select at least one song" }
+        // verify completed output readability before opening the SQLite write transaction
+        val readableOutputs =
+            if (again) emptySet()
+            else {
+                val urls = ids.map { c.rows[it].url }.toSet()
+                withContext(Dispatchers.IO) {
+                    g.dao.jobs()
+                        .filter { it.state == "Completed" && it.kind == kind && it.url in urls && isOutputReadable(it.output) }
+                        .mapTo(HashSet()) { it.output }
+                }
+            }
         var playlist: String? = null
         val queued = mutableListOf<String>()
         g.db.withTransaction {
             playlist = if (name != null && kind != "Video") g.library.collection(name) else null
             for ((position, index) in ids.withIndex()) {
-                val job = enqueue(c.rows[index], kind, again, false)
+                val job = enqueue(c.rows[index], kind, again, false, verifiedReadableOutputs = readableOutputs)
                 queued += job
                 playlist?.let {
                     g.dao.putDownloadMember(
@@ -723,7 +913,11 @@ class OnlineRepository(private val g: Graph) {
         }
         for (id in queued.distinct()) {
             val job = g.dao.job(id) ?: continue
-            if (job.state == "Completed") attach(job) else if (job.state == "Queued") schedule(id)
+            if (job.state == "Completed") attach(job)
+            else if (job.state == "Paused") {
+                g.dao.putJob(job.copy(state = "Queued", error = "", stage = "", activityAt = System.currentTimeMillis()))
+                schedule(id)
+            } else if (job.state == "Queued") schedule(id)
         }
         collection.value =
             c.copy(
@@ -740,8 +934,9 @@ class OnlineRepository(private val g: Graph) {
                 .setInputData(workDataOf("job" to id))
                 .addTag("download:" + id)
                 .build()
+        // replace any unwinding worker so rapid pause then resume never strands the row in Queued
         WorkManager.getInstance(g.context)
-            .beginUniqueWork("download:" + id, ExistingWorkPolicy.KEEP, request)
+            .beginUniqueWork("download:" + id, ExistingWorkPolicy.REPLACE, request)
             .enqueue()
     }
 
@@ -794,7 +989,10 @@ class OnlineRepository(private val g: Graph) {
         val job = g.dao.job(id) ?: return
         g.dao.putJob(job.copy(state = if (pause) "Paused" else "Cancelled", activityAt = System.currentTimeMillis()))
         WorkManager.getInstance(g.context).cancelAllWorkByTag("download:" + id)
-        if (!pause) File(g.context.filesDir, "downloads/" + id).deleteRecursively()
+        if (!pause) {
+            jobDurations.remove(id)
+            File(g.context.filesDir, "downloads/" + id).deleteRecursively()
+        }
     }
 
     suspend fun retry(id: String) {
@@ -809,6 +1007,7 @@ class OnlineRepository(private val g: Graph) {
             "Cancel this job first"
         }
         for (p in g.dao.attachments(id)) g.dao.deleteAttachment(p.id)
+        jobDurations.remove(id)
         File(g.context.filesDir, "downloads/" + id).deleteRecursively()
         g.dao.deleteJob(id)
     }

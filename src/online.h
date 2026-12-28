@@ -76,7 +76,7 @@ public:
   void releaseNetwork();
   static QString tool(const QString &name);
   static QVariantMap normalizeResult(QVariantMap result);
-  static QStringList baseArgs();
+  static QStringList baseArgs(int socketTimeoutSec = 20);
   static QVariantMap musicMetadata(const QVariantMap &details, bool useUploaderAsArtist = true);
 signals:
   void providerChanged();

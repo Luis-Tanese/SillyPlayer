@@ -177,7 +177,17 @@ with ThreadPoolExecutor(max_workers=4) as pool:
     f_bsfs = pool.submit(subprocess.run, [str(output / "bin/ffmpeg"), "-hide_banner", "-bsfs"], env=packaged_env, text=True, capture_output=True, check=True)
     f_muxers = pool.submit(subprocess.run, [str(output / "bin/ffmpeg"), "-hide_banner", "-muxers"], env=packaged_env, text=True, capture_output=True, check=True)
     f_demuxers = pool.submit(subprocess.run, [str(output / "bin/ffmpeg"), "-hide_banner", "-demuxers"], env=packaged_env, text=True, capture_output=True, check=True)
-    verify_targets = [str(output / "bin/sillyplayer"), *(str(p) for p in (output / "plugins").rglob("*.so"))]
+    verify_targets = [
+        str(p)
+        for p in [
+            output / "bin/sillyplayer",
+            output / "bin/ffmpeg",
+            output / "bin/ffprobe",
+            *sorted((output / "plugins").rglob("*.so")),
+            *sorted((output / "qml").rglob("*.so")),
+        ]
+        if p.exists()
+    ]
     f_hijack_ldd = pool.submit(subprocess.run, ["ldd", *verify_targets], env=packaged_env, text=True, capture_output=True, check=True)
     capabilities = f_bsfs.result().stdout.split()
     muxers = f_muxers.result().stdout.split()
@@ -348,9 +358,9 @@ desktop_entry = (
     "StartupWMClass=SillyPlayer\n"
 )
 
-# shared helper that stops running instances and cleans up older ./install.sh per-user installs
+# shared helpers that stop running instances and clean up older ./install.sh per-user installs
 # works under sudo, doas, pkexec, and GUI installers (Captain, GDebi, Discover, Pamac) without touching user library data
-migration_snippet = '''
+stop_snippet = '''
 stop_running_sillyplayer() {
   if command -v pkill >/dev/null 2>&1; then
     pkill -TERM -x sillyplayer >/dev/null 2>&1 || true
@@ -362,6 +372,20 @@ stop_running_sillyplayer() {
     pkill -KILL -x sillyplayer >/dev/null 2>&1 || true
   fi
 }
+'''.strip()
+
+refresh_snippet = '''
+refresh_desktop_caches() {
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+  fi
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+  fi
+}
+'''.strip()
+
+migration_snippet = stop_snippet + "\n" + '''
 cleanup_user_home() {
   user_home="$1"
   [ -n "$user_home" ] && [ -d "$user_home" ] || return 0
@@ -372,20 +396,25 @@ cleanup_user_home() {
     echo "SillyPlayer: kept portable data in $old_app/bin/data; remove it manually if migrated." >&2
     return 0
   fi
+  removed_legacy=0
   if [ -L "$old_root/bin/sillyplayer" ]; then
     case "$(readlink "$old_root/bin/sillyplayer" 2>/dev/null || true)" in
-      *"/.local/opt/sillyplayer/"*) rm -f "$old_root/bin/sillyplayer" || true ;;
+      *"/.local/opt/sillyplayer/"*) rm -f "$old_root/bin/sillyplayer" || true; removed_legacy=1 ;;
     esac
   fi
   if [ -f "$old_root/share/applications/sillyplayer.desktop" ] && grep -q "/.local/opt/sillyplayer/" "$old_root/share/applications/sillyplayer.desktop" 2>/dev/null; then
     rm -f "$old_root/share/applications/sillyplayer.desktop" || true
+    removed_legacy=1
   fi
-  rm -f "$old_root/share/icons/hicolor/512x512/apps/sillyplayer.png" "$old_root/share/icons/hicolor/256x256/apps/sillyplayer.png" || true
   if [ -d "$old_app" ]; then
     rm -rf "$old_app" || true
+    removed_legacy=1
     for stale in "$old_root/opt"/.sillyplayer-stage.*; do
       [ -d "$stale" ] && rm -rf "$stale" || true
     done
+  fi
+  if [ "$removed_legacy" -eq 1 ]; then
+    rm -f "$old_root/share/icons/hicolor/512x512/apps/sillyplayer.png" "$old_root/share/icons/hicolor/256x256/apps/sillyplayer.png" || true
   fi
 }
 cleanup_legacy_user_install() {
@@ -401,15 +430,7 @@ cleanup_legacy_user_install() {
     [ -d "$user_home" ] && cleanup_user_home "$user_home"
   done
 }
-refresh_desktop_caches() {
-  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-    gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
-  fi
-  if command -v update-desktop-database >/dev/null 2>&1; then
-    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
-  fi
-}
-'''.strip()
+'''.strip() + "\n" + refresh_snippet
 
 
 def populate_system_root(stage_root: Path):
@@ -484,17 +505,20 @@ def build_deb():
         f"Installed-Size: {installed_kib}\n"
         f"Maintainer: Luis Tanese <https://github.com/Luis-Tanese/SillyPlayer>\n"
         f"Homepage: https://github.com/Luis-Tanese/SillyPlayer\n"
-        f"Depends: libc6 (>= 2.38), libgl1\n"
+        f"Depends: libc6 (>= 2.38), libgl1, libegl1\n"
         f"Description: Fast, local-first music player\n"
         f" SillyPlayer is a fast, local-first music player with playlists,\n"
         f" equalizer, online browsing/downloads, and local Wi-Fi phone sync.\n"
     )
-    postinst = debian_dir / "postinst"
-    postinst.write_text("#!/bin/sh\nset -e\n" + migration_snippet + "\ncleanup_legacy_user_install\nrefresh_desktop_caches\n")
-    postinst.chmod(0o755)
-    postrm = debian_dir / "postrm"
-    postrm.write_text("#!/bin/sh\nset -e\n" + migration_snippet + "\nrefresh_desktop_caches\n")
-    postrm.chmod(0o755)
+    for hook, body in (
+        ("preinst", stop_snippet + "\nstop_running_sillyplayer\n"),
+        ("prerm", stop_snippet + "\nstop_running_sillyplayer\n"),
+        ("postinst", migration_snippet + "\ncleanup_legacy_user_install\nrefresh_desktop_caches\n"),
+        ("postrm", refresh_snippet + "\nrefresh_desktop_caches\n"),
+    ):
+        script = debian_dir / hook
+        script.write_text("#!/bin/sh\nset -e\n" + body)
+        script.chmod(0o755)
     deb_path = release_dir / f"SillyPlayer-{version}-linux-amd64.deb"
     subprocess.run(
         ["dpkg-deb", "--root-owner-group", f"--threads-max={xz_job_threads}", "-Zxz", f"-z{xz_preset}", "--build", str(deb_stage), str(deb_path)],
@@ -527,6 +551,8 @@ def build_arch_pkg():
     )
     (arch_stage / ".INSTALL").write_text(
         migration_snippet + "\n"
+        "pre_upgrade() {\n  stop_running_sillyplayer\n}\n"
+        "pre_remove() {\n  stop_running_sillyplayer\n}\n"
         "post_install() {\n  cleanup_legacy_user_install\n  refresh_desktop_caches\n}\n"
         "post_upgrade() {\n  cleanup_legacy_user_install\n  refresh_desktop_caches\n}\n"
         "post_remove() {\n  refresh_desktop_caches\n}\n"

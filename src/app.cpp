@@ -3,10 +3,13 @@
 #include "memorytrim.h"
 #include "foldertree.h"
 #include "m3u.h"
+#include "platformfiles.h"
+#include "processutils.h"
 #include "smartshuffle.h"
 #include "tagcleanup.h"
-#ifdef Q_OS_WIN
 #include <QProcess>
+#include <taglib/audioproperties.h>
+#ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -36,9 +39,19 @@
 #include <algorithm>
 #include <cmath>
 #include <random>
+#include <utility>
 
 static QString uuid() {
   return QUuid::createUuid().toString(QUuid::WithoutBraces);
+}
+static QString normalizedLocalPath(const QString &path) {
+  if (path.isEmpty()) return {};
+  const QString clean = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+#ifdef Q_OS_WIN
+  return clean.toLower();
+#else
+  return clean;
+#endif
 }
 App::App(Store *store, const QString &cacheDir, QObject *parent)
     : QObject(parent), library(store, cacheDir + "/art", this),
@@ -78,11 +91,16 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   connect(this,&App::collectionsChanged,this,[this]{collectionSerial=quint64(-1);});
   sync.setMaintenanceGuard([this] { return library.inMaintenance(); });
   library.setSyncBusyGuard([this] { return sync.busy(); });
+  auto beforeFileWrite = [this](const QStringList &paths) { return suspendMusicForPaths(paths, false); };
+  auto afterFileWrite = [this](const QVariantMap &token) { resumeSuspendedMusic(token); };
+  library.setFileWriteHooks(beforeFileWrite, afterFileWrite);
+  lyrics.setFileWriteHooks(beforeFileWrite, afterFileWrite);
+  sync.setFileWriteHooks(beforeFileWrite, afterFileWrite);
   connect(&sync, &SyncManager::statusChanged, this, [this] {
     if (!sync.busy()) library.resumeDeferredScan();
   });
   recovery.setFolderProvider([this] { return settings().value("musicDir").toString(); });
-  recovery.setBusyGuard([this] { return library.scanning() || library.trashing() || library.inMaintenance() || sync.busy() || backup.busy(); });
+  recovery.setBusyGuard([this] { return library.scanning() || library.trashing() || library.editing() || library.inMaintenance() || sync.busy() || backup.busy(); });
   connect(&library,&Library::changed,&sync,&SyncManager::markDirty);
   connect(&library,&Library::changed,&recovery,&DesktopRecovery::requestSave);
   connect(&library,&Library::tracksUpdated,this,[this](const QVariantMap &patches){
@@ -113,6 +131,17 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     emit settingsChanged();
     recovery.requestSave();
   });
+  connect(&sync,&SyncManager::shuffleBlacklistChanged,this,[this]{
+    settingsSerial=quint64(-1);
+    if (m_mode == 2 && !entries.isEmpty()) {
+      rebuildShuffle();
+      markQueueDirty();
+      emit queueChanged();
+      save();
+    }
+    emit settingsChanged();
+    recovery.requestSave();
+  });
   connect(&recovery,&DesktopRecovery::recovered,this,[this]{
     currentSerial=collectionSerial=queueSerial=settingsSerial=quint64(-1);
     listening.reload();
@@ -123,6 +152,7 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     music.setPauseFade(opts["pauseFadeEnabled"].toBool(),opts["pauseFadeMs"].toInt());
     music.setCrossfadeMs(opts["crossfadeMs"].toInt());
     music.setReplayGainMode(opts["replayGainMode"].toString());
+    sync.setSyncShuffleBlacklist(opts["syncShuffleBlacklist"].toBool());
     lyrics.reloadFromStore();
     emit library.changed();
     emit collectionsChanged();
@@ -140,6 +170,23 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   connect(&libraryTools,&LibraryTools::beforeMerge,&listening,&Listening::flush);
   connect(&libraryTools,&LibraryTools::remapped,this,[this](const QVariantMap &ids) {
     for(auto &v:entries) {auto item=v.toMap(); const auto id=item["trackId"].toString();if(ids.contains(id)) {item["trackId"]=ids[id];v=item;}}
+    const auto excluded = s->setting("excludedShuffleTracks", QStringList{}).toStringList();
+    QStringList remappedExcluded;
+    QSet<QString> seenExcluded;
+    bool excludedChanged = false;
+    for (const auto &id : excluded) {
+      const QString next = ids.contains(id) ? ids.value(id).toString() : id;
+      if (next != id) excludedChanged = true;
+      if (!next.isEmpty() && !seenExcluded.contains(next)) {
+        seenExcluded.insert(next);
+        remappedExcluded << next;
+      }
+    }
+    if (excludedChanged) {
+      s->setSetting("excludedShuffleTracks", remappedExcluded);
+      settingsSerial = quint64(-1);
+      emit settingsChanged();
+    }
     listening.remapTracks(ids);
     emit queueChanged(); emit currentChanged(); emit collectionsChanged(); save();
   });
@@ -189,9 +236,15 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     emit recentChanged();
   });
   connect(&library, &Library::trashFinished, this, [this](const QVariantMap &result) {
-    removeTrashedFromQueue(result.value("successful").toStringList());
+    const auto suspended = std::exchange(batchTrashSuspended, {});
+    const auto successful = result.value("successful").toStringList();
+    const bool removedCurrent =
+        suspended.value("active").toBool() && successful.contains(suspended.value("trackId").toString());
+    if (removedCurrent) releaseSuspension(suspended, false);
+    removeTrashedFromQueue(successful, removedCurrent ? suspended.value("paused").toBool() : music.requestedPause());
     batchTrashing=false;
-    emit collectionsChanged(); emit currentChanged(); emit queueChanged(); save();
+    emit collectionsChanged(); emit currentChanged(); emit queueChanged(); emit recentChanged(); save();
+    if (!removedCurrent) resumeSuspendedMusic(suspended);
     emit batchTrashFinished(result);
   });
   m_mode = s->setting("mode", 0).toInt();
@@ -200,6 +253,7 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   reconcileQueueOrder();
   savedQueueVersion = queueVersion;
   index = s->setting("queueIndex", -1).toInt();
+  if (index < -1 || index >= entries.size()) index = -1;
   m_context = s->setting("queueContext", "Songs").toString();
   m_source = s->setting("queueSource", QVariantMap{}).toMap();
   if (m_source.isEmpty()) {
@@ -235,7 +289,7 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     else if (action == "next") next();
     else if (action == "previous") previous();
     else if (action == "stop") { music.pausePlayback(); music.seek(0); }
-    else if (action == "volumeUp") music.setVolume(music.volume() + 5.0);
+    else if (action == "volumeUp") music.setVolume(std::min(std::max(100.0, music.volume()), music.volume() + 5.0));
     else if (action == "volumeDown") music.setVolume(music.volume() - 5.0);
     else if (action == "mute") {
       if (music.volume() > 0.0) { preMuteVolume = music.volume(); music.setVolume(0.0); }
@@ -278,7 +332,8 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   connect(&scrobbler, &Scrobbler::statusChanged, this, &App::settingsChanged);
   if (opts["discordRpcEnabled"].toBool() && !opts["privateMode"].toBool())
     QTimer::singleShot(1500, this, [this] {
-      if (!closing && settings()["discordRpcEnabled"].toBool()) {
+      const auto cur = settings();
+      if (!closing && cur["discordRpcEnabled"].toBool() && !cur["privateMode"].toBool()) {
         discord.setEnabled(true);
         syncDiscordPresence(true);
       }
@@ -302,7 +357,9 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
       if (!saver.isActive()) saver.start();
     } else if (saver.isActive()) {
       saver.stop();
-      save();
+      const bool suspended =
+          suspendedWriteCount > 0 && (suspendedWriteGen == 0 || music.generation() == suspendedWriteGen);
+      if (!suspended) save();
       QTimer::singleShot(1500, this, [this] { if (!closing && (music.paused() || !music.loaded())) trimMemory(false); });
     }
   });
@@ -342,6 +399,8 @@ QVariantMap App::settings() const {
       {"smartShuffle", false},
       {"excludedShuffleTracks", QStringList{}},
       {"excludedShuffleArtists", QStringList{}},
+      {"shuffleBlacklistUpdatedAt", 0},
+      {"syncShuffleBlacklist", false},
       {"speed", 1.0},
       {"nightcore", false},
       {"volume", 70},
@@ -421,10 +480,21 @@ void App::setSettings(const QVariantMap &values) {
     const double ms = values.value("crossfadeMs").toDouble();
     if (!std::isfinite(ms) || ms < 0 || ms > 8000) { emit error("Transition fade must be between 0 and 8.0 seconds"); return; }
   }
+  // stamp blacklist edits so sync can tell additions and removals apart across devices
+  const bool stampBlacklist =
+      (values.contains("excludedShuffleTracks") || values.contains("excludedShuffleArtists")) &&
+      !values.contains("shuffleBlacklistUpdatedAt");
   // commit multi-key updates in one SQLite transaction and one settingsChanged signal
-  const bool startedTx = values.size() > 1 && s->db().transaction();
+  const bool startedTx = (values.size() + (stampBlacklist ? 1 : 0)) > 1 && s->db().transaction();
   for (auto it = values.cbegin(); it != values.cend(); ++it) s->setSetting(it.key(), it.value());
-  if (startedTx) s->db().commit();
+  if (stampBlacklist) {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 stamp = qMax(now, s->setting("shuffleBlacklistUpdatedAt", 0).toLongLong() + 1);
+    s->setSetting("shuffleBlacklistUpdatedAt", stamp);
+  }
+  if (startedTx && !s->db().commit()) s->db().rollback();
+  if (values.contains("syncShuffleBlacklist"))
+    sync.setSyncShuffleBlacklist(values.value("syncShuffleBlacklist").toBool());
   auto hasAny = [&](std::initializer_list<const char *> keys) {
     return std::any_of(keys.begin(), keys.end(), [&](const char *k) { return values.contains(k); });
   };
@@ -440,10 +510,15 @@ void App::setSettings(const QVariantMap &values) {
   }
   if (values.contains("crossfadeMs")) music.setCrossfadeMs(values.value("crossfadeMs").toInt());
   if (values.contains("replayGainMode")) music.setReplayGainMode(values.value("replayGainMode").toString());
-  if (hasAny({"autoFetchLyrics", "privateMode"}) && values.value("autoFetchLyrics", true).toBool())
-    lyrics.loadForCurrentTrack(false);
+  if (hasAny({"autoFetchLyrics", "privateMode"})) {
+    const auto opts = settings();
+    if (opts["privateMode"].toBool()) lyrics.cancelOnlineWork();
+    else if (opts["autoFetchLyrics"].toBool()) lyrics.loadForCurrentTrack(false);
+    else lyrics.cancelOnlineWork();
+  }
   if (hasAny({"smartShuffle", "excludedShuffleTracks", "excludedShuffleArtists"}) && m_mode == 2 && !entries.isEmpty()) {
     rebuildShuffle();
+    markQueueDirty();
     emit queueChanged();
     save();
   }
@@ -452,8 +527,14 @@ void App::setSettings(const QVariantMap &values) {
     const auto opts = settings();
     const bool priv = opts["privateMode"].toBool();
     listening.setPrivateMode(priv);
-    if (priv) { lastScrobbleNowPlayingId.clear(); discord.clearPresence(); }
-    else { discord.setEnabled(opts["discordRpcEnabled"].toBool()); syncDiscordPresence(true); }
+    if (priv) {
+      lastScrobbleNowPlayingId.clear();
+      discord.clearPresence();
+      if (!opts["discordRpcEnabled"].toBool()) discord.setEnabled(false);
+    } else {
+      discord.setEnabled(opts["discordRpcEnabled"].toBool());
+      syncDiscordPresence(true);
+    }
   }
   if (hasAny({"privateMode", "listenBrainzEnabled", "listenBrainzToken", "listenBrainzUrl",
               "lastFmEnabled", "lastFmApiKey", "lastFmApiSecret", "lastFmSessionKey"}))
@@ -577,17 +658,89 @@ QString App::recentCover() const {
   return s->rows("SELECT t.art FROM track_listens l JOIN tracks t ON t.id=l.track WHERE t.deleted=0 AND t.art<>'' ORDER BY l.lastPlayed DESC,t.id LIMIT 1")
       .value(0).toMap().value("art").toString();
 }
+bool App::smartShuffleActive() const {
+  return m_mode == 2 && s->setting("smartShuffle", false).toBool();
+}
+void App::loadShuffleExclusions(QSet<QString> &excludedTracks, QSet<QString> &excludedArtists) const {
+  excludedTracks.clear();
+  excludedArtists.clear();
+  for (const auto &id : s->setting("excludedShuffleTracks", QStringList{}).toStringList())
+    if (!id.trimmed().isEmpty()) excludedTracks.insert(id.trimmed());
+  for (const auto &artist : s->setting("excludedShuffleArtists", QStringList{}).toStringList())
+    excludedArtists.unite(normalizedArtistTokens(artist));
+}
+bool App::isTrackShuffleExcluded(const QVariantMap &track, const QSet<QString> &excludedTracks,
+                                 const QSet<QString> &excludedArtists) const {
+  if (excludedTracks.isEmpty() && excludedArtists.isEmpty()) return false;
+  const QString id = track.value("id").toString();
+  if (!id.isEmpty() && excludedTracks.contains(id)) return true;
+  return !excludedArtists.isEmpty() &&
+         artistSetsOverlap(normalizedArtistTokens(track.value("artist").toString()), excludedArtists);
+}
+QVector<int> App::visibleQueueIndices() const {
+  QVector<int> all;
+  all.reserve(entries.size());
+  for (int i = 0; i < entries.size(); ++i) all.append(i);
+  if (!smartShuffleActive() || entries.isEmpty()) return all;
+  QSet<QString> excludedTracks, excludedArtists;
+  loadShuffleExclusions(excludedTracks, excludedArtists);
+  if (excludedTracks.isEmpty() && excludedArtists.isEmpty()) return all;
+  QHash<QString, QString> artistById;
+  if (!excludedArtists.isEmpty()) {
+    for (const auto &v : library.tracks()) {
+      const auto row = v.toMap();
+      artistById.insert(row["id"].toString(), row["artist"].toString());
+    }
+  }
+  QVector<int> visible;
+  visible.reserve(entries.size());
+  bool anyEligible = false;
+  for (int i = 0; i < entries.size(); ++i) {
+    const QString tid = entries[i].toMap().value("trackId").toString();
+    const bool excluded = excludedTracks.contains(tid) ||
+        (!excludedArtists.isEmpty() && artistSetsOverlap(normalizedArtistTokens(artistById.value(tid)), excludedArtists));
+    if (!excluded) anyEligible = true;
+    if (i == index || !excluded) visible.append(i);
+  }
+  // fall back to full queue only if every song is blacklisted
+  return anyEligible ? visible : all;
+}
+bool App::hasUpcoming() const {
+  if (index < 0 || index + 1 >= entries.size()) return false;
+  if (!smartShuffleActive()) return true;
+  const auto visible = visibleQueueIndices();
+  for (int i : visible) if (i > index) return true;
+  return false;
+}
 QVariantList App::queue() const {
   if(entries.isEmpty())return {};
-  if(queueSerial==s->tracksSerial() && queueSnapshotIndex==index && queueSnapshotVersion==queueVersion)return queueSnapshot;
+  if(queueSerial==s->tracksSerial() && queueSettingsSerial==s->settingsSerial() &&
+     queueSnapshotIndex==index && queueSnapshotVersion==queueVersion)return queueSnapshot;
   // expand queue occurrences in one indexed join instead of one query per song to avoid unnecessary work
-  queueSnapshot=s->rows("SELECT t.*,EXISTS(SELECT 1 FROM likes WHERE track=t.id) AS liked,"
+  auto rows=s->rows("SELECT t.*,EXISTS(SELECT 1 FROM likes WHERE track=t.id) AS liked,"
                  "json_extract(e.value,'$.entryId') AS entryId,"
                  "CAST(e.key AS INTEGER)=? AS isCurrent,CAST(e.key AS INTEGER)<? AS passed "
                  "FROM json_each(?) e LEFT JOIN tracks t ON t.id=json_extract(e.value,'$.trackId') "
                  "ORDER BY CAST(e.key AS INTEGER)",
                  {index,index,QString::fromUtf8(QJsonDocument::fromVariant(entries).toJson(QJsonDocument::Compact))});
-  queueSerial=s->tracksSerial();queueSnapshotIndex=index;queueSnapshotVersion=queueVersion;return queueSnapshot;
+  if (smartShuffleActive()) {
+    QSet<QString> excludedTracks, excludedArtists;
+    loadShuffleExclusions(excludedTracks, excludedArtists);
+    if (!excludedTracks.isEmpty() || !excludedArtists.isEmpty()) {
+      bool anyEligible = false;
+      QVariantList filtered;
+      filtered.reserve(rows.size());
+      for (const auto &v : rows) {
+        const auto row = v.toMap();
+        const bool excluded = isTrackShuffleExcluded(row, excludedTracks, excludedArtists);
+        if (!excluded) anyEligible = true;
+        if (row.value("isCurrent").toBool() || !excluded) filtered << v;
+      }
+      if (anyEligible) rows = filtered;
+    }
+  }
+  queueSnapshot=rows;
+  queueSerial=s->tracksSerial();queueSettingsSerial=s->settingsSerial();queueSnapshotIndex=index;queueSnapshotVersion=queueVersion;return queueSnapshot;
 }
 // keep the queue's ordinary occurrence order independently from shuffle
 // song ids are insufficient because a playlist/queue may contain a song twice
@@ -665,17 +818,21 @@ void App::rebuildShuffle() {
       if (!id.trimmed().isEmpty()) excludedTracks.insert(id.trimmed());
     for (const auto &artist : s->setting("excludedShuffleArtists", QStringList{}).toStringList())
       excludedArtists.unite(normalizedArtistTokens(artist));
-    const auto order = smartShuffleOrder(filterSmartShuffleExclusions(pool, excludedTracks, excludedArtists),
-                                         currentArtist, *QRandomGenerator::global());
+    // keep excluded songs at the end of the queue like android instead of deleting them from entries
+    const auto [eligible, excluded] = partitionSmartShuffleExclusions(pool, excludedTracks, excludedArtists);
+    const auto order = smartShuffleOrder(eligible, currentArtist, *QRandomGenerator::global());
     QVariantList reordered;
-    reordered.reserve(order.size());
+    reordered.reserve(entries.size());
     for (int pos : order) reordered << entries[pos];
+    for (const auto &it : excluded) reordered << entries[it.index];
     entries = reordered;
+    if (order.size() > 1 && entries == previousOrder)
+      std::rotate(entries.begin(), entries.begin() + 1, entries.begin() + order.size());
   } else {
     std::shuffle(entries.begin(), entries.end(), *QRandomGenerator::global());
+    if (entries.size() > 1 && entries == previousOrder)
+      std::rotate(entries.begin(), entries.begin() + 1, entries.end());
   }
-  if (entries.size() > 1 && entries == previousOrder)
-    std::rotate(entries.begin(), entries.begin() + 1, entries.end());
   if (playing.isValid()) {
     entries.prepend(playing);
     index = 0;
@@ -686,7 +843,7 @@ void App::playTrack(const QString &id, const QVariantList &ids,
                     const QString &context, const QString &collection, const QString &member) {
   const bool sameTrack = current()["id"] == id && music.loaded();
   if (sameTrack && m_source.value("id").toString() == collection && m_context == context &&
-      (member.isEmpty() || (index >= 0 && entries[index].toMap().value("sourceMember").toString() == member))) {
+      (member.isEmpty() || (index >= 0 && index < entries.size() && entries[index].toMap().value("sourceMember").toString() == member))) {
     music.play(); return;
   }
   auto t = library.track(id);
@@ -736,14 +893,14 @@ void App::playIndex(int i, bool force, bool autoTransition) {
     music.play();
     return;
   }
-  listening.flush();
-  index = i;
-  auto t = current();
-  if (!QFileInfo(t["path"].toString()).isFile()) {
+  const auto t = library.track(entries[i].toMap().value("trackId").toString());
+  if (t.isEmpty() || !QFileInfo(t["path"].toString()).isFile()) {
     emit error("Song unavailable: " + t["title"].toString());
     emit queueChanged();
     return;
   }
+  listening.flush();
+  index = i;
   music.pausePlayback();
   music.setTrackVolume(t.value("volumePercent",100.0).toDouble());
   music.setSpeed(t.value("speed", 1.0).toDouble(), t.value("nightcore", false).toBool());
@@ -756,14 +913,42 @@ void App::playIndex(int i, bool force, bool autoTransition) {
 void App::advance(bool autoTransition) {
   if (entries.isEmpty())
     return;
-  if (m_mode == 2 && index == entries.size() - 1)
-    rebuildShuffle();
-  for (int n = 1; n <= entries.size(); ++n) {
-    int i = (index + n) % entries.size();
-    auto t = library.track(entries[i].toMap()["trackId"].toString());
-    if (t["available"].toBool() && QFileInfo(t["path"].toString()).isFile()) {
-      playIndex(i, true, autoTransition);
-      return;
+  const bool smart = smartShuffleActive();
+  QSet<QString> excludedTracks, excludedArtists;
+  if (smart) loadShuffleExclusions(excludedTracks, excludedArtists);
+  const bool hasExclusions = smart && (!excludedTracks.isEmpty() || !excludedArtists.isEmpty());
+  auto isPlayable = [&](int i, bool allowExcluded) {
+    const auto t = library.track(entries[i].toMap()["trackId"].toString());
+    if (!t["available"].toBool() || !QFileInfo(t["path"].toString()).isFile()) return false;
+    return allowExcluded || !isTrackShuffleExcluded(t, excludedTracks, excludedArtists);
+  };
+  bool anyEligible = false;
+  if (hasExclusions) {
+    for (int i = 0; i < entries.size(); ++i) {
+      if (isPlayable(i, false)) { anyEligible = true; break; }
+    }
+  }
+  if (m_mode == 2) {
+    bool needReshuffle = (index == entries.size() - 1);
+    if (!needReshuffle && anyEligible && index >= 0) {
+      // reshuffle once all eligible tracks ahead have played instead of stepping into blacklisted tail entries
+      bool moreEligibleAhead = false;
+      for (int i = index + 1; i < entries.size(); ++i) {
+        if (isPlayable(i, false)) { moreEligibleAhead = true; break; }
+      }
+      if (!moreEligibleAhead) needReshuffle = true;
+    }
+    if (needReshuffle) rebuildShuffle();
+  }
+  const int start = index >= 0 && index < entries.size() ? index : -1;
+  for (int pass = 0; pass < (anyEligible ? 1 : 2); ++pass) {
+    const bool allowExcluded = !anyEligible || pass > 0;
+    for (int n = 1; n <= entries.size(); ++n) {
+      const int i = (start + n) % entries.size();
+      if (isPlayable(i, allowExcluded)) {
+        playIndex(i, true, autoTransition);
+        return;
+      }
     }
   }
   music.stop();
@@ -775,12 +960,33 @@ void App::next() {
 void App::previous() {
   if (entries.isEmpty())
     return;
-  playIndex((index - 1 + entries.size()) % entries.size(), true);
+  const bool smart = smartShuffleActive();
+  QSet<QString> excludedTracks, excludedArtists;
+  if (smart) loadShuffleExclusions(excludedTracks, excludedArtists);
+  const bool hasExclusions = smart && (!excludedTracks.isEmpty() || !excludedArtists.isEmpty());
+  auto isPlayable = [&](int i, bool allowExcluded) {
+    const auto t = library.track(entries[i].toMap()["trackId"].toString());
+    if (!t["available"].toBool() || !QFileInfo(t["path"].toString()).isFile()) return false;
+    return allowExcluded || !isTrackShuffleExcluded(t, excludedTracks, excludedArtists);
+  };
+  const int start = index >= 0 && index < entries.size() ? index : 0;
+  for (int pass = 0; pass < (hasExclusions ? 2 : 1); ++pass) {
+    const bool allowExcluded = !hasExclusions || pass > 0;
+    for (int n = 1; n <= entries.size(); ++n) {
+      const int i = (start - n + entries.size()) % entries.size();
+      if (isPlayable(i, allowExcluded)) {
+        playIndex(i, true);
+        return;
+      }
+    }
+  }
+  music.stop();
+  emit error("No available songs in this queue");
 }
 void App::toggle() {
   if (music.loaded())
     music.toggle();
-  else if (index >= 0)
+  else if (index >= 0 && index < entries.size())
     playIndex(index, true);
   else
     emit error("Choose a song to start playback");
@@ -840,7 +1046,7 @@ QVariantMap App::addTracksToCollection(const QString &collection, const QStringL
     for (const auto &v : s->rows("SELECT track FROM likes"))
       existingTracks.insert(v.toMap()["track"].toString());
   } else {
-    for (const auto &v : s->rows("SELECT m.track, t.videoId FROM members m JOIN tracks t ON t.id=m.track WHERE m.collection=?", {collection})) {
+    for (const auto &v : s->rows("SELECT m.track, t.videoId FROM members m JOIN tracks t ON t.id=m.track WHERE m.collection=? AND t.deleted=0", {collection})) {
       const auto row = v.toMap();
       existingTracks.insert(row["track"].toString());
       const QString vid = row["videoId"].toString();
@@ -961,32 +1167,142 @@ QVariantMap App::removeLibraryTracks(const QStringList &ids) {
       failures<<QVariantMap{{"id",id},{"error","Song is no longer active"}};
     else valid<<id;
   }
-  if(!library.removeRecords(valid)) return {{"status","error"},{"message","No entries removed: database update failed or library is busy"}};
-  removeTrashedFromQueue(valid);
-  emit collectionsChanged(); emit currentChanged(); emit queueChanged(); save();
+  const bool wasBatchTrashing = batchTrashing;
+  batchTrashing = true;
+  if(!library.removeRecords(valid)) {
+    batchTrashing = wasBatchTrashing;
+    return {{"status","error"},{"message","No entries removed: database update failed or library is busy"}};
+  }
+  removeTrashedFromQueue(valid, music.requestedPause());
+  batchTrashing = wasBatchTrashing;
+  emit collectionsChanged(); emit currentChanged(); emit queueChanged(); emit recentChanged(); save();
   return {{"status","done"},{"removed",valid.size()},{"failures",failures}};
+}
+QVariantMap App::suspendMusicForPaths(const QStringList &paths, bool always) {
+  if (!always && !releasePlayingOnTagWrite) return {};
+  if (suspendedWriteCount > 0) {
+    if (suspendedWriteGen == 0 || music.generation() == suspendedWriteGen) {
+      const QString suspendedNorm = normalizedLocalPath(suspendedWritePath);
+      for (const auto &p : paths) {
+        if (!p.isEmpty() && normalizedLocalPath(p) == suspendedNorm) {
+          ++suspendedWriteCount;
+          return QVariantMap{
+              {"active", true},
+              {"refId", QVariant::fromValue<quint64>(suspendedWriteId)},
+              {"trackId", suspendedWriteTrackId},
+              {"path", suspendedWritePath},
+              {"position", suspendedWritePos},
+              {"paused", suspendedWritePaused},
+              {"generation", QVariant::fromValue<quint64>(suspendedWriteGen)},
+          };
+        }
+      }
+      return {};
+    }
+    // playback moved on or stopped elsewhere, clear stale suspension before checking current media
+    suspendedWriteCount = 0;
+    suspendedWritePath.clear();
+    suspendedWriteTrackId.clear();
+    suspendedWritePos = 0.0;
+    suspendedWritePaused = true;
+    suspendedWriteGen = 0;
+  }
+  const QString activeNorm = normalizedLocalPath(music.mediaPath());
+  if (activeNorm.isEmpty()) return {};
+  bool matched = false;
+  for (const auto &p : paths) {
+    if (!p.isEmpty() && normalizedLocalPath(p) == activeNorm) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) return {};
+  const QString rawPath = music.mediaPath();
+  const double pos = music.position();
+  const bool wasPaused = music.paused() || music.pausing();
+  const QString tid = currentTrackId();
+  // arm suspension before releaseMediaFile so synchronous Player::changed never saves position 0
+  ++suspendedWriteId;
+  suspendedWriteCount = 1;
+  suspendedWritePath = rawPath;
+  suspendedWriteTrackId = tid;
+  suspendedWritePos = pos;
+  suspendedWritePaused = wasPaused;
+  suspendedWriteGen = 0;
+  listening.flush();
+  music.releaseMediaFile();
+  suspendedWriteGen = music.generation();
+  return QVariantMap{
+      {"active", true},
+      {"refId", QVariant::fromValue<quint64>(suspendedWriteId)},
+      {"trackId", tid},
+      {"path", rawPath},
+      {"position", pos},
+      {"paused", wasPaused},
+      {"generation", QVariant::fromValue<quint64>(suspendedWriteGen)},
+  };
+}
+void App::releaseSuspension(const QVariantMap &token, bool reload) {
+  if (!token.value("active").toBool()) return;
+  if (suspendedWriteCount <= 0 || token.value("refId").toULongLong() != suspendedWriteId) return;
+  if (--suspendedWriteCount > 0) return;
+  const QString tid = suspendedWriteTrackId;
+  const QString path = suspendedWritePath;
+  const double pos = suspendedWritePos;
+  const bool paused = suspendedWritePaused;
+  const quint64 gen = suspendedWriteGen;
+  suspendedWritePath.clear();
+  suspendedWriteTrackId.clear();
+  suspendedWritePos = 0.0;
+  suspendedWritePaused = true;
+  suspendedWriteGen = 0;
+  if (!reload || closing) return;
+  if (music.generation() != gen) return;
+  if (!tid.isEmpty() && currentTrackId() != tid) return;
+  if (path.isEmpty() || !QFileInfo(path).isFile()) return;
+  const auto t = current();
+  if (!t.isEmpty()) {
+    music.setTrackVolume(t.value("volumePercent", 100.0).toDouble());
+    music.setSpeed(t.value("speed", 1.0).toDouble(), t.value("nightcore", false).toBool());
+  }
+  music.load(path, {}, {}, pos, paused, false);
+}
+void App::resumeSuspendedMusic(const QVariantMap &token) {
+  releaseSuspension(token, true);
 }
 bool App::trashTracks(const QStringList &tracks) {
   if(batchTrashing) return false;
+  QStringList paths;
+  paths.reserve(tracks.size());
+  for (const auto &id : tracks) {
+    const auto t = library.track(id);
+    if (!t.isEmpty()) paths << t.value("path").toString();
+  }
+  // release mpv file handle before batch trash so windows can move the playing song to recycle bin
+  batchTrashSuspended = suspendMusicForPaths(paths, true);
   batchTrashing=true;
-  if(!library.trashFiles(tracks)) {batchTrashing=false; return false;}
+  if(!library.trashFiles(tracks)) {
+    batchTrashing=false;
+    const auto suspended = std::exchange(batchTrashSuspended, {});
+    resumeSuspendedMusic(suspended);
+    return false;
+  }
   return true;
 }
-void App::removeTrashedFromQueue(const QStringList &tracks) {
+void App::removeTrashedFromQueue(const QStringList &tracks, bool paused) {
   const QSet<QString> removed(tracks.begin(),tracks.end());
   if(removed.isEmpty()) return;
-  const bool playing=removed.contains(current().value("id").toString());
-  const bool paused=music.requestedPause();
+  const bool playing=removed.contains(currentTrackId());
   const auto currentEntry=index>=0 && index<entries.size() ? entries[index].toMap().value("entryId").toString() : QString();
   QString following;
   if(playing) for(int n=1;n<entries.size();++n) {
     const auto candidate=entries[(index+n)%entries.size()].toMap();
     if(!removed.contains(candidate.value("trackId").toString())) {
       const auto t=library.track(candidate.value("trackId").toString());
-      if(t.value("available").toBool() && QFileInfo(t.value("path").toString()).isFile()) {following=candidate.value("entryId").toString(); break;}
+      if(!t.value("deleted").toBool() && t.value("available").toBool() && QFileInfo(t.value("path").toString()).isFile()) {following=candidate.value("entryId").toString(); break;}
     }
   }
-  if(playing) {listening.flush(); music.stop();}
+  if(playing) {listening.flush(); music.releaseMediaFile();}
   for(int i=entries.size()-1;i>=0;--i) if(removed.contains(entries[i].toMap().value("trackId").toString())) entries.removeAt(i);
   markQueueDirty();
   index=-1;
@@ -1025,20 +1341,26 @@ void App::removeQueue(const QString &entry) {
     }
 }
 void App::moveQueue(int from, int to) {
-  if (from < 0 || to < 0 || from >= entries.size() || to >= entries.size())
+  const auto visible = visibleQueueIndices();
+  if (from < 0 || to < 0 || from >= visible.size() || to >= visible.size())
     return;
-  QString playing =
-      index >= 0 ? entries[index].toMap()["entryId"].toString() : QString{};
-  entries.move(from, to);
-  rememberQueueOrder();
-  for (int i = 0; i < entries.size(); ++i)
-    if (entries[i].toMap()["entryId"] == playing)
-      index = i;
+  if (index < -1 || index >= entries.size()) index = -1;
+  const QString playing =
+      (index >= 0 && index < entries.size()) ? entries[index].toMap()["entryId"].toString() : QString{};
+  entries.move(visible[from], visible[to]);
+  if (m_mode != 2) rememberQueueOrder();
+  else markQueueDirty();
+  if (!playing.isEmpty()) {
+    for (int i = 0; i < entries.size(); ++i)
+      if (entries[i].toMap()["entryId"] == playing)
+        index = i;
+  }
   emit queueChanged();
   save();
 }
 void App::clearUpcoming() {
-  if (entries.size() <= index + 1) return;
+  if (index < -1 || index >= entries.size()) index = -1;
+  if (index < 0 || entries.size() <= index + 1) return;
   while (entries.size() > index + 1)
     entries.removeLast();
   markQueueDirty();
@@ -1186,8 +1508,8 @@ QVariantList App::collectionTracks(const QString &id) const {
   if (id.startsWith("artist:")) {
     const QString target = id.mid(7).trimmed().toLower();
     QVariantList matched;
-    // pre-filter in SQL before splitting multi-artist strings
-    for (const auto &v : s->rows("SELECT t.*,EXISTS(SELECT 1 FROM likes WHERE track=t.id) AS liked FROM tracks t WHERE deleted=0 AND INSTR(LOWER(artist),?)>0 ORDER BY title COLLATE NOCASE,added", {target})) {
+    // filter in c++ because sqlite LOWER only folds ascii letters
+    for (const auto &v : library.tracks()) {
       const auto row = v.toMap();
       for (const auto &artistName : splitArtists(row["artist"].toString())) {
         if (artistName.toLower() == target) {
@@ -1196,16 +1518,32 @@ QVariantList App::collectionTracks(const QString &id) const {
         }
       }
     }
+    std::sort(matched.begin(), matched.end(), [](const QVariant &a, const QVariant &b) {
+      const auto ma = a.toMap(), mb = b.toMap();
+      const int cmp = ma["title"].toString().compare(mb["title"].toString(), Qt::CaseInsensitive);
+      if (cmp != 0) return cmp < 0;
+      return ma["added"].toLongLong() < mb["added"].toLongLong();
+    });
     return matched;
   }
   if (id.startsWith("album:")) {
     const QString key = id.mid(6).section('\n', 0, 0).trimmed().toLower();
-    return s->rows(
-        "SELECT t.*,EXISTS(SELECT 1 FROM likes WHERE track=t.id) AS liked FROM "
-        "tracks t WHERE deleted=0 AND LOWER(TRIM(album))=? "
-        "ORDER BY "
-        "disc,number,title COLLATE NOCASE",
-        {key});
+    QVariantList matched;
+    // filter in c++ because sqlite LOWER only folds ascii letters
+    for (const auto &v : library.tracks()) {
+      const auto row = v.toMap();
+      if (row["album"].toString().trimmed().toLower() == key)
+        matched << row;
+    }
+    std::sort(matched.begin(), matched.end(), [](const QVariant &a, const QVariant &b) {
+      const auto ma = a.toMap(), mb = b.toMap();
+      const int d = ma["disc"].toInt() - mb["disc"].toInt();
+      if (d != 0) return d < 0;
+      const int n = ma["number"].toInt() - mb["number"].toInt();
+      if (n != 0) return n < 0;
+      return ma["title"].toString().compare(mb["title"].toString(), Qt::CaseInsensitive) < 0;
+    });
+    return matched;
   }
   return s->rows("SELECT t.*,m.id AS memberId,EXISTS(SELECT 1 FROM likes WHERE "
                  "track=t.id) AS liked FROM members m JOIN tracks t ON "
@@ -1263,9 +1601,12 @@ bool App::isTrackExcludedFromShuffle(const QString &trackId) const {
   return !trackId.trimmed().isEmpty() && settings().value("excludedShuffleTracks").toStringList().contains(trackId.trimmed());
 }
 bool App::isArtistExcludedFromShuffle(const QString &artist) const {
-  const QString p = splitArtists(artist).value(0).trimmed();
-  const auto list = settings().value("excludedShuffleArtists").toStringList();
-  return !p.isEmpty() && std::any_of(list.cbegin(), list.cend(), [&](const QString &s) { return s.compare(p, Qt::CaseInsensitive) == 0; });
+  const auto tokens = normalizedArtistTokens(artist);
+  if (tokens.isEmpty()) return false;
+  QSet<QString> excludedArtists;
+  for (const auto &entry : settings().value("excludedShuffleArtists").toStringList())
+    excludedArtists.unite(normalizedArtistTokens(entry));
+  return artistSetsOverlap(tokens, excludedArtists);
 }
 void App::toggleExcludeTrackFromShuffle(const QString &trackId) {
   const QString clean = trackId.trimmed();
@@ -1351,14 +1692,20 @@ void App::removeMember(const QString &collection, const QString &member) {
 }
 void App::moveMember(const QString &collection, const QString &member, int to) {
   if(collection=="recent") return;
-  auto rows = s->rows("SELECT id FROM members WHERE collection=? ORDER BY position", {collection});
+  auto rows = s->rows("SELECT m.id FROM members m JOIN tracks t ON t.id=m.track WHERE m.collection=? AND t.deleted=0 ORDER BY m.position,m.rowid", {collection});
   int from = -1;
   for (int i=0; i<rows.size(); ++i) if (rows[i].toMap()["id"] == member) from=i;
   if (from < 0 || to < 0 || to >= rows.size() || from == to) return;
   rows.move(from,to);
+  // keep soft-deleted members out of live position slots without dropping them
+  const auto hidden = s->rows("SELECT m.id FROM members m JOIN tracks t ON t.id=m.track WHERE m.collection=? AND t.deleted<>0 ORDER BY m.position,m.rowid", {collection});
   if (!s->db().transaction()) return;
   bool ok=true;
-  for (int i=0; i<rows.size(); ++i) ok = s->exec("UPDATE members SET position=? WHERE id=? AND collection=?", {i,rows[i].toMap()["id"],collection}) && ok;
+  for (int i=0; i<rows.size(); ++i) ok = s->exec("UPDATE members SET position=? WHERE id=? AND collection=? AND position<>?", {i,rows[i].toMap()["id"],collection,i}) && ok;
+  for (int i=0; i<hidden.size(); ++i) {
+    const int pos = rows.size() + i;
+    ok = s->exec("UPDATE members SET position=? WHERE id=? AND collection=? AND position<>?", {pos,hidden[i].toMap()["id"],collection,pos}) && ok;
+  }
   if (ok && s->db().commit()) emit collectionsChanged(); else { s->db().rollback(); emit error("Could not reorder collection"); }
 }
 void App::removeFromCollection(const QString &collection,
@@ -1457,65 +1804,247 @@ QString App::speedLabel(const QVariantMap &track) const {
   return QString::number(rate,'f',2) + QString::fromUtf8("×") + (pitch ? (rate < 1.0 ? " · Daycore" : " · Nightcore") : "");
 }
 void App::trashTrack(const QString &id) {
-  if (!library.trashFile(id)) return;
-  forgetRemovedTrack(id);
+  if (batchTrashing) {
+    emit error("Wait for the current task to finish");
+    return;
+  }
+  const auto t = library.track(id);
+  const bool wasPaused = music.paused() || music.pausing();
+  // stop and close mpv's file handle before moving to trash so windows does not reject a playing file
+  const QVariantMap suspended = suspendMusicForPaths({t.value("path").toString()}, true);
+  // defer library.changed fanout until forgetRemovedTrack removes this entry from the queue cleanly
+  batchTrashing = true;
+  if (!library.trashFile(id)) {
+    batchTrashing = false;
+    resumeSuspendedMusic(suspended);
+    return;
+  }
+  const bool removedCurrent =
+      suspended.value("active").toBool() && suspended.value("trackId").toString() == id;
+  if (removedCurrent) releaseSuspension(suspended, false);
+  forgetRemovedTrack(id, wasPaused);
+  if (!removedCurrent) resumeSuspendedMusic(suspended);
+  batchTrashing = false;
+  emit collectionsChanged();
+  emit recentChanged();
 }
+static bool isUnsafeClearPath(const QString &path, const QString &cleanHome,
+                              const QString &canonHome) {
+  if (path.isEmpty() || path.length() <= 3 || QDir(path).isRoot()) return true;
+  const QString norm = normalizedLocalPath(path);
+  const QString normHome = normalizedLocalPath(cleanHome);
+  const QString normCanonHome = normalizedLocalPath(canonHome);
+  if (norm == normHome || (!normCanonHome.isEmpty() && norm == normCanonHome)) return true;
+  // block ancestors of home (like /home or /Users) as well as home itself
+  const QString normPrefix = norm.endsWith('/') ? norm : norm + '/';
+  if ((!normHome.isEmpty() && normHome.startsWith(normPrefix)) ||
+      (!normCanonHome.isEmpty() && normCanonHome.startsWith(normPrefix)))
+    return true;
+  return false;
+}
+
+static bool resolveSafeClearFolder(const QString &rawTarget, QString &canonicalOut) {
+  const QString trimmed = rawTarget.trimmed();
+  if (trimmed.isEmpty()) return false;
+  const QFileInfo rawInfo(trimmed);
+  const QString cleanRaw = QDir::cleanPath(rawInfo.absoluteFilePath());
+  const QString canonical = QDir::cleanPath(rawInfo.canonicalFilePath());
+  if (canonical.isEmpty() || !QFileInfo(canonical).isDir()) return false;
+  const QString cleanHome = QDir::cleanPath(QFileInfo(QDir::homePath()).absoluteFilePath());
+  const QString canonHome = QDir::cleanPath(QFileInfo(QDir::homePath()).canonicalFilePath());
+  if (isUnsafeClearPath(cleanRaw, cleanHome, canonHome) ||
+      isUnsafeClearPath(canonical, cleanHome, canonHome))
+    return false;
+  canonicalOut = canonical;
+  return true;
+}
+
+static bool isVerifiedClearAudio(const QString &path, const QSet<QString> &indexedNormPaths) {
+  if (indexedNormPaths.contains(normalizedLocalPath(path))) return true;
+  static const QSet<QString> audioExts{"mp3", "flac", "ogg", "oga", "opus",
+                                       "m4a", "aac",  "wav", "webm"};
+  const QString ext = QFileInfo(path).suffix().toLower();
+  if (!audioExts.contains(ext)) return false;
+  auto ref = taggedFile(path);
+  if (!ref.isNull() && ref.audioProperties() &&
+      ref.audioProperties()->sampleRate() > 0 && ref.audioProperties()->channels() > 0)
+    return true;
+  // match library scanner fallback for aac/webm when taglib cannot parse container headers
+  if (ext == "aac" || ext == "webm") {
+    const QString ffprobe = Online::tool("ffprobe");
+    if (ffprobe.isEmpty()) return false;
+    QProcess probe;
+#ifdef Q_OS_WIN
+    configureToolProcess(&probe);
+#endif
+    probe.start(ffprobe, {"-v", "error", "-show_streams", "-of", "json", path});
+    if (!probe.waitForFinished(10000)) {
+      probe.kill();
+      probe.waitForFinished(1000);
+      return false;
+    }
+    if (probe.exitCode() != 0) return false;
+    const auto info = QJsonDocument::fromJson(probe.readAllStandardOutput()).toVariant().toMap();
+    bool hasAudio = false, hasVideo = false;
+    for (const auto &v : info["streams"].toList()) {
+      const auto stream = v.toMap();
+      if (stream["codec_type"] == "audio") hasAudio = true;
+      if (stream["codec_type"] == "video" && !stream["disposition"].toMap()["attached_pic"].toBool())
+        hasVideo = true;
+    }
+    return hasAudio && !hasVideo;
+  }
+  return false;
+}
+
+struct ClearAudioCandidate {
+  QString path;
+  QString normAbs;
+  QString normCanon;
+};
+
+static QVector<ClearAudioCandidate> collectClearCandidates(
+    const QString &canonicalTarget, const QSet<QString> &indexedNormPaths) {
+  const QString targetNorm = normalizedLocalPath(canonicalTarget);
+  const QString targetNormPrefix = targetNorm.endsWith('/') ? targetNorm : targetNorm + '/';
+  QVector<ClearAudioCandidate> out;
+  QSet<QString> seenCanon;
+  QDirIterator it(canonicalTarget, QDir::Files, QDirIterator::Subdirectories);
+  while (it.hasNext()) {
+    const QString path = it.next();
+    if (path.contains("/.sillyplayer/") || path.contains("/.sillyplayer-restore-"))
+      continue;
+    const QFileInfo fi = it.fileInfo();
+    if (fi.isSymLink()) continue;
+    const QString canonFile = QDir::cleanPath(fi.canonicalFilePath());
+    if (canonFile.isEmpty()) continue;
+    const QString normCanon = normalizedLocalPath(canonFile);
+    // keep symlinked subdirectories from escaping the resolved folder
+    if (!normCanon.startsWith(targetNormPrefix) || seenCanon.contains(normCanon))
+      continue;
+    seenCanon.insert(normCanon);
+    if (!isVerifiedClearAudio(canonFile, indexedNormPaths)) continue;
+    out.push_back({canonFile, normalizedLocalPath(fi.absoluteFilePath()), normCanon});
+  }
+  return out;
+}
+
+QVariantMap App::previewClearMusicFolder(const QString &folderPath) {
+  const QString rawTarget =
+      folderPath.trimmed().isEmpty() ? settings().value("musicDir").toString() : folderPath.trimmed();
+  QString canonicalTarget;
+  if (!resolveSafeClearFolder(rawTarget, canonicalTarget)) {
+    return {{"ok", false}, {"count", 0}, {"message", "Select a specific music subfolder before clearing it"}};
+  }
+  QSet<QString> indexedNormPaths;
+  for (const auto &v : s->rows("SELECT path FROM tracks WHERE deleted=0 AND mergedInto=''")) {
+    const QString p = v.toMap()["path"].toString();
+    if (p.isEmpty()) continue;
+    indexedNormPaths.insert(normalizedLocalPath(p));
+    const QString cp = QFileInfo(p).canonicalFilePath();
+    if (!cp.isEmpty()) indexedNormPaths.insert(normalizedLocalPath(cp));
+  }
+  const auto candidates = collectClearCandidates(canonicalTarget, indexedNormPaths);
+  return {{"ok", true}, {"count", candidates.size()}, {"path", canonicalTarget}};
+}
+
 QVariantMap App::clearMusicFolder(const QString &folderPath) {
-  if (library.scanning() || library.trashing() || library.inMaintenance() ||
-      sync.busy() || backup.busy()) {
+  if (batchTrashing || library.scanning() || library.trashing() || library.editing() ||
+      library.inMaintenance() || sync.busy() || backup.busy()) {
     const QString msg = "Wait for the current task to finish";
     emit error(msg);
     return {{"ok", false}, {"message", msg}};
   }
   const QString rawTarget =
       folderPath.trimmed().isEmpty() ? settings().value("musicDir").toString() : folderPath.trimmed();
-  const QString cleanTarget = QDir::cleanPath(QFileInfo(rawTarget).absoluteFilePath());
-  const QString home = QDir::cleanPath(QDir::homePath());
-  const QFileInfo dirInfo(cleanTarget);
-  if (cleanTarget.isEmpty() || !dirInfo.isDir() || cleanTarget == "/" ||
-      cleanTarget == home || cleanTarget.length() <= 3) {
+  QString canonicalTarget;
+  if (!resolveSafeClearFolder(rawTarget, canonicalTarget)) {
     const QString msg = "Select a specific music subfolder before clearing it";
     emit error(msg);
     return {{"ok", false}, {"message", msg}};
   }
-  static const QSet<QString> audioExts{"mp3", "flac", "ogg", "oga", "opus",
-                                       "m4a", "aac",  "wav", "webm", "mp4"};
-  QSet<QString> trashedPaths;
-  QStringList failedFiles;
-  QDirIterator it(cleanTarget, QDir::Files, QDirIterator::Subdirectories);
-  while (it.hasNext()) {
-    const QString path = it.next();
-    const QFileInfo fi(path);
-    if (!audioExts.contains(fi.suffix().toLower()))
-      continue;
-    QFile file(path);
-    if (file.moveToTrash())
-      trashedPaths.insert(QDir::cleanPath(fi.absoluteFilePath()));
-    else
-      failedFiles << fi.fileName() + ": " + file.errorString();
-  }
-  const QString prefix = cleanTarget.endsWith('/') ? cleanTarget : cleanTarget + '/';
-  QStringList removedIds;
+  // map indexed tracks before moving files because canonicalFilePath stops resolving once trashed
+  QHash<QString, QStringList> trackIdsByNormPath;
+  QSet<QString> indexedNormPaths;
   for (const auto &v : s->rows("SELECT id,path FROM tracks WHERE deleted=0 AND mergedInto=''")) {
     const auto row = v.toMap();
-    const QString trackPath = QDir::cleanPath(QFileInfo(row["path"].toString()).absoluteFilePath());
-    if (trackPath.startsWith(prefix) || trashedPaths.contains(trackPath))
-      removedIds << row["id"].toString();
+    const QString id = row["id"].toString();
+    const QString p = row["path"].toString();
+    if (id.isEmpty() || p.isEmpty()) continue;
+    const QString normAbs = normalizedLocalPath(p);
+    trackIdsByNormPath[normAbs].append(id);
+    indexedNormPaths.insert(normAbs);
+    const QString cp = QFileInfo(p).canonicalFilePath();
+    if (!cp.isEmpty()) {
+      const QString normCanon = normalizedLocalPath(cp);
+      if (normCanon != normAbs) trackIdsByNormPath[normCanon].append(id);
+      indexedNormPaths.insert(normCanon);
+    }
   }
+  const auto candidates = collectClearCandidates(canonicalTarget, indexedNormPaths);
+  QStringList candidatePaths;
+  candidatePaths.reserve(candidates.size());
+  for (const auto &c : candidates) candidatePaths << c.path;
+  // recheck resolved target right before touching files
+  QString verifiedTarget;
+  if (!resolveSafeClearFolder(rawTarget, verifiedTarget) || verifiedTarget != canonicalTarget) {
+    const QString msg = "Select a specific music subfolder before clearing it";
+    emit error(msg);
+    return {{"ok", false}, {"message", msg}};
+  }
+  const QVariantMap suspended = suspendMusicForPaths(candidatePaths, true);
+  int trashedCount = 0;
+  QSet<QString> trashedNormPaths;
+  QSet<QString> removedIdSet;
+  QStringList failedFiles;
+  for (const auto &c : candidates) {
+    QFile file(c.path);
+    if (file.moveToTrash()) {
+      ++trashedCount;
+      trashedNormPaths.insert(c.normAbs);
+      trashedNormPaths.insert(c.normCanon);
+      for (const auto &id : trackIdsByNormPath.value(c.normAbs)) removedIdSet.insert(id);
+      for (const auto &id : trackIdsByNormPath.value(c.normCanon)) removedIdSet.insert(id);
+    } else {
+      failedFiles << QFileInfo(c.path).fileName() + ": " + file.errorString();
+    }
+  }
+  const bool suspendedWasTrashed =
+      suspended.value("active").toBool() &&
+      (removedIdSet.contains(suspended.value("trackId").toString()) ||
+       trashedNormPaths.contains(normalizedLocalPath(suspended.value("path").toString())));
+  if (suspendedWasTrashed) releaseSuspension(suspended, false);
+  const QStringList removedIds(removedIdSet.begin(), removedIdSet.end());
+  bool indexUpdated = true;
   if (!removedIds.isEmpty()) {
-    library.removeRecords(removedIds);
-    removeTrashedFromQueue(removedIds);
-    emit collectionsChanged();
-    emit currentChanged();
-    emit queueChanged();
-    save();
+    batchTrashing = true;
+    indexUpdated = library.removeRecords(removedIds);
+    if (indexUpdated) {
+      removeTrashedFromQueue(
+          removedIds,
+          suspendedWasTrashed ? suspended.value("paused").toBool() : music.requestedPause());
+      batchTrashing = false;
+      emit collectionsChanged();
+      emit currentChanged();
+      emit queueChanged();
+      emit recentChanged();
+      save();
+    } else {
+      batchTrashing = false;
+      emit error("Files were moved to Trash, but the library index could not be updated. Rescan the library.");
+    }
   }
-  QString msg = QString("Moved %1 audio files to Trash").arg(trashedPaths.size());
+  if (suspended.value("active").toBool() && !suspendedWasTrashed)
+    resumeSuspendedMusic(suspended);
+  QString msg = QString("Moved %1 audio files to Trash").arg(trashedCount);
   if (!failedFiles.isEmpty())
     msg += QString(" · %1 failed").arg(failedFiles.size());
-  return {{"ok", failedFiles.isEmpty()},
-          {"trashed", trashedPaths.size()},
+  if (!indexUpdated)
+    msg += QStringLiteral(" · Index update failed, rescan library");
+  return {{"ok", failedFiles.isEmpty() && indexUpdated},
+          {"trashed", trashedCount},
           {"failed", failedFiles.size()},
+          {"indexUpdated", indexUpdated},
           {"message", msg}};
 }
 QVariantMap App::reinstateFolder(const QString &folderPath) {
@@ -1641,23 +2170,44 @@ QVariantMap App::resetDesktopLibrary(bool removeCachedMedia) {
 void App::removeLibraryTrack(const QString &id) {
   removeLibraryTracks({id});
 }
-void App::forgetRemovedTrack(const QString &id) {
-  const bool playing = current().value("id").toString() == id;
+void App::forgetRemovedTrack(const QString &id, bool preservePaused) {
+  const bool playing = currentTrackId() == id;
   const QString currentEntry = index >= 0 && index < entries.size() ? entries[index].toMap().value("entryId").toString() : QString();
   QString followingEntry;
   if (playing) for (int n=1;n<entries.size();++n) {
     const auto candidate = entries[(index+n)%entries.size()].toMap();
-    if (candidate.value("trackId").toString()!=id) { followingEntry=candidate.value("entryId").toString(); break; }
+    const QString candTrackId = candidate.value("trackId").toString();
+    if (candTrackId != id) {
+      const auto t = library.track(candTrackId);
+      if (!t.value("deleted").toBool() && t.value("available").toBool() && QFileInfo(t.value("path").toString()).isFile()) {
+        followingEntry = candidate.value("entryId").toString();
+        break;
+      }
+    }
   }
-  if (playing) music.stop();
+  if (playing) {
+    listening.flush();
+    music.releaseMediaFile();
+  }
   for (int i=entries.size()-1;i>=0;--i) if (entries[i].toMap().value("trackId").toString()==id) entries.removeAt(i);
   markQueueDirty();
   index = -1;
   if (!playing) for (int i=0;i<entries.size();++i) if (entries[i].toMap().value("entryId").toString()==currentEntry) index=i;
-  if (playing && !entries.isEmpty()) {
-    int nextIndex = 0;
-    for (int i=0;i<entries.size();++i) if (entries[i].toMap().value("entryId").toString()==followingEntry) nextIndex=i;
-    playIndex(nextIndex,true);
+  if (playing && !followingEntry.isEmpty() && !closing) {
+    int nextIndex = -1;
+    for (int i=0;i<entries.size();++i) if (entries[i].toMap().value("entryId").toString()==followingEntry) { nextIndex=i; break; }
+    if (nextIndex >= 0) {
+      if (preservePaused) {
+        index = nextIndex;
+        const auto nextTrack = current();
+        music.setTrackVolume(nextTrack.value("volumePercent", 100.0).toDouble());
+        music.setSpeed(nextTrack.value("speed", 1.0).toDouble(), nextTrack.value("nightcore", false).toBool());
+        listening.begin(nextTrack.value("id").toString());
+        music.load(nextTrack.value("path").toString(), {}, {}, 0, true);
+      } else {
+        playIndex(nextIndex, true);
+      }
+    }
   }
   emit currentChanged(); emit queueChanged(); save();
 }
@@ -1781,7 +2331,7 @@ QVariantMap App::importPlaylistM3u() {
   int unmatched = 0;
   for (const auto &entry : entries) {
     QString found;
-    if (!entry.path.isEmpty()) {
+    if (!entry.path.isEmpty() && !entry.path.contains("://")) {
       const QString clean = QDir::cleanPath(QFileInfo(entry.path).absoluteFilePath()).toLower();
       found = byPath.value(clean);
       if (found.isEmpty()) {
@@ -1815,17 +2365,26 @@ QVariantMap App::importPlaylistM3u() {
   const QString cid = createCollection(name, "playlist");
   if (cid.isEmpty())
     return {{"ok", false}, {"message", "Could not create imported playlist"}};
-  addTracksToCollection(cid, matchedIds, "duplicates");
+  const auto addedRes = addTracksToCollection(cid, matchedIds, "duplicates");
+  if (addedRes.value("status").toString() != "done") {
+    deleteCollection(cid);
+    const QString msg = addedRes.value("message").toString().isEmpty()
+                            ? QStringLiteral("Could not populate imported playlist")
+                            : addedRes.value("message").toString();
+    emit error(msg);
+    return {{"ok", false}, {"message", msg}};
+  }
+  const int addedCount = addedRes.value("added").toInt();
   QString msg = QString("Imported \"%1\" · %2 %3 matched")
                     .arg(name)
-                    .arg(matchedIds.size())
-                    .arg(matchedIds.size() == 1 ? "song" : "songs");
+                    .arg(addedCount)
+                    .arg(addedCount == 1 ? "song" : "songs");
   if (unmatched > 0)
     msg += QString(" · %1 not in library").arg(unmatched);
   return {{"ok", true},
           {"collectionId", cid},
           {"name", name},
-          {"matched", matchedIds.size()},
+          {"matched", addedCount},
           {"unmatched", unmatched},
           {"message", msg}};
 }
@@ -1849,7 +2408,7 @@ void App::applyEq(bool enabled, const QVariantList &gains, const QString &preset
   s->setSetting("eqGains", gains);
   if (!preset.isEmpty()) s->setSetting("eqPreset", preset);
   s->setSetting("eqStateUpdatedAt", stamp);
-  if (startedTx) s->db().commit();
+  if (startedTx && !s->db().commit()) s->db().rollback();
   recovery.requestSave();
   emit settingsChanged();
 }
@@ -2004,6 +2563,8 @@ QString App::time(double value) const {
          QString::number(n % 60).rightJustified(2, '0');
 }
 void App::save() {
+  const bool suspended =
+      suspendedWriteCount > 0 && (suspendedWriteGen == 0 || music.generation() == suspendedWriteGen);
   const bool queueChangedFlag = (savedQueueVersion != queueVersion);
   if (queueChangedFlag) reconcileQueueOrder();
   QVariantMap scalarSnapshot{
@@ -2011,9 +2572,10 @@ void App::save() {
       {"queueIndex", index},
       {"queueContext", m_context},
       {"queueSource", m_source},
-      {"position", music.position()},
       {"volume", music.volume()},
       {"youtubeVolume", youtube.volume()}};
+  if (!suspended)
+    scalarSnapshot.insert("position", music.position());
   QVariantMap updates;
   if (queueChangedFlag) {
     updates.insert("queue", entries);
@@ -2026,7 +2588,10 @@ void App::save() {
   const bool startedTx = s->db().transaction();
   for (auto it = updates.cbegin(); it != updates.cend(); ++it)
     s->setSetting(it.key(), it.value());
-  if (!startedTx || s->db().commit()) {
+  const bool committed = !startedTx || s->db().commit();
+  if (!committed) {
+    s->db().rollback();
+  } else {
     for (auto it = scalarSnapshot.cbegin(); it != scalarSnapshot.cend(); ++it)
       savedPlayback.insert(it.key(), it.value());
     if (queueChangedFlag) savedQueueVersion = queueVersion;

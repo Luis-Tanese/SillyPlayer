@@ -12,6 +12,7 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -302,8 +303,8 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                         ShuffleBlacklist(g, artists, saved, { editingArtists = null }) { selected ->
                             g.task {
                                 g.prefs.update {
-                                    if (artists) it.copy(excludedShuffleArtists = selected)
-                                    else it.copy(excludedShuffleTracks = selected)
+                                    if (artists) it.withShuffleBlacklist(artists = selected)
+                                    else it.withShuffleBlacklist(tracks = selected)
                                 }
                             }
                             editingArtists = null
@@ -773,17 +774,6 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
         ) {
             pickers.restore()
         }
-    val restorePreview by g.backup.approval.collectAsStateWithLifecycle()
-    restorePreview?.let { preview ->
-        Confirmation(
-            "Restore ${preview.first} ${if (preview.first == 1) "Song" else "Songs"}?",
-            "Verified archive · ${preview.second/(1024*1024)} MiB. Merges into your music folder without replacing existing edits.",
-            "Merge Library",
-            { g.backup.confirmRestore(false) },
-        ) {
-            g.backup.confirmRestore(true)
-        }
-    }
     missing?.let { rows ->
         AppModalDialog(
             onDismissRequest = { missing = null },
@@ -895,7 +885,8 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
     val pending by g.sync.pendingLink.collectAsStateWithLifecycle()
     var link by remember { mutableStateOf("") }
     var scanning by remember { mutableStateOf(false) }
-    var choosing by remember { mutableStateOf<Peer?>(null) }
+    var choosingPeerId by rememberSaveable { mutableStateOf<String?>(null) }
+    val choosing = choosingPeerId?.let { id -> peers.firstOrNull { it.id == id } }
     var unpair by remember { mutableStateOf<Peer?>(null) }
     LaunchedEffect(pending) { if (pending.isNotBlank()) link = pending }
     val connected by g.sync.connectedPeer.collectAsStateWithLifecycle()
@@ -915,8 +906,10 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
                         g.task {
                             val paired = g.sync.pair(scanned)
                             link = ""
-                            choosing = paired
+                            choosingPeerId = paired.id
                         }
+                    } else {
+                        g.message.value = "Sync is already in progress."
                     }
                 },
             )
@@ -925,14 +918,24 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            SettingsAction(tr("sync.scanQr"), "qr-code", primary = true) { scanning = true }
+            SettingsAction(tr("sync.scanQr"), "qr-code", enabled = !sync.busy, primary = true) {
+                if (sync.busy) g.message.value = "Sync is already in progress."
+                else scanning = true
+            }
             SettingsAction(tr("sync.pairDesktop"), "plus", link.isNotBlank() && !sync.busy) {
                 g.task {
                     val paired = g.sync.pair(link)
                     link = ""
-                    choosing = paired
+                    choosingPeerId = paired.id
                 }
             }
+        }
+        Choice(
+            tr("sync.shuffleBlacklist"),
+            prefs.syncShuffleBlacklist,
+            tr("sync.shuffleBlacklistHelp"),
+        ) { on ->
+            g.task { g.prefs.update { it.copy(syncShuffleBlacklist = on) } }
         }
         if (sync.busy) {
             val transferInfo =
@@ -964,7 +967,7 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SettingsAction(tr("sync.chooseMusic"), "list-music", !sync.busy) { choosing = peer }
+                SettingsAction(tr("sync.chooseMusic"), "list-music", !sync.busy) { choosingPeerId = peer.id }
                 SettingsAction(
                     if (sync.stage == "Paused") tr("sync.resume") else tr("sync.now"),
                     if (sync.stage == "Paused") "play" else "refresh-cw",
@@ -1047,7 +1050,7 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
             Action("Next", enabled = visibleConflictPage < lastConflictPage) { turnConflictPage(visibleConflictPage + 1) }
         }
     }
-    choosing?.let { peer -> SyncScopeDialog(g, peer, pickers) { choosing = null } }
+    choosing?.let { peer -> SyncScopeDialog(g, peer, pickers) { choosingPeerId = null } }
     unpair?.let { peer ->
         Confirmation(
             tr("sync.unpairName", "name" to peer.name),
@@ -1067,8 +1070,11 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
     val localTracks by g.library.tracks.collectAsStateWithLifecycle()
     val localCollections by g.library.collections.collectAsStateWithLifecycle()
     val localMembersByCol by g.library.membersByCollection.collectAsStateWithLifecycle()
-    var all by remember { mutableStateOf(peer.allMedia) }
-    var selected by remember {
+    var all by rememberSaveable(peer.id) { mutableStateOf(peer.allMedia) }
+    var selected by rememberSaveable(
+        peer.id,
+        stateSaver = listSaver(save = { it.toList() }, restore = { it.toSet() }),
+    ) {
         mutableStateOf(
             runCatching {
                 JsonCodec.parseToJsonElement(peer.selected)
@@ -1275,6 +1281,21 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun BackupRestorePrompt(g: Graph) {
+    val restorePreview by g.backup.approval.collectAsStateWithLifecycle()
+    restorePreview?.let { preview ->
+        Confirmation(
+            "Restore ${preview.first} ${if (preview.first == 1) "Song" else "Songs"}?",
+            "Verified archive · ${preview.second/(1024*1024)} MiB. Merges into your music folder without replacing existing edits.",
+            "Merge Library",
+            { g.backup.confirmRestore(false) },
+        ) {
+            g.backup.confirmRestore(true)
         }
     }
 }

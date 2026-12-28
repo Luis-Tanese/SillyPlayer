@@ -6,7 +6,7 @@ FocusScope {
     id: bar
     required property var shell
     readonly property bool compactVolume: bar.width <= 780
-    property real lastVolume: 70
+    property real lastVolume: music.volume > 0 ? music.volume : 70
     onCompactVolumeChanged: if (!compactVolume && volumePopup.opened) volumePopup.close()
     Connections {
         target: music
@@ -20,7 +20,9 @@ FocusScope {
     function stepVolume(deltaY) {
         if (!deltaY) return;
         const step = deltaY > 0 ? 5 : -5;
-        music.volume = Math.max(0, Math.min(100, Math.round(music.volume + step)));
+        // bottom bar stays capped at 100 unless boosted higher in the expanded player
+        const cap = Math.max(100, music.volume);
+        music.volume = Math.max(0, Math.min(cap, Math.round(music.volume + step)));
     }
     implicitHeight: 72
     Rectangle {
@@ -239,10 +241,10 @@ FocusScope {
                         }
                         Label {
                             text: Math.round(music.volume) + "%"
-                            color: Theme.muted
+                            color: music.volume > 100 ? Theme.accent : Theme.muted
                             font.pixelSize: 11
                             horizontalAlignment: Text.AlignRight
-                            Layout.preferredWidth: 34
+                            Layout.preferredWidth: 38
                         }
                     }
                 }

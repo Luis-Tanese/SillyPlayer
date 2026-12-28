@@ -186,6 +186,9 @@ bool SyncManager::apply(const QString &entity, const QString &key,
     for (const auto &field :
          {"title", "artist", "album", "albumArtist", "genre", "sourceUrl",
           "uploader", "videoTitle", "videoId", "sourceProvider", "sourceItemId"}) {
+      // keep existing desktop videoId when older android clients omit it from wire payloads
+      if (QString(field) == "videoId" && !old.isEmpty() && !p.contains("videoId"))
+        continue;
       const auto text = p.value(field, QString("")).toString();
       if (text.size() > 16384)
         return reject("Metadata field is too long");
@@ -193,6 +196,9 @@ bool SyncManager::apply(const QString &entity, const QString &key,
       args << text;
     }
     for (const auto &field : {"year", "number", "disc", "duration"}) {
+      // keep existing desktop disc number when older android clients omit it from wire payloads
+      if (QString(field) == "disc" && !old.isEmpty() && !p.contains("disc"))
+        continue;
       sets << QString(field) + "=?";
       args << p.value(field, 0);
     }
@@ -495,12 +501,13 @@ QVariantMap SyncManager::applyOperations(const QString &peer, const QVariantList
           !current.isEmpty() && !incoming.isEmpty() &&
           decode(current["payload"].toByteArray()).toMap() != incoming)
         key = uuid();
+      QVariantMap pendingAlias;
       if (key != remote) {
         s->exec("INSERT INTO sync_aliases VALUES(?,?,?,?) ON "
                 "CONFLICT(peer,entity,remote) DO UPDATE SET "
                 "canonical=excluded.canonical",
                 {peer, entity, remote, key});
-        aliases << QVariantMap{
+        pendingAlias = QVariantMap{
             {"entity", entity}, {"remote", remote}, {"canonical", key}};
         if (!incoming.isEmpty() &&
             (entity == "tracks" || entity == "collections" ||
@@ -583,25 +590,32 @@ QVariantMap SyncManager::applyOperations(const QString &peer, const QVariantList
       if (!mergedOrder && entity != "counters" && entity != "plays" &&
           json(payload) != json(currentPayload)) {
         if (payload.isNull() || !payload.isValid()) {
-          if (currentPayload.isValid() &&
+          if (currentPayload.isValid() && !currentPayload.isNull() &&
               (entity == "tracks" || revision != base))
             conflicts << "deletion";
         } else if (revision != base && current["author"].toString() != peer) {
-          auto old = baseline.toMap(), now = currentPayload.toMap(),
-               merged = now, desktopChoice = now;
-          for (auto it = incoming.cbegin(); it != incoming.cend(); ++it) {
-            if (it.value() == old.value(it.key()))
-              continue;
-            if (now.value(it.key()) != old.value(it.key()) &&
-                now.value(it.key()) != it.value())
-              conflicts << it.key();
-            else
-              desktopChoice[it.key()] = it.value();
-            merged[it.key()] = it.value();
+          if (currentPayload.isNull() || !currentPayload.isValid()) {
+            // preserve null local deletion and full phone payload instead of merging into an empty map
+            conflicts << "deletion";
+            currentPayload = QVariant();
+            payload = incoming;
+          } else {
+            auto old = baseline.toMap(), now = currentPayload.toMap(),
+                 merged = now, desktopChoice = now;
+            for (auto it = incoming.cbegin(); it != incoming.cend(); ++it) {
+              if (syncValuesEqual(it.value(), old.value(it.key())))
+                continue;
+              if (!syncValuesEqual(now.value(it.key()), old.value(it.key())) &&
+                  !syncValuesEqual(now.value(it.key()), it.value()))
+                conflicts << it.key();
+              else
+                desktopChoice[it.key()] = it.value();
+              merged[it.key()] = it.value();
+            }
+            payload = merged;
+            if (!conflicts.isEmpty())
+              currentPayload = desktopChoice;
           }
-          payload = merged;
-          if (!conflicts.isEmpty())
-            currentPayload = desktopChoice;
         }
       }
       QVariantMap response{{"opId", opId}, {"entity", entity}, {"key", key}};
@@ -639,6 +653,9 @@ QVariantMap SyncManager::applyOperations(const QString &peer, const QVariantList
       s->exec("UPDATE sync_control SET applying=0 WHERE id=1");
       if (!s->db().commit())
         throw std::runtime_error("Could not commit sync operation");
+      // emit aliases only after the op commits so rolled-back ops never remap the phone
+      if (!pendingAlias.isEmpty())
+        aliases << pendingAlias;
       results << response;
     } catch (const std::exception &e) {
       s->db().rollback();
@@ -958,4 +975,46 @@ QVariantMap SyncManager::mergeEqState(const QVariantMap &local, const QVariantMa
     if (!foundActive && deletedAt >= 0) win["preset"] = QStringLiteral("Custom");
   }
   return win;
+}
+QVariantMap SyncManager::mergeShuffleBlacklist(const QVariantMap &local, const QVariantMap &remote) {
+  auto normalize = [](const QVariantMap &raw) -> QVariantMap {
+    QStringList tracks;
+    QSet<QString> seenTracks;
+    for (const auto &v : raw.value("tracks").toList()) {
+      const QString id = v.toString().trimmed();
+      if (id.isEmpty() || seenTracks.contains(id)) continue;
+      seenTracks.insert(id);
+      tracks << id;
+    }
+    QStringList artists;
+    QSet<QString> seenArtists;
+    for (const auto &v : raw.value("artists").toList()) {
+      const QString name = v.toString().trimmed();
+      const QString key = name.toLower();
+      if (name.isEmpty() || seenArtists.contains(key)) continue;
+      seenArtists.insert(key);
+      artists << name;
+    }
+    return {
+        {"tracks", tracks},
+        {"artists", artists},
+        {"updatedAt", qMax<qint64>(0, raw.value("updatedAt").toLongLong())},
+    };
+  };
+  const auto l = normalize(local);
+  if (remote.isEmpty()) return l;
+  const auto r = normalize(remote);
+  const qint64 localAt = l.value("updatedAt").toLongLong();
+  const qint64 remoteAt = r.value("updatedAt").toLongLong();
+  // union pre-existing lists on the first sync when neither device has recorded an edit timestamp yet
+  if (localAt == 0 && remoteAt == 0) {
+    QVariantList tracks;
+    for (const auto &id : l.value("tracks").toStringList()) tracks << id;
+    for (const auto &id : r.value("tracks").toStringList()) tracks << id;
+    QVariantList artists;
+    for (const auto &name : l.value("artists").toStringList()) artists << name;
+    for (const auto &name : r.value("artists").toStringList()) artists << name;
+    return normalize({{"tracks", tracks}, {"artists", artists}, {"updatedAt", 0}});
+  }
+  return remoteAt > localAt ? r : l;
 }

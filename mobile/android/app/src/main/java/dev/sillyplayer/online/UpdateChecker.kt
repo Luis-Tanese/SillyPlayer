@@ -199,7 +199,8 @@ class UpdateChecker(private val g: Graph) {
         private const val RELEASES_API = "https://api.github.com/repos/Luis-Tanese/SillyPlayer/releases/latest"
         const val RELEASES_PAGE = "https://github.com/Luis-Tanese/SillyPlayer/releases"
         private const val CHANNEL_ID = "sillyplayer_updates"
-        private const val NOTIFICATION_ID = 43820
+        // keep separate from PlaybackService notification id 43820 so updates never overwrite media controls
+        private const val NOTIFICATION_ID = 43821
         private const val CHECK_INTERVAL_MS = 2L * 60L * 60L * 1000L
     }
 }

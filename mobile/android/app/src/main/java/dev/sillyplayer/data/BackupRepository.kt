@@ -80,6 +80,7 @@ class BackupRepository(private val g: Graph) {
                 val hex64 = Regex("[a-f0-9]{64}")
                 g.output(uri).use { raw ->
                     ZipOutputStream(BufferedOutputStream(raw, 256 * 1024)).use { zip ->
+                        var zipCorrupted = false
                         suspend fun add(source: String, kind: String, extension: String, knownHash: String = ""): String {
                             // reuse verified track/art SHA-256 when available to avoid reading every file twice over SAF
                             val hash =
@@ -90,44 +91,49 @@ class BackupRepository(private val g: Graph) {
                                     ?: "bin"
                             val name = "$kind/$hash.$ext"
                             if (name in assets) return name
-                            zip.putNextEntry(ZipEntry(name))
-                            val digest = MessageDigest.getInstance("SHA-256")
-                            var count = 0L
+                            // open and read the first chunk before emitting a zip header so unreadable files never corrupt the archive
                             g.input(source).use { input ->
-                                while (true) {
+                                val digest = MessageDigest.getInstance("SHA-256")
+                                var count = 0L
+                                var n = input.read(ioBuffer)
+                                zipCorrupted = true
+                                zip.putNextEntry(ZipEntry(name))
+                                while (n >= 0) {
                                     currentCoroutineContext().ensureActive()
-                                    val n = input.read(ioBuffer)
-                                    if (n < 0) break
-                                    zip.write(ioBuffer, 0, n)
-                                    digest.update(ioBuffer, 0, n)
-                                    count += n
-                                    if (kind == "media") done += n
-                                    val now = android.os.SystemClock.elapsedRealtime()
-                                    if (now - lastProgressAt >= 120L) {
-                                        lastProgressAt = now
-                                        val frac =
-                                            if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f)
-                                            else if (tracks.isNotEmpty()) (currentTrackIndex.toFloat() / tracks.size).coerceIn(0f, 1f)
-                                            else -1f
-                                        state.value =
-                                            BackupState(
-                                                true,
-                                                "Backing up audio ($currentTrackIndex/${tracks.size})",
-                                                frac,
-                                            )
+                                    if (n > 0) {
+                                        zip.write(ioBuffer, 0, n)
+                                        digest.update(ioBuffer, 0, n)
+                                        count += n
+                                        if (kind == "media") done += n
+                                        val now = android.os.SystemClock.elapsedRealtime()
+                                        if (now - lastProgressAt >= 120L) {
+                                            lastProgressAt = now
+                                            val frac =
+                                                if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f)
+                                                else if (tracks.isNotEmpty()) (currentTrackIndex.toFloat() / tracks.size).coerceIn(0f, 1f)
+                                                else -1f
+                                            state.value =
+                                                BackupState(
+                                                    true,
+                                                    "Backing up audio ($currentTrackIndex/${tracks.size})",
+                                                    frac,
+                                                )
+                                        }
                                     }
+                                    n = input.read(ioBuffer)
                                 }
-                            }
-                            zip.closeEntry()
-                            require(
-                                digest.digest().joinToString("") { "%02x".format(it) } == hash
-                            ) {
-                                "A file changed during backup"
-                            }
-                            assets[name] = buildJsonObject {
-                                put("path", name)
-                                put("sha256", hash)
-                                put("size", count)
+                                zip.closeEntry()
+                                require(
+                                    digest.digest().joinToString("") { "%02x".format(it) } == hash
+                                ) {
+                                    "A file changed during backup"
+                                }
+                                zipCorrupted = false
+                                assets[name] = buildJsonObject {
+                                    put("path", name)
+                                    put("sha256", hash)
+                                    put("size", count)
+                                }
                             }
                             return name
                         }
@@ -148,13 +154,21 @@ class BackupRepository(private val g: Graph) {
                                     add(track.uri, "media", fileName.substringAfterLast('.'), track.hash)
                                 } catch (e: kotlinx.coroutines.CancellationException) {
                                     throw e
-                                } catch (_: Exception) {
+                                } catch (e: Exception) {
+                                    if (zipCorrupted) throw e
                                     omitted += track.title
                                     continue
                                 }
                             val art =
                                 if (track.art.isNotBlank())
-                                    runCatching { add(track.art, "art", "img", track.artHash) }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault("")
+                                    try {
+                                        add(track.art, "art", "img", track.artHash)
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        if (zipCorrupted) throw e
+                                        ""
+                                    }
                                 else ""
                             val map = JsonCodec.encodeToJsonElement(track).jsonObject.toMutableMap()
                             for (key in
@@ -176,8 +190,14 @@ class BackupRepository(private val g: Graph) {
                         for (collection in collections) {
                             val art =
                                 if (collection.art.isNotBlank())
-                                    runCatching { add(collection.art, "art", "img") }
-                                        .getOrDefault("")
+                                    try {
+                                        add(collection.art, "art", "img")
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        if (zipCorrupted) throw e
+                                        ""
+                                    }
                                 else ""
                             covers += buildJsonObject {
                                 put("id", collection.id)
@@ -250,37 +270,63 @@ class BackupRepository(private val g: Graph) {
         var repaired = 0
     }
 
-    suspend fun restore(uri: String) = g.syncGate.withLock { restoreWithFileGate(uri) }
-
-    private suspend fun restoreWithFileGate(uri: String) = g.fileGate.withLock {
+    suspend fun restore(uri: String) {
         check(!state.value.busy)
-        state.value = BackupState(true, "Reading backup")
-        val stage = File(g.context.cacheDir, "restore-" + uuid()).also { it.mkdirs() }
+        var stage: File? = null
         val published = mutableListOf<String>()
         val publication = File(g.context.filesDir, "restore-publish.json")
         var committed = false
         var ownsJournal = false
+        var acquiredBusy = false
         try {
-            check(!publication.exists()) {
-                "Interrupted restore cleanup needs attention. Restore audio-folder access and restart SillyPlayer before restoring again."
-            }
-            ownsJournal = true
-            val archive = validateRestoreArchive(inspectRestoreArchive(uri))
-            extractRestoreArchive(uri, archive, stage)
+            val archive =
+                g.syncGate.withLock {
+                    g.fileGate.withLock {
+                        check(!state.value.busy)
+                        check(!g.resetting.value) { "Library reset is in progress" }
+                        check(!publication.exists()) {
+                            "Interrupted restore cleanup needs attention. Restore audio-folder access and restart SillyPlayer before restoring again."
+                        }
+                        state.value = BackupState(true, "Reading backup")
+                        acquiredBusy = true
+                        val dir = File(g.context.cacheDir, "restore-" + uuid()).also { it.mkdirs() }
+                        stage = dir
+                        val inspected = validateRestoreArchive(inspectRestoreArchive(uri))
+                        extractRestoreArchive(uri, inspected, dir)
+                        inspected
+                    }
+                }
+            // release syncGate and fileGate while waiting for user approval so indexing and folder picking never deadlock
             awaitRestoreApproval(archive)
-            val plan = buildRestorePlan(archive, stage, published, publication)
-            state.value = BackupState(true, "Saving restored library")
-            commitRestorePlan(plan)
-            committed = true
+            val plan =
+                g.syncGate.withLock {
+                    g.fileGate.withLock {
+                        check(!g.resetting.value) { "Library reset is in progress" }
+                        check(!publication.exists()) {
+                            "Interrupted restore cleanup needs attention. Restore audio-folder access and restart SillyPlayer before restoring again."
+                        }
+                        require(g.prefs.state.value.musicDir.isNotBlank()) { "Choose a restore destination in Settings" }
+                        ownsJournal = true
+                        val built = buildRestorePlan(archive, stage!!, published, publication)
+                        state.value = BackupState(true, "Saving restored library")
+                        commitRestorePlan(built)
+                        committed = true
+                        built
+                    }
+                }
             state.value = BackupState(false, "Completed", 1f,
                 "Restored ${plan.newTracks.size} songs · reused ${plan.reused} · repaired ${plan.repaired}")
         } catch (e: Exception) {
-            if (!committed) withContext(NonCancellable) {
-                for (value in published) runCatching {
-                    DocumentFile.fromSingleUri(g.context, Uri.parse(value))?.delete()
+            if (!committed && published.isNotEmpty()) withContext(NonCancellable) {
+                g.fileGate.withLock {
+                    for (value in published) runCatching {
+                        DocumentFile.fromSingleUri(g.context, Uri.parse(value))?.delete()
+                    }
                 }
             }
-            state.value = BackupState(message = e.message ?: "Restore failed", stage = "Failed")
+            if (acquiredBusy) {
+                state.value = BackupState(message = e.message ?: "Restore failed", stage = "Failed")
+            }
             throw e
         } finally {
             approval.value = null
@@ -289,7 +335,7 @@ class BackupRepository(private val g: Graph) {
                 if (ownsJournal && published.all {
                     g.dao.byUri(it) != null || DocumentFile.fromSingleUri(g.context, Uri.parse(it))?.exists() != true
                 }) publication.delete()
-                stage.deleteRecursively()
+                stage?.deleteRecursively()
             }
         }
     }
@@ -469,6 +515,7 @@ class BackupRepository(private val g: Graph) {
     private suspend fun awaitRestoreApproval(archive: RestoreArchive) {
         val decision = CompletableDeferred<Boolean>()
         restoreDecision = decision
+        state.value = BackupState(true, "Waiting for approval")
         approval.value = archive.rows.size to archive.total
         require(decision.await()) { "Restore cancelled" }
         approval.value = null

@@ -12,6 +12,7 @@
 #include <QDirIterator>
 #include <QImage>
 #include <QJsonDocument>
+#include <QSaveFile>
 #include <QScopeGuard>
 #include <QStorageInfo>
 #include <QStandardPaths>
@@ -45,6 +46,15 @@ static QString str(const TagLib::String &s) {
 }
 static QString filePath(const QString &p) {
   return QUrl(p).isLocalFile() ? QUrl(p).toLocalFile() : p;
+}
+static QString normalizedEditPath(const QString &path) {
+  if (path.isEmpty()) return {};
+  const QString clean = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+#ifdef Q_OS_WIN
+  return clean.toLower();
+#else
+  return clean;
+#endif
 }
 static QString identity(const QString &path) { return fileIdentity(path); }
 static QVariantMap readTrack(const QString &path, const QString &cache) {
@@ -201,10 +211,15 @@ static QVariantMap readTrack(const QString &path, const QString &cache) {
       m["art"] = QUrl::fromLocalFile(out).toString();
     } else {
       auto img = QImage::fromData(cover);
-      if (!img.isNull() &&
-          img.scaled(640, 640, Qt::KeepAspectRatio, Qt::SmoothTransformation)
-              .save(out, "JPG", 85))
-        m["art"] = QUrl::fromLocalFile(out).toString();
+      if (!img.isNull()) {
+        const auto scaled = img.scaled(640, 640, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        // write atomically so concurrent scan workers cannot corrupt shared cover files
+        QSaveFile saver(out);
+        if (saver.open(QIODevice::WriteOnly) && scaled.save(&saver, "JPG", 85) && saver.commit())
+          m["art"] = QUrl::fromLocalFile(out).toString();
+        else if (QFile::exists(out))
+          m["art"] = QUrl::fromLocalFile(out).toString();
+      }
     }
   }
   return m;
@@ -640,7 +655,8 @@ void Library::startScan(bool force) {
   }));
 }
 bool Library::applyTrack(const QVariantMap &data, const QString &root,
-                         bool managed, const QVariantMap &source) {
+                         bool managed, const QVariantMap &source,
+                         bool preserveFallback) {
   bool ok=true;
   auto sql=[&](const QString &query,const QVariantList &args=QVariantList{}) {
     if(ok) ok=s->exec(query,args);
@@ -656,7 +672,7 @@ bool Library::applyTrack(const QVariantMap &data, const QString &root,
   auto old = s->rows("SELECT * FROM tracks WHERE path=?", {data["path"]});
   if (old.isEmpty() && !data["identity"].toString().isEmpty()) {
     auto renamed = s->rows(
-        "SELECT * FROM tracks WHERE identity=? AND size=? AND mtime=?",
+        "SELECT * FROM tracks WHERE identity=? AND size=? AND mtime=? AND mergedInto=''",
         {data["identity"], data["size"], data["mtime"]});
     if (renamed.size() == 1 &&
         !QFile::exists(renamed[0].toMap()["path"].toString()))
@@ -698,12 +714,12 @@ bool Library::applyTrack(const QVariantMap &data, const QString &root,
       else if (f=="number" && prefMeta.value("trackNumber").toInt()>0) value=prefMeta["trackNumber"];
       else if (f=="disc" && prefMeta.value("discNumber").toInt()>0) value=prefMeta["discNumber"];
     }
-    if (f=="title" && data.value("fallbackTitle").toBool()) {
+    if (f=="title" && data.value("fallbackTitle").toBool() && preserveFallback && !data.value("_clearedTitle").toBool()) {
       const auto saved=previous["title"].toString();
       if (!saved.isEmpty()) value=saved;
       else if (!source["title"].toString().isEmpty()) value=source["title"];
     }
-    if (f=="artist" && data.value("fallbackArtist").toBool()) {
+    if (f=="artist" && data.value("fallbackArtist").toBool() && preserveFallback && !data.value("_clearedArtist").toBool()) {
       const auto saved=previous["artist"].toString();
       const auto metaArtist=source.value("musicMetadata").toMap().value("artist").toString().trimmed();
       if (!saved.isEmpty()) value=saved;
@@ -769,11 +785,14 @@ QVariantMap Library::reinstateFolder(const QString &folderPath) {
             {"message", "No audio files found in that folder"}};
 
   // match an existing watched root if this folder is inside one so track_roots stays accurate
+  const QString cleanKey = normalizedEditPath(clean);
   QString matchedRoot;
   for (const auto &v : s->rows("SELECT id,path FROM roots")) {
     const auto r = v.toMap();
-    const QString rp = QDir::cleanPath(QFileInfo(r["path"].toString()).absoluteFilePath());
-    if (clean == rp || clean.startsWith(rp + '/')) {
+    const QString rp = normalizedEditPath(r["path"].toString());
+    if (rp.isEmpty()) continue;
+    const QString prefix = rp.endsWith('/') ? rp : rp + '/';
+    if (cleanKey == rp || cleanKey.startsWith(prefix)) {
       matchedRoot = r["id"].toString();
       break;
     }
@@ -792,13 +811,13 @@ QVariantMap Library::reinstateFolder(const QString &folderPath) {
     const auto extracted = data.value("extractedSource").toMap();
     auto existing = s->rows("SELECT * FROM tracks WHERE path=?", {data["path"]});
     if (existing.isEmpty() && !data["identity"].toString().isEmpty()) {
-      auto moved = s->rows("SELECT * FROM tracks WHERE identity=? AND size=? AND mtime=?",
+      auto moved = s->rows("SELECT * FROM tracks WHERE identity=? AND size=? AND mtime=? AND mergedInto=''",
                            {data["identity"], data["size"], data["mtime"]});
       if (moved.size() == 1 && !QFile::exists(moved[0].toMap()["path"].toString()))
         existing = moved;
     }
     if (existing.isEmpty()) {
-      if (applyTrack(data, matchedRoot, false, extracted)) {
+      if (applyTrack(data, matchedRoot, matchedRoot.isEmpty(), extracted)) {
         ++reinstated;
         if (!extracted.isEmpty()) ++linksRestored;
         if (!data.value("art").toString().isEmpty()) ++coversRestored;
@@ -809,8 +828,10 @@ QVariantMap Library::reinstateFolder(const QString &folderPath) {
       continue;
     }
     const auto prev = existing.first().toMap();
+    if (!prev["mergedInto"].toString().isEmpty())
+      continue;
     const QString id = prev["id"].toString();
-    const bool wasDeleted = prev["deleted"].toBool() && prev["mergedInto"].toString() != "sync-deleted";
+    const bool wasDeleted = prev["deleted"].toBool();
     const bool wasUnavailable = !prev["available"].toBool();
     if (wasDeleted || wasUnavailable) {
       ok = s->exec("UPDATE tracks SET path=?,available=1,deleted=0 WHERE id=?", {data["path"], id}) && ok;
@@ -867,7 +888,9 @@ QVariantMap Library::reinstateFolder(const QString &folderPath) {
 void Library::importFile(const QString &path, const QVariantMap &source) {
   if(maintenance) { deferredImports.append({path,source}); return; }
   auto w = new QFutureWatcher<QVariantMap>(this);
+  const bool wasEditing = !edits.isEmpty();
   edits << w;
+  if (!wasEditing) emit editingChanged();
   auto c = cache;
   connect(w, &QFutureWatcher<QVariantMap>::finished, this, [this, w, source, path] {
     auto t = w->result();
@@ -883,6 +906,7 @@ void Library::importFile(const QString &path, const QVariantMap &source) {
     }
     edits.removeOne(w);
     w->deleteLater();
+    if (edits.isEmpty()) emit editingChanged();
   });
   w->setFuture(QtConcurrent::run([path, c] { return readTrack(path, c); }));
 }
@@ -916,7 +940,7 @@ bool Library::trashFiles(const QStringList &ids) {
       continue;
     }
     const auto path=t["path"].toString();
-    const auto key=QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+    const auto key=normalizedEditPath(path);
     const auto roots=s->rows("SELECT roots.path,roots.available,roots.device FROM roots JOIN track_roots ON roots.id=track_roots.root WHERE track_roots.track=?", {id});
     files << QVariantMap{{"id",id},{"path",path},{"key",key},{"title",t["title"]},{"roots",roots},{"identity",t["identity"]}};
   }
@@ -1131,14 +1155,31 @@ void Library::editTags(const QString &id, const QVariantMap &tags) {
   if(maintenance) { emit error("Wait for the current task to finish"); return; }
   if (m_trashing) { emit error("Wait for the current task to finish"); return; }
   auto t = track(id);
-  QString path = t["path"].toString(), c = cache;
+  if (t.isEmpty() || t.value("deleted").toBool() || !t.value("mergedInto").toString().isEmpty())
+    return;
+  const QString path = t["path"].toString(), c = cache;
+  if (path.isEmpty())
+    return;
+  const QString normPath = normalizedEditPath(path);
+  if (activeEditPaths.contains(normPath)) {
+    emit error("Wait for the current tag edit to finish");
+    return;
+  }
+  const bool clearedTitle = tags.contains("title") && tags.value("title").toString().trimmed().isEmpty();
+  const bool clearedArtist = tags.contains("artist") && tags.value("artist").toString().trimmed().isEmpty();
+  activeEditPaths.insert(normPath);
+  const QVariantMap writeToken = beforeFileWrite ? beforeFileWrite({path}) : QVariantMap{};
   auto w = new QFutureWatcher<QVariantMap>(this);
+  const bool wasEditing = !edits.isEmpty();
   edits << w;
-  connect(w, &QFutureWatcher<QVariantMap>::finished, this, [this, w] {
+  if (!wasEditing) emit editingChanged();
+  connect(w, &QFutureWatcher<QVariantMap>::finished, this, [this, w, writeToken, normPath, clearedTitle, clearedArtist] {
     auto t = w->result();
     if (t.contains("error"))
       emit error(t["error"].toString());
     else {
+      if (clearedTitle) t["_clearedTitle"] = true;
+      if (clearedArtist) t["_clearedArtist"] = true;
       const bool started=s->db().transaction();
       if(!started || !applyTrack(t) || !s->db().commit()) {
         if(started) s->db().rollback();
@@ -1146,8 +1187,11 @@ void Library::editTags(const QString &id, const QVariantMap &tags) {
       }
       emit changed();
     }
+    activeEditPaths.remove(normPath);
     edits.removeOne(w);
     w->deleteLater();
+    if (edits.isEmpty()) emit editingChanged();
+    if (afterFileWrite) afterFileWrite(writeToken);
   });
   w->setFuture(QtConcurrent::run([path, tags, c] {
     return writeTagsToFile(path, tags, c);
@@ -1160,22 +1204,39 @@ bool Library::editTagsBatch(const QStringList &ids, const QVariantMap &tags) {
     return false;
   }
   QList<QVariantMap> work;
-  QSet<QString> seen;
+  QStringList paths;
+  QSet<QString> seen, batchNormPaths;
   for (const auto &id : ids) {
     if (seen.contains(id))
       continue;
     seen.insert(id);
     const auto t = track(id);
-    if (t.isEmpty() || t.value("deleted").toBool())
+    if (t.isEmpty() || t.value("deleted").toBool() || !t.value("mergedInto").toString().isEmpty())
       continue;
-    work << QVariantMap{{"id", id}, {"path", t["path"]}, {"title", t["title"]}, {"tags", tags}};
+    const QString path = t["path"].toString();
+    if (path.isEmpty())
+      continue;
+    const QString normPath = normalizedEditPath(path);
+    if (activeEditPaths.contains(normPath)) {
+      emit error("Wait for the current tag edit to finish");
+      return false;
+    }
+    batchNormPaths.insert(normPath);
+    work << QVariantMap{{"id", id}, {"path", path}, {"title", t["title"]}, {"tags", tags}};
+    paths << path;
   }
   if (work.isEmpty())
     return false;
+  const bool clearedTitle = tags.contains("title") && tags.value("title").toString().trimmed().isEmpty();
+  const bool clearedArtist = tags.contains("artist") && tags.value("artist").toString().trimmed().isEmpty();
+  activeEditPaths.unite(batchNormPaths);
+  const QVariantMap writeToken = beforeFileWrite ? beforeFileWrite(paths) : QVariantMap{};
   auto w = new QFutureWatcher<QVariantMap>(this);
+  const bool wasEditing = !edits.isEmpty();
   edits << w;
+  if (!wasEditing) emit editingChanged();
   const QString c = cache;
-  connect(w, &QFutureWatcher<QVariantMap>::finished, this, [this, w] {
+  connect(w, &QFutureWatcher<QVariantMap>::finished, this, [this, w, writeToken, batchNormPaths, clearedTitle, clearedArtist] {
     const auto res = w->result();
     const auto updated = res.value("updated").toList();
     auto failures = res.value("failures").toList();
@@ -1186,7 +1247,10 @@ bool Library::editTagsBatch(const QStringList &ids, const QVariantMap &tags) {
       for (const auto &item : updated) {
         if (!ok)
           break;
-        ok = applyTrack(item.toMap());
+        auto mapped = item.toMap();
+        if (clearedTitle) mapped["_clearedTitle"] = true;
+        if (clearedArtist) mapped["_clearedArtist"] = true;
+        ok = applyTrack(mapped);
         if (ok)
           saved++;
       }
@@ -1207,8 +1271,11 @@ bool Library::editTagsBatch(const QStringList &ids, const QVariantMap &tags) {
                             {"failed", failures.size()},
                             {"failures", failures},
                             {"message", msg}});
+    activeEditPaths.subtract(batchNormPaths);
     edits.removeOne(w);
     w->deleteLater();
+    if (edits.isEmpty()) emit editingChanged();
+    if (afterFileWrite) afterFileWrite(writeToken);
   });
   w->setFuture(QtConcurrent::run([work, c] {
     QVariantList updated, failures;
@@ -1232,22 +1299,33 @@ bool Library::cleanTitles(const QStringList &ids) {
     return false;
   }
   QList<QVariantMap> work;
-  QSet<QString> seen;
+  QStringList paths;
+  QSet<QString> seen, batchNormPaths;
   for (const auto &id : ids) {
     if (seen.contains(id))
       continue;
     seen.insert(id);
     const auto t = track(id);
-    if (t.isEmpty() || t.value("deleted").toBool())
+    if (t.isEmpty() || t.value("deleted").toBool() || !t.value("mergedInto").toString().isEmpty())
+      continue;
+    const QString path = t["path"].toString();
+    if (path.isEmpty())
       continue;
     const QString oldTitle = t.value("title").toString();
     const QString cleaned = cleanSongTitle(oldTitle);
     if (cleaned == oldTitle)
       continue;
+    const QString normPath = normalizedEditPath(path);
+    if (activeEditPaths.contains(normPath)) {
+      emit error("Wait for the current tag edit to finish");
+      return false;
+    }
+    batchNormPaths.insert(normPath);
     work << QVariantMap{{"id", id},
-                        {"path", t["path"]},
+                        {"path", path},
                         {"title", oldTitle},
                         {"tags", QVariantMap{{"title", cleaned}}}};
+    paths << path;
   }
   if (work.isEmpty()) {
     emit batchEditFinished({{"updated", 0},
@@ -1256,10 +1334,14 @@ bool Library::cleanTitles(const QStringList &ids) {
                             {"message", "All selected titles are already clean"}});
     return false;
   }
+  activeEditPaths.unite(batchNormPaths);
+  const QVariantMap writeToken = beforeFileWrite ? beforeFileWrite(paths) : QVariantMap{};
   auto w = new QFutureWatcher<QVariantMap>(this);
+  const bool wasEditing = !edits.isEmpty();
   edits << w;
+  if (!wasEditing) emit editingChanged();
   const QString c = cache;
-  connect(w, &QFutureWatcher<QVariantMap>::finished, this, [this, w] {
+  connect(w, &QFutureWatcher<QVariantMap>::finished, this, [this, w, writeToken, batchNormPaths] {
     const auto res = w->result();
     const auto updated = res.value("updated").toList();
     auto failures = res.value("failures").toList();
@@ -1291,8 +1373,11 @@ bool Library::cleanTitles(const QStringList &ids) {
                             {"failed", failures.size()},
                             {"failures", failures},
                             {"message", msg}});
+    activeEditPaths.subtract(batchNormPaths);
     edits.removeOne(w);
     w->deleteLater();
+    if (edits.isEmpty()) emit editingChanged();
+    if (afterFileWrite) afterFileWrite(writeToken);
   });
   w->setFuture(QtConcurrent::run([work, c] {
     QVariantList updated, failures;

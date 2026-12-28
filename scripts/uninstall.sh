@@ -4,16 +4,20 @@ install_root="${SILLYPLAYER_INSTALL_ROOT:-$HOME/.local}"
 target="$install_root/opt/sillyplayer"
 data="${XDG_DATA_HOME:-$HOME/.local/share}/SillyPlayer/SillyPlayer"
 uid="$(id -u)"
+is_sillyplayer_pid() {
+  local pid="$1"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && [[ "$(cat "/proc/$pid/comm" 2>/dev/null || true)" == "sillyplayer" ]]
+}
 for instance_lock in "$data/instance.lock" "$target/bin/data/instance.lock"; do
   if [[ -f "$instance_lock" ]]; then
     read -r pid < "$instance_lock" || true
-    if [[ "${pid:-}" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+    if is_sillyplayer_pid "${pid:-}"; then
       kill -TERM "$pid" 2>/dev/null || true
       for _ in $(seq 1 25); do
-        kill -0 "$pid" 2>/dev/null || break
+        is_sillyplayer_pid "$pid" || break
         sleep 0.1
       done
-      if kill -0 "$pid" 2>/dev/null; then
+      if is_sillyplayer_pid "$pid"; then
         kill -KILL "$pid" 2>/dev/null || true
         sleep 0.2
       fi
@@ -29,12 +33,14 @@ if command -v pkill >/dev/null 2>&1 && pgrep -u "$uid" -x sillyplayer >/dev/null
   pkill -KILL -u "$uid" -x sillyplayer >/dev/null 2>&1 || true
   sleep 0.2
 fi
-if [[ -f "$data/instance.lock" ]]; then
-  read -r pid < "$data/instance.lock" || true
-  if [[ "${pid:-}" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-    printf 'Could not close running SillyPlayer (PID %s); exit it before uninstalling.\n' "$pid" >&2; exit 1
+for instance_lock in "$data/instance.lock" "$target/bin/data/instance.lock"; do
+  if [[ -f "$instance_lock" ]]; then
+    read -r pid < "$instance_lock" || true
+    if is_sillyplayer_pid "${pid:-}"; then
+      printf 'Could not close running SillyPlayer (PID %s); exit it before uninstalling.\n' "$pid" >&2; exit 1
+    fi
   fi
-fi
+done
 rm -f -- "$install_root/bin/sillyplayer" "$install_root/share/applications/sillyplayer.desktop" "$install_root/share/icons/hicolor/512x512/apps/sillyplayer.png"
 rm -f -- "$install_root/share/icons/hicolor/256x256/apps/sillyplayer.png"
 rm -rf -- "$target"

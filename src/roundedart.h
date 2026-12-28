@@ -61,6 +61,7 @@ public:
         img = img.scaled(target, target, Qt::KeepAspectRatio, Qt::SmoothTransformation);
       }
       if (size) *size = img.size();
+      if (onDecoded) onDecoded();
       return img;
     }
 

@@ -81,6 +81,8 @@ private:
   double lastDuration = 0.0;
   bool hasActivity = false;
   quint64 lookupGen = 0;
+  enum class CoverStage { None, Lookup, Upload };
+  CoverStage activeCoverStage = CoverStage::None;
 
   void tryConnect();
   void scheduleReconnect(bool reset = false);

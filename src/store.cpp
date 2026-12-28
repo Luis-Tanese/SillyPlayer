@@ -324,7 +324,8 @@ bool Store::exec(const QString &sql, const QVariantList &args) {
     if (sql.contains("settings",Qt::CaseInsensitive)) {
       const QString key = args.isEmpty() ? QString() : args.first().toString();
       static const QStringList volatileKeys{"position","listeningSession","queue","queueOrder","queueIndex","queueContext","queueSource"};
-      if (key.isEmpty() || !volatileKeys.contains(key)) ++settingsRev;
+      const bool isVolatileLiteral = sql.contains("VALUES('listeningSession'", Qt::CaseInsensitive);
+      if (!isVolatileLiteral && (key.isEmpty() || !volatileKeys.contains(key))) ++settingsRev;
     }
     if((sql.contains("tracks",Qt::CaseInsensitive)||sql.contains("collections",Qt::CaseInsensitive)||sql.contains("members",Qt::CaseInsensitive)) &&
        !sql.startsWith("UPDATE tracks SET speed=",Qt::CaseInsensitive) &&

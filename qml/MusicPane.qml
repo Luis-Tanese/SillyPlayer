@@ -55,8 +55,18 @@ Item {
         }
         return false;
     }
-    function rowKey(track) { return track.memberId || track.id; }
+    function rowKey(track) { return track ? (track.memberId || track.id || "") : ""; }
     function clearSelection() { selectedKeys = ({}); selectionMode = false; selectionAnchor = ""; }
+    onSelectionModeChanged: if (!selectionMode) maybeReleaseBulkActions()
+    function maybeReleaseBulkActions() {
+        if (!pane.selectionMode && (!bulkActionsLoader.item || !bulkActionsLoader.item.keepAlive)) {
+            // defer unload a tick so dialogs finish closing cleanly in Qt 6 without a dangling popup
+            Qt.callLater(function() {
+                if (!pane.selectionMode && (!bulkActionsLoader.item || !bulkActionsLoader.item.keepAlive))
+                    pane.bulkKeepAlive = false;
+            });
+        }
+    }
     readonly property bool allSelected: visibleTracks.length > 0 && visibleTracks.every(t => !!selectedKeys[rowKey(t)])
     function toggleAll() {
         if (allSelected) { let keys = Object.assign({}, selectedKeys); visibleTracks.forEach(t => delete keys[rowKey(t)]); selectedKeys = keys; selectionAnchor = ""; }
@@ -72,14 +82,18 @@ Item {
         songs.forceActiveFocus();
         const modified = !!(modifiers & (Qt.ControlModifier | Qt.ShiftModifier));
         if (!selectionMode && !modified) return false;
+        const key = rowKey(track);
+        const at = key ? visibleTracks.findIndex(t => rowKey(t) === key) : -1;
+        if (at < 0) return true;
         selectionMode = true; cancelReorder();
         let keys = Object.assign({}, selectedKeys);
-        const key = rowKey(track);
-        const at = visibleTracks.findIndex(t => rowKey(t) === key);
         const anchor = visibleTracks.findIndex(t => rowKey(t) === selectionAnchor);
         if ((modifiers & Qt.ShiftModifier) && anchor >= 0) {
             if (!(modifiers & Qt.ControlModifier)) keys = ({});
-            for (let i=Math.min(at,anchor); i<=Math.max(at,anchor); ++i) keys[rowKey(visibleTracks[i])] = true;
+            for (let i = Math.min(at, anchor); i <= Math.max(at, anchor); ++i) {
+                const row = visibleTracks[i];
+                if (row) keys[rowKey(row)] = true;
+            }
         } else {
             if (keys[key]) delete keys[key]; else keys[key] = true;
             selectionAnchor = key;
@@ -122,6 +136,7 @@ Item {
     }
     Loader {
         id: bulkActionsLoader
+        objectName: "bulkActionsLoader"
         readonly property bool wantActive: pane.selectionMode || pane.bulkKeepAlive
         onWantActiveChanged: {
             if (wantActive) setSource("qrc:/qml/BulkActions.qml", { musicPane: pane, shell: pane.shell });
@@ -129,14 +144,8 @@ Item {
         }
         Connections {
             target: bulkActionsLoader.item
-            function onModalActiveChanged() {
-                if (bulkActionsLoader.item && !bulkActionsLoader.item.modalActive && !pane.selectionMode) {
-                    // defer unload a tick so dialogs finish closing cleanly in Qt 6 without a dangling popup
-                    Qt.callLater(function() {
-                        if (!pane.selectionMode && (!bulkActionsLoader.item || !bulkActionsLoader.item.modalActive))
-                            pane.bulkKeepAlive = false;
-                    });
-                }
+            function onKeepAliveChanged() {
+                pane.maybeReleaseBulkActions();
             }
         }
     }
@@ -144,8 +153,13 @@ Item {
         pane.bulkKeepAlive = true;
         if (!bulkActionsLoader.item)
             bulkActionsLoader.setSource("qrc:/qml/BulkActions.qml", { musicPane: pane, shell: pane.shell });
-        if (bulkActionsLoader.item)
+        if (bulkActionsLoader.item) {
             bulkActionsLoader.item.run(action);
+            if (!bulkActionsLoader.item.keepAlive)
+                pane.bulkKeepAlive = false;
+        } else {
+            pane.bulkKeepAlive = false;
+        }
     }
     function focusSearch() {
         if (emptyLibrary) return;
@@ -284,6 +298,7 @@ Item {
         function onTracksUpdated(patches) {
             for(const id in patches)for(const row of pane.tracksById[id] || [])Object.assign(row,patches[id]);
             songModel.patchTracks(patches);
+            folderTrackModel.patchTracks(patches);
             // membership changes affect Liked Songs only
             // ordinary song lists, artist/album groups and the saved playback queue keep their order
             if(pane.collectionId === "liked") {
@@ -731,7 +746,7 @@ Item {
                             onTriggered: pane.bulkAction("remove")
                         }
                         AppMenuItem { labelKey: "music.bulk.removeFromLibrary"; enabled: !library.scanning && !library.trashing; onTriggered: pane.bulkAction("library") }
-                        AppMenuItem { objectName: "bulkTrash"; labelKey: "music.bulk.moveToTrash"; enabled: !library.trashing && !app.backup.busy; onTriggered: pane.bulkAction("trash") }
+                        AppMenuItem { objectName: "bulkTrash"; labelKey: "music.bulk.moveToTrash"; enabled: !library.scanning && !library.trashing && !app.backup.busy; onTriggered: pane.bulkAction("trash") }
                     }
                 }
             }
@@ -924,8 +939,15 @@ Item {
         readonly property bool wantActive: shell.expanded
         visible: wantActive
         onWantActiveChanged: {
-            if (wantActive) setSource("qrc:/qml/ExpandedPlayer.qml", { musicPane: pane, shell: pane.shell });
-            else source = "";
+            if (wantActive) {
+                if (!item || source.toString() !== "qrc:/qml/ExpandedPlayer.qml")
+                    setSource("qrc:/qml/ExpandedPlayer.qml", { musicPane: pane, shell: pane.shell });
+            } else {
+                // defer unload a tick so button/dialog handlers and popups finish unwinding before destroying ExpandedPlayer
+                Qt.callLater(function() {
+                    if (!expandedPlayerLoader.wantActive) expandedPlayerLoader.source = "";
+                });
+            }
         }
         Component.onCompleted: if (wantActive) setSource("qrc:/qml/ExpandedPlayer.qml", { musicPane: pane, shell: pane.shell })
     }

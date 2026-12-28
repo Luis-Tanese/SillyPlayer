@@ -24,6 +24,59 @@ internal fun upcomingPlaybackQueue(entries: List<QueueEntry>, index: Int, mode: 
     return List(order.size) { offset -> byId.getValue(order[(at + offset) % order.size]) }
 }
 
+// hide excluded entries from the visible queue while Smart Shuffle is active unless every song is excluded
+internal fun visibleUpcomingPlaybackQueue(
+    entries: List<QueueEntry>,
+    index: Int,
+    mode: Int,
+    shuffle: List<String>,
+    smartShuffle: Boolean,
+    isExcluded: (dev.sillyplayer.data.Track) -> Boolean,
+): List<QueueEntry> {
+    val full = upcomingPlaybackQueue(entries, index, mode, shuffle)
+    if (mode != 2 || !smartShuffle || full.isEmpty()) return full
+    val anyEligible = full.any { !isExcluded(it.track) }
+    if (!anyEligible) return full
+    return full.filterIndexed { pos, entry -> pos == 0 || !isExcluded(entry.track) }
+}
+
+// resolve next or previous target index while skipping Smart Shuffle exclusions unless every track is excluded
+internal fun smartShuffleStepTarget(
+    entries: List<QueueEntry>,
+    currentIndex: Int,
+    shuffleOrder: List<String>,
+    forward: Boolean,
+    isExcluded: (dev.sillyplayer.data.Track) -> Boolean,
+): Pair<Int, Boolean> {
+    if (entries.isEmpty()) return -1 to false
+    val order = normalizedQueueShuffle(shuffleOrder, entries)
+    val currentId = entries[currentIndex.coerceIn(entries.indices)].id
+    val at = order.indexOf(currentId).coerceAtLeast(0)
+    val idxById = entries.withIndex().associate { it.value.id to it.index }
+    val anyEligible = entries.any { !isExcluded(it.track) }
+    if (!anyEligible) {
+        val nextAt = if (forward) (at + 1) % order.size else (at - 1 + order.size) % order.size
+        return idxById.getValue(order[nextAt]) to false
+    }
+    if (forward) {
+        for (pos in (at + 1) until order.size) {
+            val idx = idxById.getValue(order[pos])
+            if (!isExcluded(entries[idx].track)) return idx to false
+        }
+        // all remaining tracks ahead are excluded so caller should reshuffle before advancing
+        for (offset in 1..order.size) {
+            val idx = idxById.getValue(order[(at + offset) % order.size])
+            if (!isExcluded(entries[idx].track)) return idx to true
+        }
+    } else {
+        for (offset in 1..order.size) {
+            val idx = idxById.getValue(order[(at - offset + order.size) % order.size])
+            if (!isExcluded(entries[idx].track)) return idx to false
+        }
+    }
+    return currentIndex.coerceIn(entries.indices) to false
+}
+
 // start a fresh shuffle on every selection, keeping the current occurrence first
 internal fun shuffledQueueOrder(entries: List<QueueEntry>, index: Int,
     previous: List<String>, random: kotlin.random.Random = kotlin.random.Random.Default): List<String> {

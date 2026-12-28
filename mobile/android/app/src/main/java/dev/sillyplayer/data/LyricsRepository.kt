@@ -4,13 +4,18 @@ import dev.sillyplayer.BuildConfig
 import dev.sillyplayer.Graph
 import dev.sillyplayer.media.NativeMedia
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
@@ -198,7 +203,10 @@ class LyricsRepository(private val g: Graph) {
     private val _state = MutableStateFlow(LyricsUiState())
     val state: StateFlow<LyricsUiState> = _state.asStateFlow()
 
-    private val inFlight = ConcurrentHashMap.newKeySet<String>()
+    private val fetchGen = AtomicLong(0)
+    private val offsetGen = AtomicLong(0)
+    private val offsetSeqByTrack = ConcurrentHashMap<String, Long>()
+    private val offsetMutex = Mutex()
     private var fetchJob: Job? = null
     private var searchJob: Job? = null
     @Volatile private var rateLimitedUntilMs = 0L
@@ -208,7 +216,32 @@ class LyricsRepository(private val g: Graph) {
     private val negativeCacheTtlMs = 7L * 24 * 60 * 60 * 1000
     private val maxResponseBytes = 2 * 1024 * 1024
 
+    init {
+        g.scope.launch {
+            g.prefs.state
+                .map { it.privateMode }
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    if (enabled) {
+                        fetchGen.incrementAndGet()
+                        fetchJob?.cancel()
+                        searchJob?.cancel()
+                        _state.update {
+                            it.copy(
+                                loading = false,
+                                searching = false,
+                                searchResults = emptyList(),
+                                status = if (it.loading) "" else it.status,
+                                searchError = if (it.searching) "Private mode is enabled" else it.searchError,
+                            )
+                        }
+                    }
+                }
+        }
+    }
+
     fun loadForTrack(track: Track?, forceOnline: Boolean = false) {
+        val gen = fetchGen.incrementAndGet()
         currentTrack = track
         fetchJob?.cancel()
         if (track == null || track.id.isBlank()) {
@@ -216,42 +249,53 @@ class LyricsRepository(private val g: Graph) {
             return
         }
         val trackChanged = _state.value.trackId != track.id
+        if (trackChanged) {
+            // reset synchronously so nudgeOffset never reads the previous track's offset
+            _state.value = LyricsUiState(trackId = track.id)
+        }
+        val startOffsetGen = offsetGen.get()
         fetchJob =
             g.scope.launch {
                 val existing = g.dao.lyrics(track.id)
+                if (gen != fetchGen.get() || currentTrack?.id != track.id) return@launch
                 if (trackChanged) {
-                    _state.value =
-                        LyricsUiState(
-                            trackId = track.id,
-                            offsetMs = existing?.offsetMs ?: 0,
+                    val offsetUnchanged = offsetGen.get() == startOffsetGen
+                    _state.update {
+                        if (it.trackId != track.id) it
+                        else it.copy(
+                            offsetMs = if (offsetUnchanged) (existing?.offsetMs ?: 0) else it.offsetMs,
                             picked = existing?.picked ?: false,
                             suppressed = existing?.suppressed ?: false,
                         )
+                    }
                 }
 
                 if (!forceOnline) {
                     if (existing != null && existing.lyrics.isNotBlank()) {
-                        applyLoaded(track, existing.lyrics, existing.source, existing.offsetMs, existing.picked, existing.suppressed)
+                        val offset = if (offsetGen.get() == startOffsetGen) existing.offsetMs else _state.value.offsetMs
+                        applyLoaded(track, existing.lyrics, existing.source, offset, existing.picked, existing.suppressed, gen)
                         return@launch
                     }
                     // check embedded tags on demand if local uri is available
                     val embedded = readEmbedded(track)
+                    if (gen != fetchGen.get() || currentTrack?.id != track.id) return@launch
                     if (embedded.isNotBlank()) {
                         val parsed = LyricsParser.parse(embedded, track.duration)
+                        val offset = if (offsetGen.get() == startOffsetGen) (existing?.offsetMs ?: 0) else _state.value.offsetMs
                         val row =
                             TrackLyrics(
                                 track = track.id,
                                 lyrics = embedded,
                                 isSynced = parsed.synced,
                                 source = "embedded",
-                                offsetMs = existing?.offsetMs ?: 0,
+                                offsetMs = offset,
                                 picked = existing?.picked ?: false,
                                 suppressed = existing?.suppressed ?: false,
                                 fetchedAt = System.currentTimeMillis(),
                                 updatedAt = System.currentTimeMillis(),
                             )
                         persist(row)
-                        applyLoaded(track, row.lyrics, row.source, row.offsetMs, row.picked, row.suppressed)
+                        applyLoaded(track, row.lyrics, row.source, row.offsetMs, row.picked, row.suppressed, gen)
                         return@launch
                     }
                     if (existing?.suppressed == true || existing?.picked == true) return@launch
@@ -259,26 +303,37 @@ class LyricsRepository(private val g: Graph) {
                     if (!prefs.autoFetchLyrics || prefs.privateMode) return@launch
                     val now = System.currentTimeMillis()
                     if (existing != null && existing.fetchedAt > 0L && (now - existing.fetchedAt) < negativeCacheTtlMs) {
-                        _state.update { it.copy(loading = false, status = "No lyrics found", error = "") }
+                        _state.update {
+                            if (it.trackId != track.id) it
+                            else it.copy(loading = false, status = "No lyrics found", error = "")
+                        }
                         return@launch
                     }
                 } else {
                     if (g.prefs.state.value.privateMode) {
-                        _state.update { it.copy(loading = false, error = "Private mode is enabled") }
+                        _state.update {
+                            if (it.trackId != track.id) it
+                            else it.copy(loading = false, error = "Private mode is enabled")
+                        }
                         return@launch
                     }
                 }
 
-                fetchOnline(track, forceOnline)
+                fetchOnline(track, forceOnline, gen, existing)
             }
     }
 
     fun reloadCurrent() {
         val track = currentTrack ?: return
+        val gen = fetchGen.get()
         g.scope.launch {
             val row = g.dao.lyrics(track.id)
-            if (row == null) _state.update { it.copy(lines = emptyList(), rawText = "", synced = false, source = "", picked = false, suppressed = false, offsetMs = 0) }
-            else applyLoaded(track, row.lyrics, row.source, row.offsetMs, row.picked, row.suppressed)
+            if (gen != fetchGen.get() || currentTrack?.id != track.id) return@launch
+            if (row == null) _state.update {
+                if (it.trackId != track.id) it
+                else it.copy(lines = emptyList(), rawText = "", synced = false, source = "", picked = false, suppressed = false, offsetMs = 0)
+            }
+            else applyLoaded(track, row.lyrics, row.source, row.offsetMs, row.picked, row.suppressed, gen)
         }
     }
 
@@ -290,14 +345,23 @@ class LyricsRepository(private val g: Graph) {
     fun setOffsetMs(ms: Int) {
         val track = currentTrack ?: return
         val clamped = ms.coerceIn(-30000, 30000)
-        _state.update { it.copy(offsetMs = clamped) }
+        val seq = offsetGen.incrementAndGet()
+        offsetSeqByTrack[track.id] = seq
+        _state.update { if (it.trackId != track.id) it else it.copy(offsetMs = clamped) }
         g.scope.launch {
-            val cur = g.dao.lyrics(track.id) ?: TrackLyrics(track = track.id)
-            persist(cur.copy(offsetMs = clamped, updatedAt = System.currentTimeMillis()))
+            offsetMutex.withLock {
+                if (offsetSeqByTrack[track.id] != seq) return@withLock
+                val cur = g.dao.lyrics(track.id) ?: TrackLyrics(track = track.id)
+                persist(cur.copy(offsetMs = clamped, updatedAt = System.currentTimeMillis()))
+            }
         }
     }
 
-    fun nudgeOffset(deltaMs: Int) = setOffsetMs(_state.value.offsetMs + deltaMs)
+    fun nudgeOffset(deltaMs: Int) {
+        val track = currentTrack ?: return
+        val base = if (_state.value.trackId == track.id) _state.value.offsetMs else 0
+        setOffsetMs(base + deltaMs)
+    }
 
     fun calibrateLineNow(index: Int, positionMs: Long) {
         val st = _state.value
@@ -327,6 +391,10 @@ class LyricsRepository(private val g: Graph) {
                         builder.addQueryParameter("q", q)
                     }
                     val body = getJson(builder.build().toString())
+                    if (g.prefs.state.value.privateMode) {
+                        _state.update { it.copy(searching = false, searchResults = emptyList(), searchError = "Private mode is enabled") }
+                        return@launch
+                    }
                     val arr = JsonCodec.parseToJsonElement(body).jsonArray
                     val items =
                         arr.mapNotNull { el ->
@@ -370,6 +438,9 @@ class LyricsRepository(private val g: Graph) {
         val item = _state.value.searchResults.getOrNull(index) ?: return
         val text = item.syncedLyrics.ifBlank { item.plainLyrics }
         if (text.isBlank()) return
+        val gen = fetchGen.incrementAndGet()
+        offsetSeqByTrack[track.id] = offsetGen.incrementAndGet()
+        fetchJob?.cancel()
         g.scope.launch {
             val parsed = LyricsParser.parse(text, track.duration)
             val now = System.currentTimeMillis()
@@ -385,14 +456,18 @@ class LyricsRepository(private val g: Graph) {
                     fetchedAt = now,
                     updatedAt = now,
                 )
-            persist(row)
-            applyLoaded(track, text, "lrclib", 0, true, false)
+            offsetMutex.withLock { persist(row) }
+            applyLoaded(track, text, "lrclib", 0, true, false, gen)
         }
     }
 
     fun saveManualLyrics(text: String) {
         val track = currentTrack ?: return
         val trimmed = text.trim()
+        val gen = fetchGen.incrementAndGet()
+        fetchJob?.cancel()
+        val initialOffset = if (_state.value.trackId == track.id) _state.value.offsetMs else 0
+        offsetSeqByTrack[track.id] = offsetGen.incrementAndGet()
         g.scope.launch {
             val parsed = LyricsParser.parse(trimmed, track.duration)
             val now = System.currentTimeMillis()
@@ -402,19 +477,22 @@ class LyricsRepository(private val g: Graph) {
                     lyrics = trimmed,
                     isSynced = parsed.synced,
                     source = if (trimmed.isEmpty()) "" else "manual",
-                    offsetMs = _state.value.offsetMs,
+                    offsetMs = initialOffset,
                     picked = trimmed.isNotEmpty(),
                     suppressed = false,
                     fetchedAt = now,
                     updatedAt = now,
                 )
-            persist(row)
-            applyLoaded(track, row.lyrics, row.source, row.offsetMs, row.picked, false)
+            offsetMutex.withLock { persist(row) }
+            applyLoaded(track, row.lyrics, row.source, row.offsetMs, row.picked, false, gen)
         }
     }
 
     fun clearLyrics(suppressAuto: Boolean = false) {
         val track = currentTrack ?: return
+        val gen = fetchGen.incrementAndGet()
+        offsetSeqByTrack[track.id] = offsetGen.incrementAndGet()
+        fetchJob?.cancel()
         g.scope.launch {
             val now = System.currentTimeMillis()
             val row =
@@ -429,17 +507,24 @@ class LyricsRepository(private val g: Graph) {
                     fetchedAt = now,
                     updatedAt = now,
                 )
-            persist(row)
-            applyLoaded(track, "", "", 0, false, suppressAuto)
+            offsetMutex.withLock { persist(row) }
+            applyLoaded(track, "", "", 0, false, suppressAuto, gen)
         }
     }
 
     fun setSuppressed(suppress: Boolean) {
         val track = currentTrack ?: return
-        _state.update { it.copy(suppressed = suppress) }
+        fetchGen.incrementAndGet()
+        fetchJob?.cancel()
+        _state.update {
+            if (it.trackId != track.id) it
+            else it.copy(suppressed = suppress, loading = false, status = if (it.loading) "" else it.status)
+        }
         g.scope.launch {
-            val cur = g.dao.lyrics(track.id) ?: TrackLyrics(track = track.id)
-            persist(cur.copy(suppressed = suppress, updatedAt = System.currentTimeMillis()))
+            offsetMutex.withLock {
+                val cur = g.dao.lyrics(track.id) ?: TrackLyrics(track = track.id)
+                persist(cur.copy(suppressed = suppress, updatedAt = System.currentTimeMillis()))
+            }
         }
     }
 
@@ -448,10 +533,20 @@ class LyricsRepository(private val g: Graph) {
         g.library.journal("lyrics", row.track, JsonCodec.encodeToJsonElement(row))
     }
 
-    private fun applyLoaded(track: Track, text: String, source: String, offsetMs: Int, picked: Boolean, suppressed: Boolean) {
+    private fun applyLoaded(
+        track: Track,
+        text: String,
+        source: String,
+        offsetMs: Int,
+        picked: Boolean,
+        suppressed: Boolean,
+        expectedGen: Long,
+    ) {
+        if (expectedGen != fetchGen.get() || currentTrack?.id != track.id) return
         val parsed = LyricsParser.parse(text, track.duration)
         _state.update {
-            it.copy(
+            if (it.trackId != track.id) it
+            else it.copy(
                 trackId = track.id,
                 lines = parsed.lines,
                 rawText = text,
@@ -479,12 +574,15 @@ class LyricsRepository(private val g: Graph) {
         }.getOrDefault("")
     }
 
-    private suspend fun fetchOnline(track: Track, force: Boolean) {
-        if (!inFlight.add(track.id)) return
+    private suspend fun fetchOnline(track: Track, force: Boolean, gen: Long, existing: TrackLyrics?) {
         try {
+            if (gen != fetchGen.get() || currentTrack?.id != track.id) return
             val now = System.currentTimeMillis()
             if (!force && rateLimitedUntilMs > now) {
-                _state.update { it.copy(loading = false, status = "Lyrics lookup paused briefly (rate limit)") }
+                _state.update {
+                    if (it.trackId != track.id) it
+                    else it.copy(loading = false, status = "Lyrics lookup paused briefly (rate limit)")
+                }
                 return
             }
             val title = cleanSongTitle(track.title).trim()
@@ -496,7 +594,10 @@ class LyricsRepository(private val g: Graph) {
                     ?.trim()
                     .orEmpty()
 
-            _state.update { it.copy(loading = true, status = "Looking up lyrics…", error = "") }
+            _state.update {
+                if (it.trackId != track.id) it
+                else it.copy(loading = true, status = "Looking up lyrics…", error = "")
+            }
 
             var chosen = ""
             if (artist.isNotEmpty()) {
@@ -506,14 +607,31 @@ class LyricsRepository(private val g: Graph) {
                         .addQueryParameter("artist_name", artist)
                 if (track.album.isNotBlank()) b.addQueryParameter("album_name", track.album.trim())
                 if (track.duration > 1.0) b.addQueryParameter("duration", track.duration.roundToInt().toString())
-                runCatching { getJson(b.build().toString()) }.onSuccess { body ->
-                    val o = JsonCodec.parseToJsonElement(body).jsonObject
-                    val synced = o["syncedLyrics"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                    val plain = o["plainLyrics"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                    val candidate = synced.ifBlank { plain }
-                    if (candidate.isNotBlank() && LyricsParser.isPlausible(LyricsParser.parse(candidate, track.duration), track.duration))
-                        chosen = candidate
+                runCatching { getJson(b.build().toString()) }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .onSuccess { body ->
+                        val o = JsonCodec.parseToJsonElement(body).jsonObject
+                        val synced = o["syncedLyrics"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val plain = o["plainLyrics"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val candidate = synced.ifBlank { plain }
+                        if (candidate.isNotBlank() && LyricsParser.isPlausible(LyricsParser.parse(candidate, track.duration), track.duration))
+                            chosen = candidate
+                    }
+            }
+
+            currentCoroutineContext().ensureActive()
+            val prefsBeforeSearch = g.prefs.state.value
+            if (gen != fetchGen.get() || currentTrack?.id != track.id) return
+            if (prefsBeforeSearch.privateMode || (!force && !prefsBeforeSearch.autoFetchLyrics)) {
+                _state.update {
+                    if (it.trackId != track.id) it
+                    else it.copy(
+                        loading = false,
+                        status = "",
+                        error = if (prefsBeforeSearch.privateMode) "Private mode is enabled" else "",
+                    )
                 }
+                return
             }
 
             if (chosen.isBlank() && System.currentTimeMillis() >= rateLimitedUntilMs) {
@@ -555,36 +673,81 @@ class LyricsRepository(private val g: Graph) {
                 chosen = bestSynced.ifBlank { bestPlain }
             }
 
-            if (currentTrack?.id != track.id) return
+            currentCoroutineContext().ensureActive()
+            val prefsBeforePersist = g.prefs.state.value
+            if (gen != fetchGen.get() || currentTrack?.id != track.id) return
+            if (prefsBeforePersist.privateMode || (!force && !prefsBeforePersist.autoFetchLyrics)) {
+                _state.update {
+                    if (it.trackId != track.id) it
+                    else it.copy(
+                        loading = false,
+                        status = "",
+                        error = if (prefsBeforePersist.privateMode) "Private mode is enabled" else "",
+                    )
+                }
+                return
+            }
+
             val ts = System.currentTimeMillis()
             if (chosen.isNotBlank()) {
                 val parsed = LyricsParser.parse(chosen, track.duration)
-                val row =
-                    TrackLyrics(
-                        track = track.id,
-                        lyrics = chosen,
-                        isSynced = parsed.synced,
-                        source = "lrclib",
-                        offsetMs = _state.value.offsetMs,
-                        picked = false,
-                        suppressed = false,
-                        fetchedAt = ts,
-                        updatedAt = ts,
-                    )
-                persist(row)
-                applyLoaded(track, chosen, "lrclib", row.offsetMs, false, false)
+                val savedRow =
+                    offsetMutex.withLock {
+                        if (gen != fetchGen.get() || currentTrack?.id != track.id) return@withLock null
+                        val currentOffset =
+                            if (_state.value.trackId == track.id) _state.value.offsetMs
+                            else (g.dao.lyrics(track.id)?.offsetMs ?: existing?.offsetMs ?: 0)
+                        val row =
+                            TrackLyrics(
+                                track = track.id,
+                                lyrics = chosen,
+                                isSynced = parsed.synced,
+                                source = "lrclib",
+                                offsetMs = currentOffset,
+                                picked = false,
+                                suppressed = false,
+                                fetchedAt = ts,
+                                updatedAt = ts,
+                            )
+                        persist(row)
+                        row
+                    } ?: return
+                applyLoaded(track, chosen, "lrclib", savedRow.offsetMs, false, false, gen)
             } else {
-                val row = TrackLyrics(track = track.id, offsetMs = _state.value.offsetMs, fetchedAt = ts, updatedAt = ts)
-                persist(row)
-                _state.update { it.copy(loading = false, status = "No lyrics found", error = "") }
+                // never wipe existing or user-picked lyrics when an online lookup misses
+                val latest =
+                    offsetMutex.withLock {
+                        if (gen != fetchGen.get() || currentTrack?.id != track.id) return@withLock null
+                        val dbRow = g.dao.lyrics(track.id) ?: existing
+                        val hasExisting = dbRow != null && (dbRow.lyrics.isNotBlank() || dbRow.picked)
+                        if (hasExisting) {
+                            true
+                        } else {
+                            val currentOffset =
+                                if (_state.value.trackId == track.id) _state.value.offsetMs
+                                else (dbRow?.offsetMs ?: 0)
+                            val row = TrackLyrics(track = track.id, offsetMs = currentOffset, fetchedAt = ts, updatedAt = ts)
+                            persist(row)
+                            false
+                        }
+                    } ?: return
+                _state.update {
+                    if (it.trackId != track.id) it
+                    else it.copy(
+                        loading = false,
+                        status = if (latest) "No newer lyrics found" else "No lyrics found",
+                        error = "",
+                    )
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (currentTrack?.id == track.id)
-                _state.update { it.copy(loading = false, status = "", error = e.message ?: "Could not fetch lyrics") }
-        } finally {
-            inFlight.remove(track.id)
+            if (gen == fetchGen.get() && currentTrack?.id == track.id)
+                _state.update {
+                    if (it.trackId != track.id) it
+                    else it.copy(loading = false, status = "", error = e.message ?: "Could not fetch lyrics")
+                }
         }
     }
 

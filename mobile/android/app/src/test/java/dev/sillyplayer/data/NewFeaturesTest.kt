@@ -697,4 +697,657 @@ class NewFeaturesTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun listenBrainzHttp400RetriesEntriesIndividuallyAndPreservesGoodListens() {
+        val batch =
+            listOf(
+                dev.sillyplayer.online.PendingScrobble("listenbrainz", "Good 1", "Artist", "", 120, 1700000001L),
+                dev.sillyplayer.online.PendingScrobble("listenbrainz", "Bad Entry", "Artist", "", 120, 1700000002L),
+                dev.sillyplayer.online.PendingScrobble("listenbrainz", "Good 3", "Artist", "", 120, 1700000003L),
+                dev.sillyplayer.online.PendingScrobble("listenbrainz", "Good 4", "Artist", "", 120, 1700000004L),
+            )
+        val accepted = mutableListOf<String>()
+        val outcome =
+            dev.sillyplayer.online.submitListenBrainzWithFallback(batch) { items ->
+                if (items.any { it.title == "Bad Entry" }) 400
+                else {
+                    accepted += items.map { it.title }
+                    200
+                }
+            }
+        assertFalse(outcome.authRejected)
+        assertEquals(setOf(0, 1, 2, 3), outcome.droppedIndices)
+        assertEquals(listOf("Good 1", "Good 3", "Good 4"), accepted)
+
+        // server 500 mid-retry keeps remaining entries queued
+        var calls = 0
+        val partial =
+            dev.sillyplayer.online.submitListenBrainzWithFallback(batch) { items ->
+                calls++
+                when {
+                    items.size > 1 -> 400
+                    calls == 4 -> 500
+                    items.single().title == "Bad Entry" -> 400
+                    else -> 200
+                }
+            }
+        assertFalse(partial.authRejected)
+        assertEquals(setOf(0, 1), partial.droppedIndices)
+
+        // auth 401 mid-retry stops immediately and flags rejection
+        calls = 0
+        val authFail =
+            dev.sillyplayer.online.submitListenBrainzWithFallback(batch) { items ->
+                calls++
+                when {
+                    items.size > 1 -> 400
+                    calls == 3 -> 401
+                    else -> 200
+                }
+            }
+        assertTrue(authFail.authRejected)
+        assertEquals(setOf(0), authFail.droppedIndices)
+
+        // single-entry 400 drops directly without redundant retry
+        var singleAttempts = 0
+        val singleOutcome =
+            dev.sillyplayer.online.submitListenBrainzWithFallback(listOf(batch[1])) {
+                singleAttempts++
+                400
+            }
+        assertEquals(1, singleAttempts)
+        assertEquals(setOf(0), singleOutcome.droppedIndices)
+    }
+
+    @Test
+    fun smartShuffleHidesAndSkipsBlacklistedTracksOnNextAndPrevious() {
+        val entries =
+            listOf("a", "b", "c", "d", "e").map { id ->
+                QueueEntry(id = "e-$id", track = Track(id = id, title = "Song $id", artist = "Artist $id"), trackId = id)
+            }
+        val exclTracks = setOf("c")
+        val exclArtists = setOf("artist d")
+        val isExcl: (Track) -> Boolean = { t ->
+            dev.sillyplayer.media.isExcludedFromSmartShuffle(t, exclTracks, exclArtists)
+        }
+        val order =
+            dev.sillyplayer.media.smartShuffledQueueOrder(
+                entries = entries,
+                index = 0,
+                previous = emptyList(),
+                lastPlayedByTrack = emptyMap(),
+                random = kotlin.random.Random(1),
+                excludedTrackIds = exclTracks,
+                excludedArtists = setOf("Artist d"),
+            )
+        // full shuffle order keeps all 5 entries with excluded parked at the end
+        assertEquals(5, order.size)
+        assertEquals(setOf("e-c", "e-d"), order.takeLast(2).toSet())
+
+        // visible upcoming queue hides excluded tracks during Smart Shuffle
+        val visible = dev.sillyplayer.media.visibleUpcomingPlaybackQueue(entries, 0, 2, order, true, isExcl)
+        assertEquals(3, visible.size)
+        assertTrue(visible.none { it.trackId == "c" || it.trackId == "d" })
+
+        // stepping backward from index 0 skips the excluded tail parked at the end
+        val (prevIdx, _) = dev.sillyplayer.media.smartShuffleStepTarget(entries, 0, order, forward = false, isExcluded = isExcl)
+        assertFalse(isExcl(entries[prevIdx].track))
+
+        // stepping forward from the last eligible entry triggers reshuffle instead of entering the excluded tail
+        val lastEligibleId = order[2]
+        val lastEligibleIdx = entries.indexOfFirst { it.id == lastEligibleId }
+        val (nextIdx, needsReshuffle) =
+            dev.sillyplayer.media.smartShuffleStepTarget(entries, lastEligibleIdx, order, forward = true, isExcluded = isExcl)
+        assertTrue(needsReshuffle)
+        assertFalse(isExcl(entries[nextIdx].track))
+
+        // when every track is excluded, visible queue and stepping fall back to all tracks
+        val allExcl: (Track) -> Boolean = { true }
+        assertEquals(5, dev.sillyplayer.media.visibleUpcomingPlaybackQueue(entries, 0, 2, order, true, allExcl).size)
+        val (fallbackIdx, fallbackReshuffle) =
+            dev.sillyplayer.media.smartShuffleStepTarget(entries, 0, order, forward = true, isExcluded = allExcl)
+        assertFalse(fallbackReshuffle)
+        assertTrue(fallbackIdx in entries.indices)
+    }
+
+    private fun testUrlFingerprint(url: String): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+
+    @Test
+    fun transferAudioCleansUpAndIgnoresStaleSparseSlicesFileOnRetry() {
+        val payload = ByteArray(600 * 1024) { ((it * 29 + 3) and 0xFF).toByte() }
+        val failSlice = java.util.concurrent.atomic.AtomicBoolean(true)
+        val saw416 = java.util.concurrent.atomic.AtomicBoolean(false)
+        val rangeRe = Regex("bytes=(\\d+)-(\\d*)")
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
+                val range = request.getHeader("Range").orEmpty()
+                val match = rangeRe.matchEntire(range)
+                    ?: return okhttp3.mockwebserver.MockResponse().setResponseCode(400)
+                val start = match.groupValues[1].toInt()
+                if (start >= payload.size) {
+                    saw416.set(true)
+                    return okhttp3.mockwebserver.MockResponse()
+                        .setResponseCode(416)
+                        .setHeader("ETag", "\"v1\"")
+                        .setHeader("Content-Range", "bytes */${payload.size}")
+                }
+                if (failSlice.get() && start > 0) {
+                    return okhttp3.mockwebserver.MockResponse().setResponseCode(404)
+                }
+                val endRaw = match.groupValues[2]
+                val end = if (endRaw.isEmpty()) payload.size - 1 else endRaw.toInt().coerceAtMost(payload.size - 1)
+                val slice = payload.copyOfRange(start, end + 1)
+                return okhttp3.mockwebserver.MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("ETag", "\"v1\"")
+                    .setHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .setBody(okio.Buffer().write(slice))
+            }
+        }
+        server.start()
+        val tempDir = java.nio.file.Files.createTempDirectory("silly-slices-test").toFile()
+        try {
+            val out = java.io.File(tempDir, "song.mp3")
+            val slicesFile = java.io.File(tempDir, "song.mp3.slices")
+            val validator = java.io.File(tempDir, "song.mp3.etag")
+            val url = server.url("/song.mp3").toString()
+            val http = okhttp3.OkHttpClient()
+
+            kotlinx.coroutines.runBlocking {
+                // non-transient 404 aborts the parallel slice immediately after the 256 KiB probe
+                var failed = false
+                try {
+                    dev.sillyplayer.online.transferAudio(http, url, emptyMap(), out, youtube = false) { _, _ -> }
+                } catch (e: dev.sillyplayer.sync.SyncHttpException) {
+                    failed = e.status == 404
+                }
+                assertTrue(failed)
+                assertEquals(256L * 1024L, out.length())
+                assertFalse(slicesFile.exists())
+
+                // retrying against a healthy server resumes cleanly to the exact bytes
+                failSlice.set(false)
+                dev.sillyplayer.online.transferAudio(http, url, emptyMap(), out, youtube = false) { _, _ -> }
+                assertFalse(saw416.get())
+                assertFalse(slicesFile.exists())
+                assertEquals(payload.size.toLong(), out.length())
+                assertArrayEquals(payload, out.readBytes())
+
+                // leftover staging file alongside a zero-padded full-length file must force a clean restart
+                out.writeBytes(ByteArray(payload.size))
+                validator.writeText("\"v1\"")
+                slicesFile.writeBytes(ByteArray(128))
+                saw416.set(false)
+                dev.sillyplayer.online.transferAudio(http, url, emptyMap(), out, youtube = false) { _, _ -> }
+                assertFalse(saw416.get())
+                assertFalse(slicesFile.exists())
+                assertEquals(payload.size.toLong(), out.length())
+                assertArrayEquals(payload, out.readBytes())
+            }
+        } finally {
+            tempDir.deleteRecursively()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun transferAudioTruncatesBeforeProbeRetryToAvoidDuplicateBytes() {
+        val payload = ByteArray(100_000) { ((it * 37 + 13) and 0xFF).toByte() }
+        val prefixLen = 30_000
+        val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val wrotePartialDuringFirstAttempt = java.util.concurrent.atomic.AtomicBoolean(false)
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
+                if (request.getHeader("Range") != "bytes=$prefixLen-") {
+                    return okhttp3.mockwebserver.MockResponse().setResponseCode(400)
+                }
+                val attempt = attempts.incrementAndGet()
+                val tail = payload.copyOfRange(prefixLen, payload.size)
+                val resp = okhttp3.mockwebserver.MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("ETag", "\"v1\"")
+                    .setHeader("Content-Range", "bytes $prefixLen-${payload.size - 1}/${payload.size}")
+                    .setBody(okio.Buffer().write(tail))
+                if (attempt == 1) {
+                    resp.setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY)
+                }
+                return resp
+            }
+        }
+        server.start()
+        val tempDir = java.nio.file.Files.createTempDirectory("silly-probe-retry-test").toFile()
+        try {
+            val url = server.url("/track.mp3").toString()
+            val out = java.io.File(tempDir, "track.mp3")
+            out.writeBytes(payload.copyOfRange(0, prefixLen))
+            java.io.File(tempDir, "track.mp3.etag").writeText("\"v1\"")
+            java.io.File(tempDir, "track.mp3.source").writeText(testUrlFingerprint(url))
+            val http = okhttp3.OkHttpClient()
+
+            kotlinx.coroutines.runBlocking {
+                dev.sillyplayer.online.transferAudio(http, url, emptyMap(), out, youtube = false) { done, _ ->
+                    if (attempts.get() == 1 && done > prefixLen) {
+                        wrotePartialDuringFirstAttempt.set(true)
+                    }
+                }
+            }
+            assertEquals(2, attempts.get())
+            assertTrue(wrotePartialDuringFirstAttempt.get())
+            assertEquals(payload.size.toLong(), out.length())
+            assertArrayEquals(payload, out.readBytes())
+        } finally {
+            tempDir.deleteRecursively()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun transferAudioRestartsFromZeroOnResumedEtagMismatch() {
+        val oldPayload = ByteArray(100_000) { 0x11.toByte() }
+        val newPayload = ByteArray(120_000) { ((it * 19 + 5) and 0xFF).toByte() }
+        val prefixLen = 40_000
+        val requestedRanges = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val rangeRe = Regex("bytes=(\\d+)-(\\d*)")
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
+                val range = request.getHeader("Range").orEmpty()
+                requestedRanges += range
+                val match = rangeRe.matchEntire(range)
+                    ?: return okhttp3.mockwebserver.MockResponse().setResponseCode(400)
+                val start = match.groupValues[1].toInt()
+                val endRaw = match.groupValues[2]
+                val end = if (endRaw.isEmpty()) newPayload.size - 1 else endRaw.toInt().coerceAtMost(newPayload.size - 1)
+                val slice = newPayload.copyOfRange(start, end + 1)
+                // ignore If-Range and return partial bytes with a changed ETag
+                return okhttp3.mockwebserver.MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("ETag", "\"new\"")
+                    .setHeader("Content-Range", "bytes $start-$end/${newPayload.size}")
+                    .setBody(okio.Buffer().write(slice))
+            }
+        }
+        server.start()
+        val tempDir = java.nio.file.Files.createTempDirectory("silly-etag-mismatch-test").toFile()
+        try {
+            val url = server.url("/etag.mp3").toString()
+            val out = java.io.File(tempDir, "etag.mp3")
+            val validator = java.io.File(tempDir, "etag.mp3.etag")
+            out.writeBytes(oldPayload.copyOfRange(0, prefixLen))
+            validator.writeText("\"old\"")
+            java.io.File(tempDir, "etag.mp3.source").writeText(testUrlFingerprint(url))
+            val http = okhttp3.OkHttpClient()
+
+            kotlinx.coroutines.runBlocking {
+                dev.sillyplayer.online.transferAudio(http, url, emptyMap(), out, youtube = false) { _, _ -> }
+            }
+            assertEquals("bytes=$prefixLen-", requestedRanges.first())
+            assertTrue(requestedRanges.any { it.startsWith("bytes=0-") })
+            assertEquals(newPayload.size.toLong(), out.length())
+            assertArrayEquals(newPayload, out.readBytes())
+            assertEquals("\"new\"", validator.readText())
+        } finally {
+            tempDir.deleteRecursively()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun transferAudioRejectsHtmlAndEmptyResponses() {
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): okhttp3.mockwebserver.MockResponse {
+                return when (request.path) {
+                    "/html" -> okhttp3.mockwebserver.MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "text/html; charset=utf-8")
+                        .setBody("<html>not audio</html>")
+                    "/empty" -> okhttp3.mockwebserver.MockResponse()
+                        .setResponseCode(200)
+                        .setHeader("Content-Type", "audio/mpeg")
+                        .setBody(okio.Buffer())
+                    else -> okhttp3.mockwebserver.MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        val tempDir = java.nio.file.Files.createTempDirectory("silly-reject-test").toFile()
+        try {
+            val http = okhttp3.OkHttpClient()
+            val htmlOut = java.io.File(tempDir, "page.mp3")
+            val emptyOut = java.io.File(tempDir, "empty.mp3")
+
+            kotlinx.coroutines.runBlocking {
+                var htmlRejected = false
+                try {
+                    dev.sillyplayer.online.transferAudio(
+                        http,
+                        server.url("/html").toString(),
+                        emptyMap(),
+                        htmlOut,
+                        youtube = false,
+                    ) { _, _ -> }
+                } catch (_: IllegalArgumentException) {
+                    htmlRejected = true
+                }
+                assertTrue(htmlRejected)
+                assertTrue(!htmlOut.exists() || htmlOut.length() == 0L)
+
+                var emptyRejected = false
+                try {
+                    dev.sillyplayer.online.transferAudio(
+                        http,
+                        server.url("/empty").toString(),
+                        emptyMap(),
+                        emptyOut,
+                        youtube = false,
+                    ) { _, _ -> }
+                } catch (_: IllegalArgumentException) {
+                    emptyRejected = true
+                }
+                assertTrue(emptyRejected)
+                assertTrue(!emptyOut.exists() || emptyOut.length() == 0L)
+            }
+        } finally {
+            tempDir.deleteRecursively()
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun clearFolderTreeHandlesCyclesAndExcessiveNestingWithoutLosingDeletions() {
+        val cycleDeletedUris = mutableListOf<String>()
+        val cycleResult =
+            clearFolderTree(
+                rootUri = "r",
+                rootKey = "k-root",
+                rootName = "Music",
+                audioExtensions = setOf("mp3"),
+                listChildren = { uri ->
+                    if (uri == "r") {
+                        listOf(
+                            ClearFolderEntry("song.mp3", "k/song.mp3", "song.mp3", "audio/mpeg", false),
+                            ClearFolderEntry("loop", "k-root", "loop", "vnd.android.document/directory", true),
+                        )
+                    } else {
+                        emptyList()
+                    }
+                },
+                deleteUri = { uri ->
+                    cycleDeletedUris += uri
+                    true
+                },
+            )
+        assertTrue(cycleResult.incompleteTraversal)
+        assertEquals(setOf("k/song.mp3"), cycleResult.deletedKeys)
+        assertEquals(1, cycleResult.deletedFiles)
+        assertTrue(cycleResult.errors.isNotEmpty())
+        assertEquals(listOf("song.mp3"), cycleDeletedUris)
+
+        var listedDepth64 = false
+        val deepDeletedUris = mutableListOf<String>()
+        val deepResult =
+            clearFolderTree(
+                rootUri = "d0",
+                rootKey = "d0",
+                rootName = "Root",
+                audioExtensions = setOf("mp3"),
+                listChildren = { uri ->
+                    val depth = uri.removePrefix("d").toInt()
+                    when (depth) {
+                        0 -> listOf(
+                            ClearFolderEntry("ok.mp3", "k/ok.mp3", "ok.mp3", "audio/mpeg", false),
+                            ClearFolderEntry("d1", "d1", "d1", "vnd.android.document/directory", true),
+                        )
+                        in 1..63 -> listOf(
+                            ClearFolderEntry("d${depth + 1}", "d${depth + 1}", "d${depth + 1}", "vnd.android.document/directory", true),
+                        )
+                        else -> {
+                            listedDepth64 = true
+                            emptyList()
+                        }
+                    }
+                },
+                deleteUri = { uri ->
+                    deepDeletedUris += uri
+                    true
+                },
+            )
+        assertFalse(listedDepth64)
+        assertTrue(deepResult.incompleteTraversal)
+        assertEquals(setOf("k/ok.mp3"), deepResult.deletedKeys)
+        assertEquals(1, deepResult.deletedFiles)
+        assertTrue(deepResult.errors.isNotEmpty())
+        assertEquals(listOf("ok.mp3"), deepDeletedUris)
+    }
+
+    @Test
+    fun planClearFolderCleanupKeepsTrashEntryWhenStoredFileDeleteFails() {
+        val tracks =
+            listOf(
+                Track(id = "t1", title = "One", uri = "orig/t1.mp3", deleted = true),
+                Track(id = "t2", title = "Two", uri = "orig/t2.mp3", deleted = true),
+                Track(id = "t3", title = "Three", uri = "orig/t3.mp3", deleted = false),
+            )
+        val trashEntries =
+            listOf(
+                TrashEntry(track = "t1", original = "orig/t1.mp3", stored = ".sillyplayer-trash/t1.mp3", name = "t1.mp3", hash = "h1"),
+                TrashEntry(track = "t2", original = "orig/t2.mp3", stored = ".sillyplayer-trash/t2.mp3", name = "t2.mp3", hash = "h2"),
+                TrashEntry(track = "t3", original = "orig/t3.mp3", stored = ".sillyplayer-trash/t3.mp3", name = "t3.mp3", hash = "h3"),
+            )
+        val deletedKeys = setOf("orig/t1.mp3", ".sillyplayer-trash/t2.mp3", ".sillyplayer-trash/t3.mp3")
+        val plan = planClearFolderCleanup(tracks, trashEntries, deletedKeys) { it }
+
+        // original deleted while stored trash copy failed to delete must keep the trash entry
+        assertFalse("t1" in plan.confirmedTrashTrackIds)
+        assertTrue("t1" in plan.confirmedTrackIds)
+
+        assertTrue("t2" in plan.confirmedTrashTrackIds)
+        assertTrue("t2" in plan.confirmedTrackIds)
+
+        assertTrue("t3" in plan.confirmedTrashTrackIds)
+        assertFalse("t3" in plan.confirmedTrackIds)
+    }
+
+    @Test
+    fun changedTrackFieldsDistinguishesNumericStrings() {
+        val a = JsonCodec.parseToJsonElement("""{"title":"123","duration":120}""")
+        val b = JsonCodec.parseToJsonElement("""{"title":"123.0","duration":120.0}""")
+        assertEquals(listOf("title"), changedTrackFields(a, b))
+
+        val c = JsonCodec.parseToJsonElement("""{"title":"123","duration":"120"}""")
+        assertEquals(listOf("duration"), changedTrackFields(a, c))
+    }
+
+    @Test
+    fun sourceTagsRejectsLookalikeYouTubeDomain() {
+        assertEquals("", extractYouTubeVideoIdFromUrl("https://notyoutube.com/watch?v=dQw4w9WgXcQ"))
+        assertNull(extractSourceMetadata(listOf("https://notyoutube.com/watch?v=dQw4w9WgXcQ"), "song.mp3"))
+
+        assertEquals("dQw4w9WgXcQ", extractYouTubeVideoIdFromUrl("https://music.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertEquals("youtube", extractSourceMetadata(listOf("https://music.youtube.com/watch?v=dQw4w9WgXcQ"), "song.mp3")?.provider)
+    }
+
+    @Test
+    fun formatM3uStripsLineBreaksFromTagsAndLocation() {
+        val track =
+            Track(
+                id = "t-crlf",
+                title = "Line1\r\n#EXTINF:-1,Fake",
+                artist = "Artist\rName\nInjected",
+                duration = 123.0,
+                fileName = "song.mp3\r\n/evil/path.mp3",
+            )
+        val m3u = formatM3u(listOf(track))
+        assertFalse(m3u.contains('\r'))
+        val lines = m3u.trimEnd('\n').split('\n')
+        assertEquals(3, lines.size)
+        assertEquals("#EXTM3U", lines[0])
+        assertEquals("#EXTINF:123,Artist Name Injected - Line1  #EXTINF:-1,Fake", lines[1])
+        assertEquals("song.mp3  /evil/path.mp3", lines[2])
+    }
+
+    @Test
+    fun autoEqPreservesLiteralPlusSignsInEncodingAndPathValidation() {
+        val markdown =
+            """
+            - [Model A+ Pro](oratory1990/over-ear/Model%20A+%20Pro)
+            - [BadDot](./../secret/file)
+            - [BadPct](oratory1990/%2e%2e/secret)
+            - [BadSlash](oratory1990/a+b%2f..)
+            """.trimIndent()
+        val parsed = dev.sillyplayer.media.parseAutoEqIndex(markdown)
+        assertEquals(1, parsed.size)
+        assertEquals("Model A+ Pro", parsed[0].name)
+        assertEquals("oratory1990/over-ear/Model%20A+%20Pro", parsed[0].path)
+
+        val autoEqKt = Class.forName("dev.sillyplayer.media.AutoEqRepositoryKt")
+        val decodePathSegment = autoEqKt.getDeclaredMethod("decodePathSegment", String::class.java).apply {
+            isAccessible = true
+        }
+        assertEquals("Model A+ Pro", decodePathSegment.invoke(null, "Model%20A+%20Pro"))
+
+        // allocate without running the constructor because pctEncode does not touch Graph or Context
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val unsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        val repo = unsafeClass.getMethod("allocateInstance", Class::class.java)
+            .invoke(unsafe, dev.sillyplayer.media.AutoEqRepository::class.java)
+        val pctEncode = dev.sillyplayer.media.AutoEqRepository::class.java
+            .getDeclaredMethod("pctEncode", String::class.java)
+            .apply { isAccessible = true }
+        assertEquals("Model%20A%2B%20Pro", pctEncode.invoke(repo, "Model%20A+%20Pro"))
+        assertEquals("Sennheiser%2BHD%20600", pctEncode.invoke(repo, "Sennheiser+HD 600"))
+    }
+
+    @Test
+    fun equalizerProcessorAppliesBalanceInMonoAndClearsDelayOnBypass() {
+        val proc = dev.sillyplayer.media.EqualizerProcessor()
+        val format = androidx.media3.common.audio.AudioProcessor.AudioFormat(48000, 2, androidx.media3.common.C.ENCODING_PCM_16BIT)
+        proc.configure(format)
+        proc.flush()
+
+        fun makePcm(samples: ShortArray): java.nio.ByteBuffer =
+            java.nio.ByteBuffer.allocateDirect(samples.size * 2)
+                .order(java.nio.ByteOrder.nativeOrder())
+                .apply {
+                    for (s in samples) putShort(s)
+                    flip()
+                }
+
+        fun readShorts(buf: java.nio.ByteBuffer): ShortArray {
+            val out = ShortArray(buf.remaining() / 2)
+            buf.order(java.nio.ByteOrder.nativeOrder()).asShortBuffer().get(out)
+            return out
+        }
+
+        val stereoFrames = ShortArray(64 * 2) { i -> if (i % 2 == 0) 12000 else 4000 }
+        proc.signalGain = 1f
+        proc.settings.set(dev.sillyplayer.media.EqSettings(enabled = false, mono = true, balance = 1f))
+        proc.queueInput(makePcm(stereoFrames))
+        val monoRightOut = readShorts(proc.output)
+        assertEquals(stereoFrames.size, monoRightOut.size)
+        for (i in monoRightOut.indices step 2) {
+            assertEquals(0, monoRightOut[i].toInt())
+            assertEquals(8000, monoRightOut[i + 1].toInt())
+        }
+
+        proc.settings.set(dev.sillyplayer.media.EqSettings(enabled = false, mono = true, balance = -1f))
+        proc.queueInput(makePcm(stereoFrames))
+        val monoLeftOut = readShorts(proc.output)
+        for (i in monoLeftOut.indices step 2) {
+            assertEquals(8000, monoLeftOut[i].toInt())
+            assertEquals(0, monoLeftOut[i + 1].toInt())
+        }
+
+        // warm up filter delay lines, pass silence through bypass, then re-enable EQ on silence
+        proc.flush()
+        val boostedEq =
+            dev.sillyplayer.media.EqSettings(
+                enabled = true,
+                gains = listOf(12f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
+                autoPreamp = false,
+            )
+        proc.settings.set(boostedEq)
+        proc.queueInput(makePcm(ShortArray(256 * 2) { 20000 }))
+        val warmOut = readShorts(proc.output)
+        assertTrue(warmOut.any { it.toInt() != 0 })
+
+        proc.settings.set(dev.sillyplayer.media.EqSettings(enabled = false))
+        proc.queueInput(makePcm(ShortArray(16 * 2)))
+        assertTrue(readShorts(proc.output).all { it.toInt() == 0 })
+
+        proc.settings.set(boostedEq)
+        proc.queueInput(makePcm(ShortArray(64 * 2)))
+        val reEnabledOut = readShorts(proc.output)
+        assertTrue(reEnabledOut.all { it.toInt() == 0 })
+    }
+
+    @Test
+    fun mergeShuffleBlacklistHandlesInitialUnionRemovalsAndTieBreaks() {
+        val firstUnion =
+            mergeShuffleBlacklist(
+                ShuffleBlacklistSync(tracks = listOf("t1", " "), artists = listOf("Alpha"), updatedAt = 0L),
+                ShuffleBlacklistSync(tracks = listOf("t1", "t2"), artists = listOf("alpha", "Beta"), updatedAt = 0L),
+            )
+        assertEquals(listOf("t1", "t2"), firstUnion.tracks)
+        assertEquals(listOf("Alpha", "Beta"), firstUnion.artists)
+        assertEquals(0L, firstUnion.updatedAt)
+
+        val newerRemoval =
+            mergeShuffleBlacklist(
+                ShuffleBlacklistSync(tracks = listOf("t1", "t2"), artists = listOf("Alpha"), updatedAt = 100L),
+                ShuffleBlacklistSync(tracks = listOf("t2"), artists = emptyList(), updatedAt = 200L),
+            )
+        assertEquals(listOf("t2"), newerRemoval.tracks)
+        assertTrue(newerRemoval.artists.isEmpty())
+        assertEquals(200L, newerRemoval.updatedAt)
+
+        val olderIgnored =
+            mergeShuffleBlacklist(
+                ShuffleBlacklistSync(tracks = listOf("t2"), artists = listOf("Beta"), updatedAt = 300L),
+                ShuffleBlacklistSync(tracks = listOf("t1"), artists = listOf("Alpha"), updatedAt = 250L),
+            )
+        assertEquals(listOf("t2"), olderIgnored.tracks)
+        assertEquals(listOf("Beta"), olderIgnored.artists)
+        assertEquals(300L, olderIgnored.updatedAt)
+
+        val tiePrefRemote =
+            mergeShuffleBlacklist(
+                ShuffleBlacklistSync(tracks = listOf("local"), artists = emptyList(), updatedAt = 400L),
+                ShuffleBlacklistSync(tracks = listOf("remote"), artists = emptyList(), updatedAt = 400L),
+                preferRemoteOnTie = true,
+            )
+        assertEquals(listOf("remote"), tiePrefRemote.tracks)
+
+        val nullRemote =
+            mergeShuffleBlacklist(
+                ShuffleBlacklistSync(tracks = listOf("t1", "t1"), artists = listOf("Art", "art"), updatedAt = 500L),
+                null,
+            )
+        assertEquals(listOf("t1"), nullRemote.tracks)
+        assertEquals(listOf("Art"), nullRemote.artists)
+
+        val bumped = Preferences(shuffleBlacklistUpdatedAt = 5000L).withShuffleBlacklist(tracks = listOf("t9"))
+        assertEquals(listOf("t9"), bumped.excludedShuffleTracks)
+        assertTrue(bumped.shuffleBlacklistUpdatedAt > 5000L)
+
+        val portable = PortableSettings.from(
+            Preferences(
+                excludedShuffleTracks = listOf("t9"),
+                excludedShuffleArtists = listOf("Art"),
+                shuffleBlacklistUpdatedAt = 9999L,
+                syncShuffleBlacklist = true,
+            )
+        )
+        val restored = portable.applyTo(Preferences())
+        assertEquals(listOf("t9"), restored.excludedShuffleTracks)
+        assertEquals(listOf("Art"), restored.excludedShuffleArtists)
+        assertEquals(9999L, restored.shuffleBlacklistUpdatedAt)
+        assertTrue(restored.syncShuffleBlacklist)
+    }
 }

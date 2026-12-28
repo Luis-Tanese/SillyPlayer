@@ -99,6 +99,7 @@ private:
   QSet<QString> selected;
   QString source, m_kind, m_id, m_title, m_owner, m_cover, m_status;
   bool m_loading = false;
+  bool autoSelectMissing = false;
   int m_totalCount = 0;
 
   // cached web-player token + persisted query hashes for credential-free playlist pagination

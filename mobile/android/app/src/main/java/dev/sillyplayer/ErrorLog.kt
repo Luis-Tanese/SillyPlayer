@@ -9,7 +9,7 @@ import java.util.concurrent.CancellationException
 
 internal class ErrorLog(private val file: File, private val version: String) {
     private val recent = mutableMapOf<String, Long>()
-    private val http = Regex("""(?i)\bHTTP(?: error)?[ :]+([45]\d\d)\b""")
+    private val http = Regex("""(?i)(?:\bHTTP(?: error)?[ :]+|\bResponse code:[ ]*)([45]\d\d)\b""")
     private val limit = 64 * 1024
     private val retention = 7 * 86_400_000L
 
@@ -22,7 +22,9 @@ internal class ErrorLog(private val file: File, private val version: String) {
             if (recent.size >= 20) return
             val cause = generateSequence(error) { it.cause }.take(8).last()
             val location = error.stackTrace.firstOrNull { it.className.startsWith("dev.sillyplayer.") }
-            val code = http.find(error.message.orEmpty())?.groupValues?.get(1)
+            val code =
+                http.find(cause.message.orEmpty())?.groupValues?.get(1)
+                    ?: http.find(error.message.orEmpty())?.groupValues?.get(1)
             val key = buildString {
                 append(component).append(" | ").append(cause.javaClass.simpleName)
                 if (code != null) append(" HTTP ").append(code)

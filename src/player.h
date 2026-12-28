@@ -73,6 +73,7 @@ public:
   void requestPositionSync(bool force = false);
   QVariantMap bufferStats() const;
   void stop();
+  void releaseMediaFile(int timeoutMs = 1500);
   void releaseBackend();
   void shutdown();
 signals:
@@ -93,20 +94,24 @@ private:
   bool pitchFilterActive = false;
   bool ensureMpv();
   QTimer timer;
+  QTimer remoteLoadTimer;
   QTimer uiPositionTimer, fadeOutWakeTimer;
   QTimer fadeTimer, transitionTimer, volumeTimer, speedTimer;
   int speedInFlight = 0, filtersInFlight = 0;
   bool startAfterSpeed = false;
   double sentSpeed = 1;
   bool sentPitch = false;
-  static constexpr quint64 speedRequest = (quint64(1) << 63) | 2;
-  static constexpr quint64 filtersRequest = (quint64(1) << 63) | 3;
-  static constexpr quint64 timePosRequest = (quint64(1) << 63) | 4;
+  static constexpr quint64 AsyncVolume = quint64(1) << 60;
+  static constexpr quint64 AsyncSpeed = quint64(2) << 60;
+  static constexpr quint64 AsyncFilters = quint64(3) << 60;
+  static constexpr quint64 AsyncTimePos = quint64(4) << 60;
+  static constexpr quint64 AsyncKindMask = quint64(0xF) << 60;
+  quint64 asyncEpoch = 1;
+  quint64 timePosSerial = 1;
   void flushSpeed();
   std::atomic_bool wakePending{false};
   bool volumeInFlight = false, volumeApplied = false;
   double sentVolume = 0, appliedVolume = 0;
-  static constexpr quint64 volumeRequest = quint64(1) << 63;
   QElapsedTimer fadeClock, transitionClock;
   bool fadeEnabled = false;
   int fadeMilliseconds = 300;
@@ -117,7 +122,7 @@ private:
   double anchorPos = 0, confirmedPos = 0;
   bool anchorRunning = false, playbackRestarted = false, timePosInFlight = false, uiVisible = true;
   bool pause = true, canSeek = false, stalled = false, hasFile = false,
-       resumePaused = false;
+       resumePaused = false, loadingRemote = false;
   QString err, backendError, eqFilter, sourcePath, sourceAudio;
   QString selectedAudioDevice = "auto";
   QString replayGain = "no";
@@ -153,6 +158,7 @@ private:
   void writeVolume();
   void flushVolume();
   void loadMediaFile(const QString &path, const QString &audio, const QVariantMap &headers);
+  void drainReleaseEvent(const mpv_event *e);
   void poll();
   bool command(const QStringList &args);
 };

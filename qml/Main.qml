@@ -212,6 +212,7 @@ ApplicationWindow {
     }
     function playerMenu(anchor) {
         selectedTrack = app.current;
+        expandedMenu.capturedSelection = true;
         expandedMenu.togglePopup(anchor, 0, anchor.height);
     }
     function collectionMenu(collection, anchor) {
@@ -375,6 +376,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Alt+P"
         context: Qt.ApplicationShortcut
+        enabled: !root.modalActive
         onActivated: app.setSetting("privateMode", !app.settings.privateMode)
     }
     Shortcut {
@@ -399,7 +401,9 @@ ApplicationWindow {
     }
     function focusQuickSearch() {
         if (expanded) expanded = false;
-        if (page === "Browse" || (page === "Split" && youtubePaneLoader.item && youtubePaneLoader.item.activeFocus)) {
+        const browseOnly = page === "Browse" || (page === "Split" && root.width < 960 && narrowPane.currentIndex === 1);
+        const browseFocused = page === "Split" && root.width >= 960 && youtubePaneLoader.item && youtubePaneLoader.item.activeFocus;
+        if (browseOnly || browseFocused) {
             if (youtubePaneLoader.item) youtubePaneLoader.item.focusSearch();
         } else {
             if (page !== "Music" && page !== "Split") page = "Music";
@@ -452,7 +456,8 @@ ApplicationWindow {
         enabled: !root.editingText && !root.modalActive && root.playerKeyboard
         onActivated: {
             let p = root.videoKeyboard ? youtubePlayer : music;
-            p.volume = Math.min(100, p.volume + 5);
+            const cap = (!root.videoKeyboard && root.expanded) ? 300 : Math.max(100, p.volume);
+            p.volume = Math.min(cap, p.volume + 5);
         }
     }
     Shortcut {
@@ -471,13 +476,16 @@ ApplicationWindow {
     Shortcut {
         sequence: "F11"
         context: Qt.ApplicationShortcut
+        enabled: !root.modalActive
         onActivated: root.toggleFullscreen()
     }
     Shortcut {
         sequence: "Escape"
         enabled: !root.modalActive
         onActivated: {
-            if (mePaneLoader.item && mePaneLoader.item.timeTooltipOpen)
+            if (Theme.pinnedHelp && Theme.pinnedHelp.dismiss)
+                Theme.pinnedHelp.dismiss();
+            else if (mePaneLoader.item && mePaneLoader.item.timeTooltipOpen)
                 mePaneLoader.item.dismissTimeTooltip();
             else if (root.visibility === Window.FullScreen)
                 root.showNormal();
@@ -989,16 +997,26 @@ ApplicationWindow {
     }
     AppMenu {
         id: expandedMenu
+        objectName: "expandedMenu"
         width: 256
+        property bool capturedSelection: false
+        onAboutToShow: if (!capturedSelection) { root.selectedTrack = app.current; capturedSelection = true; }
+        onClosed: Qt.callLater(() => { if (!expandedMenu.opened) expandedMenu.capturedSelection = false; })
+        function ensureTrack() {
+            if (!capturedSelection) root.selectedTrack = app.current;
+            return root.selectedTrack;
+        }
         AppMenuItem { labelKey: "player.sleepTimer"; onTriggered: root.showSleepTimer() }
         AppMenuItem {
             labelKey: "player.speed"
-            onTriggered: root.editSpeed(app.current)
+            enabled: !!(root.selectedTrack && root.selectedTrack.id)
+            onTriggered: root.editSpeed(expandedMenu.ensureTrack())
         }
         AppMenuItem {
             objectName: "expandedSongVolumeAction"
             labelKey: "player.songVolume"
-            onTriggered: root.editVolume(app.current)
+            enabled: !!(root.selectedTrack && root.selectedTrack.id)
+            onTriggered: root.editVolume(expandedMenu.ensureTrack())
         }
         AppMenuItem {
             labelKey: "player.eq"
@@ -1006,23 +1024,29 @@ ApplicationWindow {
         }
         AppMenuItem {
             labelKey: "music.bulk.addToPlaylist"
-            onTriggered: root.openAddToPlaylist()
+            enabled: !!(root.selectedTrack && root.selectedTrack.id)
+            onTriggered: { expandedMenu.ensureTrack(); root.openAddToPlaylist(); }
         }
         AppMenuItem {
             labelKey: "player.metadata.title"
-            onTriggered: root.editMetadata()
+            enabled: !!(root.selectedTrack && root.selectedTrack.id)
+            onTriggered: { expandedMenu.ensureTrack(); root.editMetadata(); }
         }
         AppMenuItem {
             labelKey: "player.songInfo"
-            onTriggered: root.showInfo()
+            enabled: !!(root.selectedTrack && root.selectedTrack.id)
+            onTriggered: { expandedMenu.ensureTrack(); root.showInfo(); }
         }
         AppMenuItem {
             labelKey: "player.sourceLink"
-            onTriggered: { root.selectedTrack = app.current; linkDialog.open(); }
+            enabled: !!(root.selectedTrack && root.selectedTrack.id)
+            onTriggered: { expandedMenu.ensureTrack(); linkDialog.open(); }
         }
         AppMenuItem {
+            objectName: "expandedTrashAction"
             labelKey: "music.bulk.moveToTrash"
-            onTriggered: { root.selectedTrack = app.current; trashDialog.open(); }
+            enabled: !!(root.selectedTrack && root.selectedTrack.id)
+            onTriggered: { expandedMenu.ensureTrack(); trashDialog.open(); }
         }
     }
     AppMenu {
@@ -1069,7 +1093,7 @@ ApplicationWindow {
             onTriggered: {
                 const count = app.countPlaylistDuplicates(root.selectedCollection.id);
                 if (count <= 0) {
-                    musicPane.resultMessage = root.selectedCollection.kind === "custom" ? "music.removeDuplicates.noneAlbum" : "music.removeDuplicates.nonePlaylist";
+                    musicPane.resultMessage = Theme.t(root.selectedCollection.kind === "custom" ? "music.removeDuplicates.noneAlbum" : "music.removeDuplicates.nonePlaylist");
                     return;
                 }
                 removeDuplicatesDialog.duplicateCount = count;
@@ -1161,7 +1185,16 @@ ApplicationWindow {
             FlatButton {
                 objectName: "confirmTrashSong"; text: Theme.t("music.bulk.moveToTrash"); glyph: "trash-2"
                 Layout.alignment: Qt.AlignRight
-                onClicked: { app.trashTrack(root.selectedTrack.id); trashDialog.close(); if (!app.current.id) root.expanded = false; }
+                onClicked: {
+                    const id = root.selectedTrack ? (root.selectedTrack.id || "") : "";
+                    trashDialog.close();
+                    if (!id) return;
+                    // run after dialog close unwinds so tearing down the expanded player or opening an error dialog never collides in Qt 6 QML
+                    Qt.callLater(function() {
+                        app.trashTrack(id);
+                        if (!app.current.id) root.expanded = false;
+                    });
+                }
             }
         }
     }
@@ -1203,11 +1236,17 @@ ApplicationWindow {
     AppDialog {
         id: deleteDialog
         anchors.centerIn: parent
+        width: Math.min(root.width - 40, 420)
         title: Theme.t("music.deleteCollection.title")
         standardButtons: Dialog.Yes | Dialog.No
-        Label {
-            text: Theme.t("music.deleteCollection.desc")
-            color: Theme.text
+        ColumnLayout {
+            width: parent.width
+            Label {
+                text: Theme.t("music.deleteCollection.desc")
+                color: Theme.text
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+            }
         }
         onAccepted: {
             // back out if the user deleted the playlist theyre currently looking at

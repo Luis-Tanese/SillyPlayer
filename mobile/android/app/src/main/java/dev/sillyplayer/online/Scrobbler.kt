@@ -95,6 +95,32 @@ private val formType = "application/x-www-form-urlencoded".toMediaType()
 private fun Preferences.lbReady() = listenBrainzEnabled && listenBrainzToken.isNotBlank()
 private fun Preferences.lfmReady() = lastFmEnabled && lastFmApiKey.isNotBlank() && lastFmApiSecret.isNotBlank() && lastFmSessionKey.isNotBlank()
 
+internal data class ListenBrainzBatchOutcome(
+    val droppedIndices: Set<Int>,
+    val authRejected: Boolean = false,
+)
+
+// retry ListenBrainz HTTP 400 batches one entry at a time so one malformed listen never drops the other 49
+internal fun submitListenBrainzWithFallback(
+    batch: List<PendingScrobble>,
+    submit: (List<PendingScrobble>) -> Int?,
+): ListenBrainzBatchOutcome {
+    if (batch.isEmpty()) return ListenBrainzBatchOutcome(emptySet())
+    val code = submit(batch) ?: return ListenBrainzBatchOutcome(emptySet())
+    if (code in 200..299) return ListenBrainzBatchOutcome(batch.indices.toSet())
+    if (code == 401) return ListenBrainzBatchOutcome(emptySet(), authRejected = true)
+    if (code != 400) return ListenBrainzBatchOutcome(emptySet())
+    if (batch.size == 1) return ListenBrainzBatchOutcome(setOf(0))
+    val dropped = LinkedHashSet<Int>()
+    for (i in batch.indices) {
+        val singleCode = submit(listOf(batch[i])) ?: break
+        if (singleCode in 200..299 || singleCode == 400) dropped += i
+        else if (singleCode == 401) return ListenBrainzBatchOutcome(dropped, authRejected = true)
+        else break
+    }
+    return ListenBrainzBatchOutcome(dropped)
+}
+
 class Scrobbler(private val g: Graph) {
     private val queueFile = File(g.context.filesDir, "scrobble-queue.json")
     private val mutex = Mutex()
@@ -105,7 +131,22 @@ class Scrobbler(private val g: Graph) {
         runCatching { if (queueFile.isFile) JsonCodec.decodeFromString<List<PendingScrobble>>(queueFile.readText()) else emptyList() }.getOrDefault(emptyList())
 
     private fun writeQueue(items: List<PendingScrobble>) {
-        runCatching { if (items.isEmpty()) queueFile.delete() else queueFile.writeText(JsonCodec.encodeToString(items)) }
+        runCatching {
+            if (items.isEmpty()) {
+                queueFile.delete()
+            } else {
+                val tmp = File(queueFile.parentFile, queueFile.name + ".tmp")
+                try {
+                    tmp.writeText(JsonCodec.encodeToString(items))
+                    if (!tmp.renameTo(queueFile)) {
+                        queueFile.delete()
+                        check(tmp.renameTo(queueFile)) { "Cannot finalize scrobble queue" }
+                    }
+                } finally {
+                    if (tmp.exists()) tmp.delete()
+                }
+            }
+        }
         queuedCount.value = items.size
     }
 
@@ -153,29 +194,72 @@ class Scrobbler(private val g: Graph) {
         mutex.withLock {
             val all = readQueue().toMutableList()
             if (all.isEmpty()) return@withLock
-            if (p.lbReady()) all.filter { it.service == "listenbrainz" }.take(50).takeIf { it.isNotEmpty() }?.let { batch ->
-                runCatching {
-                    g.online.http.newCall(lbPost(p.listenBrainzUrl, p.listenBrainzToken, buildListenBrainzJson(batch, false))).execute().use { r ->
-                        if (r.isSuccessful || r.code == 400) all.removeAll(batch.toSet())
-                        else if (r.code == 401) status.value = "ListenBrainz token rejected — check your token"
+            var authError = false
+            var anyDropped = false
+            if (p.lbReady()) {
+                while (true) {
+                    val lbIndices = all.indices.filter { all[it].service == "listenbrainz" }.take(50)
+                    if (lbIndices.isEmpty()) break
+                    val batch = lbIndices.map { all[it] }
+                    val outcome = submitListenBrainzWithFallback(batch) { items ->
+                        runCatching {
+                            g.online.http.newCall(
+                                lbPost(p.listenBrainzUrl, p.listenBrainzToken, buildListenBrainzJson(items, false)),
+                            ).execute().use { it.code }
+                        }.getOrNull()
+                    }
+                    if (outcome.authRejected) {
+                        authError = true
+                        status.value = "ListenBrainz token rejected - check your token"
+                    }
+                    if (outcome.droppedIndices.isNotEmpty()) {
+                        anyDropped = true
+                        for (pos in outcome.droppedIndices.sortedDescending()) {
+                            all.removeAt(lbIndices[pos])
+                        }
+                    }
+                    if (outcome.authRejected || outcome.droppedIndices.size < lbIndices.size) break
+                }
+            }
+            if (p.lfmReady()) {
+                while (true) {
+                    val lfmIndices = all.indices.filter { all[it].service == "lastfm" }.take(50)
+                    if (lfmIndices.isEmpty()) break
+                    val batch = lfmIndices.map { all[it] }
+                    val m = linkedMapOf("method" to "track.scrobble", "api_key" to p.lastFmApiKey.trim(), "sk" to p.lastFmSessionKey.trim())
+                    batch.forEachIndexed { i, s ->
+                        m["artist[$i]"] = s.artist; m["track[$i]"] = s.title; m["timestamp[$i]"] = s.listenedAtSec.toString()
+                        if (s.album.isNotBlank()) m["album[$i]"] = s.album
+                        if (s.durationSec > 0) m["duration[$i]"] = s.durationSec.toString()
+                    }
+                    val dropped = runCatching {
+                        g.online.http.newCall(lfmPost(m, p.lastFmApiSecret)).execute().use { r ->
+                            val obj = runCatching { JsonCodec.parseToJsonElement(r.body?.string().orEmpty()).jsonObject }.getOrNull()
+                                ?: return@use false
+                            val errEl = obj["error"]
+                            val err = errEl?.jsonPrimitive?.intOrNull ?: if (errEl != null) -1 else 0
+                            if (r.isSuccessful && err == 0 && obj.containsKey("scrobbles")) {
+                                true
+                            } else {
+                                if (err == 9) {
+                                    authError = true
+                                    status.value = "Last.fm session expired - reconnect in Settings"
+                                }
+                                false
+                            }
+                        }
+                    }.getOrDefault(false)
+                    if (dropped) {
+                        anyDropped = true
+                        for (idx in lfmIndices.asReversed()) {
+                            all.removeAt(idx)
+                        }
+                    } else {
+                        break
                     }
                 }
             }
-            if (p.lfmReady()) all.filter { it.service == "lastfm" }.take(50).takeIf { it.isNotEmpty() }?.let { batch ->
-                val m = linkedMapOf("method" to "track.scrobble", "api_key" to p.lastFmApiKey.trim(), "sk" to p.lastFmSessionKey.trim())
-                batch.forEachIndexed { i, s ->
-                    m["artist[$i]"] = s.artist; m["track[$i]"] = s.title; m["timestamp[$i]"] = s.listenedAtSec.toString()
-                    if (s.album.isNotBlank()) m["album[$i]"] = s.album
-                    if (s.durationSec > 0) m["duration[$i]"] = s.durationSec.toString()
-                }
-                runCatching {
-                    g.online.http.newCall(lfmPost(m, p.lastFmApiSecret)).execute().use { r ->
-                        val err = runCatching { JsonCodec.parseToJsonElement(r.body?.string().orEmpty()).jsonObject["error"]?.jsonPrimitive?.intOrNull ?: 0 }.getOrDefault(0)
-                        if (r.isSuccessful && err == 0) all.removeAll(batch.toSet())
-                        else if (err == 9) status.value = "Last.fm session expired — reconnect in Settings"
-                    }
-                }
-            }
+            if (anyDropped && !authError) status.value = ""
             writeQueue(all)
         }
     }

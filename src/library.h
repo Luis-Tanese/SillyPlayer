@@ -5,6 +5,7 @@
 #include <QObject>
 #include <QTimer>
 #include <QHash>
+#include <QSet>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -18,6 +19,7 @@ class Library : public QObject {
   Q_PROPERTY(QString likedCover READ likedCover NOTIFY likesChanged)
   Q_PROPERTY(bool trashing READ trashing NOTIFY statusChanged)
   Q_PROPERTY(bool scanning READ scanning NOTIFY statusChanged)
+  Q_PROPERTY(bool editing READ editing NOTIFY editingChanged)
   Q_PROPERTY(QString status READ status NOTIFY statusChanged)
   Q_PROPERTY(QString detailStatus READ detailStatus NOTIFY statusChanged)
 public:
@@ -32,6 +34,7 @@ public:
   void releaseCaches();
   void patchTracks(const QVariantMap &patches);
   bool scanning() const { return m_busy; }
+  bool editing() const { return !edits.isEmpty(); }
   QString status() const { return m_status; }
   QString detailStatus() const { return m_detailStatus; }
   Q_INVOKABLE void addFolder(const QString &url);
@@ -48,6 +51,11 @@ public:
   bool beginMaintenance();
   void endMaintenance();
   void setSyncBusyGuard(std::function<bool()> guard) { syncBusyGuard = std::move(guard); }
+  void setFileWriteHooks(std::function<QVariantMap(const QStringList &)> beforeWrite,
+                         std::function<void(const QVariantMap &)> afterWrite) {
+    beforeFileWrite = std::move(beforeWrite);
+    afterFileWrite = std::move(afterWrite);
+  }
   void resumeDeferredScan();
   void importFile(const QString &path, const QVariantMap &source = {});
   Q_INVOKABLE void editTags(const QString &id, const QVariantMap &tags);
@@ -58,6 +66,7 @@ signals:
   void tracksUpdated(const QVariantMap &patches);
   void likesChanged();
   void statusChanged();
+  void editingChanged();
   void error(const QString &message);
   void trashFinished(const QVariantMap &result);
   void batchEditFinished(const QVariantMap &result);
@@ -75,6 +84,8 @@ private:
   bool m_busy = false, pending = false, m_trashing = false;
   bool maintenance=false;
   std::function<bool()> syncBusyGuard;
+  std::function<QVariantMap(const QStringList &)> beforeFileWrite;
+  std::function<void(const QVariantMap &)> afterFileWrite;
   std::shared_ptr<std::atomic_bool> stopFlag = std::make_shared<std::atomic_bool>(false);
   QList<QPair<QString,QVariantMap>> deferredImports;
   QFutureWatcher<QVariantMap> trashWorker;
@@ -83,7 +94,9 @@ private:
   QTimer debounce, periodic;
   QFutureWatcher<QVariantMap> scan;
   QList<QFutureWatcher<QVariantMap> *> edits;
+  QSet<QString> activeEditPaths;
   void startScan(bool force);
   bool applyTrack(const QVariantMap &data, const QString &root = {},
-                  bool managed = false, const QVariantMap &source = {});
+                  bool managed = false, const QVariantMap &source = {},
+                  bool preserveFallback = true);
 };

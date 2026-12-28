@@ -20,11 +20,15 @@ inline QString formatM3u(const QVariantList &tracks) {
   for (const auto &v : tracks) {
     const auto t = v.toMap();
     const QString path = t.value("path").toString().trimmed();
-    if (path.isEmpty())
+    if (path.isEmpty() || path.contains('\r') || path.contains('\n'))
       continue;
     const int duration = int(std::lround(t.value("duration").toDouble()));
-    const QString artist = t.value("artist").toString().trimmed();
-    const QString title = t.value("title").toString().trimmed();
+    QString artist = t.value("artist").toString().trimmed();
+    QString title = t.value("title").toString().trimmed();
+    artist.replace('\r', ' ').replace('\n', ' ');
+    title.replace('\r', ' ').replace('\n', ' ');
+    artist = artist.trimmed();
+    title = title.trimmed();
     QString display = title;
     if (!artist.isEmpty() && artist.compare("Unknown artist", Qt::CaseInsensitive) != 0)
       display = title.isEmpty() ? artist : artist + " - " + title;

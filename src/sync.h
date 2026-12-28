@@ -28,6 +28,7 @@ class SyncManager : public QObject {
   Q_OBJECT
   Q_PROPERTY(bool enabled READ enabled NOTIFY statusChanged)
   Q_PROPERTY(bool discoveryEnabled READ discoveryEnabled NOTIFY statusChanged)
+  Q_PROPERTY(bool syncShuffleBlacklist READ syncShuffleBlacklist NOTIFY statusChanged)
   Q_PROPERTY(bool busy READ busy NOTIFY statusChanged)
   Q_PROPERTY(double progress READ progress NOTIFY statusChanged)
   Q_PROPERTY(QString status READ status NOTIFY statusChanged)
@@ -43,6 +44,8 @@ public:
   bool enabled() const { return server.isListening(); }
   bool discoveryEnabled() const { return discoveryAllowed; }
   Q_INVOKABLE void setDiscoveryEnabled(bool value);
+  bool syncShuffleBlacklist() const { return blacklistSyncAllowed; }
+  Q_INVOKABLE void setSyncShuffleBlacklist(bool value);
   Q_INVOKABLE void refreshAddresses();
   bool busy() const {
     return preparing || scopedPreparing || exchanging || resolving || transferring ||
@@ -65,6 +68,9 @@ public:
   Q_INVOKABLE void cancelResolutions();
   Q_INVOKABLE void prepare();
   Q_INVOKABLE QVariantMap enableUsbSync();
+  Q_INVOKABLE QVariantMap chooseAdb();
+  Q_INVOKABLE bool setAdbPath(const QString &path);
+  static QString findAdbExecutable(const QString &savedPath = {}, const QStringList &extraRoots = {});
   static QVariantMap parseAdbDevices(const QString &output);
   QString fingerprintPrefix() const { return fingerprint.left(12); }
   quint16 activePort() const { return server.isListening() ? server.serverPort() : listenPort; }
@@ -78,6 +84,7 @@ public:
   static QVariantList mergeEqPresets(const QVariantList &local, const QVariantList &remote);
   static QVariantMap mergeEqState(const QVariantMap &local, const QVariantMap &remote,
                                   const QVariantList &mergedPresets);
+  static QVariantMap mergeShuffleBlacklist(const QVariantMap &local, const QVariantMap &remote);
   void resetLocalState();
   QVariantMap catalog() const;
   QVariantMap scopedSnapshot(const QStringList &trackIds, const QStringList &collectionIds,
@@ -86,6 +93,11 @@ public:
   QVariantMap changes(qint64 cursor, int limit = 200) const;
   void markDirty();
   void setMaintenanceGuard(std::function<bool()> guard) { maintenanceGuard = std::move(guard); }
+  void setFileWriteHooks(std::function<QVariantMap(const QStringList &)> beforeWrite,
+                         std::function<void(const QVariantMap &)> afterWrite) {
+    beforeFileWrite = std::move(beforeWrite);
+    afterFileWrite = std::move(afterWrite);
+  }
 signals:
   void changed();
   void statusChanged();
@@ -95,6 +107,7 @@ signals:
   void conflictsChanged();
   void applied();
   void presetsChanged();
+  void shuffleBlacklistChanged();
   void aboutToApply();
   void resolutionProgressChanged();
   void fileReceived(const QString &path, const QVariantMap &source);
@@ -107,6 +120,7 @@ private:
   QHash<QString, SyncServer *> lanServers;
   QHash<QString, int> prefixes;
   bool discoveryAllowed = false;
+  bool blacklistSyncAllowed = false;
   QHash<QByteArray, QString> pairedKeys;
   QHash<QByteArray, qint64> recentProbes;
   QSslConfiguration tls;
@@ -122,6 +136,8 @@ private:
   int transferFiles = 0;
   QVariantMap resolutionResult;
   std::function<bool()> maintenanceGuard;
+  std::function<QVariantMap(const QStringList &)> beforeFileWrite;
+  std::function<void(const QVariantMap &)> afterFileWrite;
   std::shared_ptr<std::atomic_bool> prepareStop = std::make_shared<std::atomic_bool>(false);
   QThreadPool syncPool;
   QElapsedTimer statusThrottle;
@@ -148,7 +164,8 @@ private:
   bool commitLightweightScope(const QStringList &trackIds, const QStringList &collectionIds,
                               bool includeLikes);
   QVariantList buildPrepareItems(const QVariantList &dirtyRows) const;
-  bool commitPreparedResult(const QVariantMap &result, QString *errorOut);
+  bool commitPreparedResult(const QVariantMap &result, QString *errorOut,
+                            int *committedOut = nullptr, int *deferredOut = nullptr);
   QVariantMap resolveConflict(const QString &id, bool usePhone, qint64 expectedRevision,
                               const QString &expectedPhone, const QString &peer = QString(), bool tracksOnly = false);
   void startResolutions(const QVariantList &snapshots, bool usePhone, const QString &peer,
@@ -156,7 +173,7 @@ private:
   QTimer debounce, expiry, appliedTimer, transferIdleTimer, addressRefreshTimer;
   QFutureWatcher<QVariantMap> worker;
   QSet<QSslSocket *> sockets, blobSockets;
-  QSet<QString> activeUploads;
+  QSet<QString> activeUploads, activePublishHashes;
   QHash<QString, qint64> lastSeenWritten;
   int activeBlobReads = 0, activeBlobWrites = 0;
   QHash<QString, QPair<qint64, int>> pairingAttempts, authAttempts;

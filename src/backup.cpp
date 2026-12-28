@@ -68,7 +68,7 @@ QVariantMap writeZip(QVariantMap manifest,const QString &path,const std::shared_
       const QFileInfo before(file);
       const QString digest=hashFile(file,stop);
       QString ext=before.suffix().toLower();
-      if(!QRegularExpression("^[a-z0-9]{1,10}$").match(ext).hasMatch()) ext="bin";
+      if(!QRegularExpression("^[a-z0-9]{1,10}\\z").match(ext).hasMatch()) ext="bin";
       const QString entry=kind+"/"+digest+"."+ext;
       if(written.contains(entry)) return entry;
       QFile f(file); require(f.open(QIODevice::ReadOnly),f.errorString());
@@ -132,7 +132,7 @@ QString entryName(archive_entry *e) {
   require(name,"Archive path is not UTF-8");
   const QString p=QString::fromUtf8(name);
   require(archive_entry_filetype(e)==AE_IFREG && !archive_entry_symlink(e) && !archive_entry_hardlink(e),"Archive contains a link or non-file entry");
-  require(p=="manifest.json" || QRegularExpression("^(media|art)/[a-f0-9]{64}\\.[a-z0-9]{1,10}$").match(p).hasMatch(),"Unsafe or unsupported archive path");
+  require(p=="manifest.json" || QRegularExpression("^(media|art)/[a-f0-9]{64}\\.[a-z0-9]{1,10}\\z").match(p).hasMatch(),"Unsafe or unsupported archive path");
   return p;
 }
 QVariantMap readZip(const QString &file,const QString &destination,const std::shared_ptr<std::atomic_bool> &stop,const Progress &progress) {
@@ -160,14 +160,19 @@ QVariantMap readZip(const QString &file,const QString &destination,const std::sh
     for(auto v:manifest["assets"].toList()) {
       auto asset=v.toMap(); const QString name=asset["path"].toString(),hash=asset["sha256"].toString();
       const qint64 size=asset["size"].toLongLong();
-      require(QRegularExpression("^(media|art)/[a-f0-9]{64}\\.[a-z0-9]{1,10}$").match(name).hasMatch() && name.section('/',1).section('.',0,0)==hash && size>=0 && !assets.contains(name),"Invalid asset declaration");
+      require(QRegularExpression("^(media|art)/[a-f0-9]{64}\\.[a-z0-9]{1,10}\\z").match(name).hasMatch() && name.section('/',1).section('.',0,0)==hash && size>=0 && !assets.contains(name),"Invalid asset declaration");
       require(size<=std::numeric_limits<qint64>::max()-total,"Backup size overflow"); total+=size; assets.insert(name,asset);
     }
     require(seen.size()==assets.size()+1,"Undeclared archive payload");
     for(auto it=assets.cbegin();it!=assets.cend();++it) require(seen.contains(it.key()),"Missing archive payload");
     auto validateIds=[&](const QString &key) {
       QSet<QString> ids;
-      for(auto v:manifest[key].toList()) { const auto id=v.toMap()["id"].toString(); require(!id.isEmpty() && id.size()<=200 && !ids.contains(id),"Invalid or duplicate "+key+" identity"); ids.insert(id); }
+      static const QRegularExpression idRx("^[A-Za-z0-9._:-]{1,200}\\z");
+      for(auto v:manifest[key].toList()) {
+        const auto id=v.toMap()["id"].toString();
+        require(idRx.match(id).hasMatch() && id!="." && !id.contains("..") && !ids.contains(id),"Invalid or duplicate "+key+" identity");
+        ids.insert(id);
+      }
       return ids;
     };
     const auto tracks=validateIds("tracks"),collections=validateIds("collections"); validateIds("members");
@@ -386,6 +391,7 @@ bool Backup::merge(const QVariantMap &prepared,QString *summary) {
   const auto manifest=prepared["manifest"].toMap(); const QString origin=manifest["libraryId"].toString();
   const auto localOrigin=s->setting("libraryIdentity").toString();
   bool transaction=false;
+  QStringList extraCreated;
   try {
     check(stopped); require(s->db().transaction(),"Cannot begin library restore"); transaction=true;
     // reuse prepared statements: a restore previously prepared and looked up the same SQL and entire membership lists for every occurrence
@@ -413,8 +419,30 @@ bool Backup::merge(const QVariantMap &prepared,QString *summary) {
       const auto row=v.toMap(); restored[row["kind"].toString()+":"+row["remote"].toString()]=row["local"].toString();
     }
     QHash<QString,QVariantMap> indexed,collectionIndex,memberIndex;
+    QSet<QString> claimedPaths;
     QHash<QString,int> positions;
-    for (const auto &v : s->rows("SELECT * FROM tracks")) {const auto row=v.toMap();indexed[row["id"].toString()]=row;}
+    for (const auto &v : s->rows("SELECT * FROM tracks")) {
+      const auto row=v.toMap();
+      indexed[row["id"].toString()]=row;
+      const QString existingPath=row["path"].toString();
+      if(!existingPath.isEmpty()) claimedPaths.insert(existingPath);
+    }
+    // clone deduplicated media when another row already claimed the published path so UNIQUE(tracks.path) holds
+    auto publishUnique=[&](const QString &asset,const QString &existingPath=QString()) -> QString {
+      const QString base=publish(asset);
+      if(base.isEmpty() || base==existingPath || !claimedPaths.contains(base)) return base;
+      const QFileInfo fi(base);
+      const QString ext=fi.suffix();
+      const QString dotExt=ext.isEmpty()?QString():("."+ext);
+      for(int n=1;;++n) {
+        const QString candidate=fi.absolutePath()+"/"+fi.completeBaseName()+"-"+QString::number(n)+dotExt;
+        if(!claimedPaths.contains(candidate) && !QFileInfo::exists(candidate)) {
+          require(QFile::copy(base,candidate),"Cannot copy restored audio: "+candidate);
+          extraCreated << candidate;
+          return candidate;
+        }
+      }
+    };
     for (const auto &v : s->rows("SELECT * FROM collections")) {const auto row=v.toMap();collectionIndex[row["id"].toString()]=row;}
     for (const auto &v : s->rows("SELECT * FROM members")) {
       const auto row=v.toMap();memberIndex[row["id"].toString()]=row;
@@ -438,14 +466,19 @@ bool Backup::merge(const QVariantMap &prepared,QString *summary) {
           (current.value("deleted").toBool() && verifiedHashes.value(current.value("id").toString()).toString()!=hash) ||
           !QFileInfo(current["path"].toString()).isReadable() || !QFileInfo(current["path"].toString()).isFile())) {
         // reattach a missing mapped file without changing its stable local ID, metadata, modifiers or existing playlist/queue references
-        const QString path=publish(asset); const QFileInfo fi(path); const auto identity = fileIdentity(path);
+        const QString oldPath=current["path"].toString();
+        const QString path=publishUnique(asset,oldPath); const QFileInfo fi(path); const auto identity = fileIdentity(path);
         require(!identity.isEmpty(),"Cannot identify restored audio");
         sql("UPDATE tracks SET path=?,available=1,deleted=0,mergedInto='',managed=1,mtime=?,size=?,identity=? WHERE id=?",{path,fi.lastModified().toMSecsSinceEpoch(),fi.size(),identity,current["id"]});
+        if(!oldPath.isEmpty() && oldPath!=path) claimedPaths.remove(oldPath);
+        claimedPaths.insert(path);
         current["path"]=path;current["available"]=1;current["deleted"]=0;current["mergedInto"]=QString("");indexed[current["id"].toString()]=current;readable.insert(current["id"].toString());++repaired;
+        if(!matches.contains(hash)) matches[hash]=current;
       }
       if(!current.isEmpty() && current.value("deleted").toBool()) {
         sql("UPDATE tracks SET available=1,deleted=0,mergedInto='' WHERE id=?",{current.value("id")});
         current["available"]=1;current["deleted"]=0;current["mergedInto"]=QString("");indexed[current.value("id").toString()]=current;++repaired;
+        if(!matches.contains(hash)) matches[hash]=current;
       }
       if(current.isEmpty() && matches.contains(hash)) {
         const auto candidate=matches[hash].toMap();const QFileInfo file(candidate["path"].toString());
@@ -454,7 +487,7 @@ bool Backup::merge(const QVariantMap &prepared,QString *summary) {
       if(!current.isEmpty()) { id=current["id"].toString(); if(!current["available"].toBool()) {sql("UPDATE tracks SET available=1 WHERE id=?",{id});++repaired;} ++reused; if(current["title"]!=t["title"] || current["artist"]!=t["artist"] || current["speed"]!=t["speed"] || current["nightcore"]!=t["nightcore"] || current.value("volumePercent",100.0).toDouble()!=t.value("volumePercent",100.0).toDouble()) ++conflicts; }
       else {
         id=remote; if(indexed.contains(id)) id=uuid();
-        t["path"]=publish(asset); t["art"]=cover(t["art"].toString());
+        t["path"]=publishUnique(asset); t["art"]=cover(t["art"].toString());
         const QFileInfo fi(t["path"].toString());
         const auto identity = fileIdentity(fi.absoluteFilePath());
         require(!identity.isEmpty(),"Cannot identify restored audio");
@@ -462,6 +495,7 @@ bool Backup::merge(const QVariantMap &prepared,QString *summary) {
         QStringList keys,marks; QVariantList values;
         for(auto column:trackColumns) { const QString key=column.toMap()["name"].toString(); if(t.contains(key)) { keys<<key; marks<<"?"; values<<t[key]; } }
         sql("INSERT INTO tracks("+keys.join(',')+") VALUES("+marks.join(',')+")",values);
+        claimedPaths.insert(t["path"].toString());
         matches[hash]=t;indexed[id]=t;readable.insert(id); ++added;
       }
       trackMap[remote]=id; remember("track",remote,id);
@@ -492,6 +526,7 @@ bool Backup::merge(const QVariantMap &prepared,QString *summary) {
     return true;
   } catch(const std::exception &e) {
     if(transaction) s->db().rollback();
+    for(const auto &p:extraCreated) QFile::remove(p);
     *summary=QString::fromUtf8(e.what()); return false;
   }
 }

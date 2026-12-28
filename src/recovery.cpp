@@ -1,5 +1,6 @@
 #include "recovery.h"
 #include <QDateTime>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -26,6 +27,10 @@ const QStringList kPortableSettings = {
     "pauseFadeMs",
     "crossfadeMs",
     "smartShuffle",
+    "excludedShuffleTracks",
+    "excludedShuffleArtists",
+    "shuffleBlacklistUpdatedAt",
+    "syncShuffleBlacklist",
     "volume",
     "youtubeVolume",
     "eqEnabled",
@@ -78,9 +83,11 @@ DesktopRecovery::DesktopRecovery(Store *store, QObject *parent) : QObject(parent
     const auto res = worker.result();
     worker.setFuture({});
     if (res.value("ok").toBool()) {
-      newestSlot = res.value("slot", newestSlot).toInt();
-      m_lastSaved = res.value("lastSaved", m_lastSaved).toLongLong();
-      m_status = res.value("message").toString();
+      if (res.value("folder").toString() == inspectedFolder) {
+        newestSlot = res.value("slot", newestSlot).toInt();
+        m_lastSaved = res.value("lastSaved", m_lastSaved).toLongLong();
+        m_status = res.value("message").toString();
+      }
     } else if (!res.value("skipped").toBool() && !res.value("message").toString().isEmpty()) {
       m_status = res.value("message").toString();
     }
@@ -328,11 +335,13 @@ QVariantMap DesktopRecovery::runSnapshotWorker(const QString &sourceDbPath, cons
 
   if (ok) {
     return {{"ok", true},
+            {"folder", folder},
             {"slot", targetSlot},
             {"lastSaved", created},
             {"message", "Library database saved in your music folder"}};
   }
   return {{"ok", false},
+          {"folder", folder},
           {"message", err.isEmpty() ? "Could not save library database" : ("Library database mirror: " + err)}};
 }
 
@@ -345,7 +354,7 @@ QVariantMap DesktopRecovery::saveInternal(bool allowEmpty, bool createMissingDir
   emit changed();
   const auto res = runSnapshotWorker(s->db().databaseName(), folder, newestSlot, m_lastSaved,
                                      allowEmpty, createMissingDir);
-  if (res.value("ok").toBool()) {
+  if (res.value("ok").toBool() && res.value("folder").toString() == inspectedFolder) {
     newestSlot = res.value("slot", newestSlot).toInt();
     m_lastSaved = res.value("lastSaved", m_lastSaved).toLongLong();
   }
@@ -385,7 +394,8 @@ QVariantMap DesktopRecovery::recoverFromFolder(const QString &folderInput) {
   }
   if (newestPath.isEmpty()) return {{"ok", false}, {"restored", 0}, {"message", ""}};
 
-  int restoredTracks = 0, restoredCollections = 0;
+  int restoredTracks = 0, restoredCollections = 0, failedRows = 0;
+  QString firstRowError;
   const QString conn = "recovery-load-" + QUuid::createUuid().toString(QUuid::WithoutBraces);
   bool ok = true;
   QString err;
@@ -401,9 +411,23 @@ QVariantMap DesktopRecovery::recoverFromFolder(const QString &folderInput) {
       err = "Could not start recovery transaction";
     } else {
       s->exec("UPDATE sync_control SET applying=1 WHERE id=1");
-      auto copyTable = [&](const QString &table, const QStringList &cols) {
+      auto hasSourceTable = [&](const QString &table) {
+        QSqlQuery tq(src);
+        tq.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1");
+        tq.addBindValue(table);
+        return tq.exec() && tq.next();
+      };
+      auto copyTable = [&](const QString &table, const QStringList &cols, bool optional = false) {
+        if (optional && !hasSourceTable(table)) return 0;
         QSqlQuery q(src);
-        if (!q.exec("SELECT " + cols.join(',') + " FROM " + table)) return 0;
+        if (!q.exec("SELECT " + cols.join(',') + " FROM " + table)) {
+          if (!optional) {
+            ++failedRows;
+            if (firstRowError.isEmpty()) firstRowError = table + ": " + q.lastError().text();
+            qWarning() << "recovery failed reading" << table << q.lastError().text();
+          }
+          return 0;
+        }
         QStringList placeholders;
         for (int i = 0; i < cols.size(); ++i) placeholders << "?";
         const QString insertSql = "INSERT OR REPLACE INTO " + table + "(" + cols.join(',') +
@@ -412,7 +436,13 @@ QVariantMap DesktopRecovery::recoverFromFolder(const QString &folderInput) {
         while (q.next()) {
           QVariantList vals;
           for (int i = 0; i < cols.size(); ++i) vals << q.value(i);
-          if (s->exec(insertSql, vals)) ++n;
+          if (s->exec(insertSql, vals)) {
+            ++n;
+          } else {
+            ++failedRows;
+            if (firstRowError.isEmpty()) firstRowError = table + ": " + s->error();
+            qWarning() << "recovery failed inserting into" << table << s->error();
+          }
         }
         return n;
       };
@@ -433,6 +463,10 @@ QVariantMap DesktopRecovery::recoverFromFolder(const QString &folderInput) {
       copyTable("listening_plays", {"session", "track", "playedAt"});
       copyTable("sync_counters", {"device", "component", "track", "milliseconds", "plays", "lastPlayed"});
       copyTable("rpc_covers", {"track", "url", "provider", "checkedAt"});
+      copyTable("track_lyrics",
+                {"track", "lyrics", "isSynced", "source", "offsetMs", "picked", "suppressed",
+                 "fetchedAt", "updatedAt"},
+                true);
       QSqlQuery sq(src);
       if (sq.exec("SELECT key,value FROM settings")) {
         while (sq.next()) {
@@ -461,6 +495,10 @@ QVariantMap DesktopRecovery::recoverFromFolder(const QString &folderInput) {
     m_status = QString("Recovered library database (%1 songs, %2 playlists)")
                    .arg(restoredTracks)
                    .arg(restoredCollections);
+    if (failedRows > 0) {
+      m_status += QString(" (%1 rows skipped)").arg(failedRows);
+      qWarning() << "recovery skipped" << failedRows << "rows, first error:" << firstRowError;
+    }
     emit changed();
     emit recovered();
   }

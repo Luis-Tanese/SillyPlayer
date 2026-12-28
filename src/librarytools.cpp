@@ -30,6 +30,29 @@ QString hashFile(const QString &path,const std::shared_ptr<std::atomic_bool> &st
   return QString::fromLatin1(hash.result().toHex());
 }
 bool same(const QVariantMap &a,const QVariantMap &b) { return a["size"]==b["size"] && a["mtime"]==b["mtime"] && a["identity"]==b["identity"]; }
+QString normalizePathKey(const QString &path) {
+  if(path.isEmpty()) return {};
+  if(path.contains("://")) return path;
+  const QFileInfo info(path);
+  QString out=info.canonicalFilePath();
+  out=QDir::cleanPath(out.isEmpty()?info.absoluteFilePath():out);
+#ifdef Q_OS_WIN
+  out=out.toLower();
+#endif
+  return out;
+}
+bool samePath(const QString &a,const QString &b) {
+  if(a.isEmpty() || b.isEmpty()) return false;
+  const QString normA=normalizePathKey(a);
+  const QString normB=normalizePathKey(b);
+  return !normA.isEmpty() && normA==normB;
+}
+bool sameUnderlyingFile(const QString &a,const QString &b,const QString &idA={},const QString &idB={}) {
+  if(samePath(a,b)) return true;
+  const QString effA=idA.isEmpty()?fileIdentity(a):idA;
+  const QString effB=idB.isEmpty()?fileIdentity(b):idB;
+  return !effA.isEmpty() && !effB.isEmpty() && effA==effB;
+}
 QVariantMap checkedFile(QVariantMap t,const std::shared_ptr<std::atomic_bool> &stop,bool fresh=false) {
   const QString path=t["path"].toString(); const auto before=fingerprint(path);
   QString digest;
@@ -148,11 +171,16 @@ void LibraryTools::prepareFolder(const QString &id,const QString &path) {
   }
   QVariantList requests;
   const QString prefix=QDir::cleanPath(root["path"].toString())+"/";
-  for(auto v:s->rows("SELECT * FROM tracks WHERE mergedInto=''")) {
-    auto t=v.toMap(); const QString old=t["path"].toString();
-    if(old.startsWith(prefix) && !QFileInfo(old).isFile()) {
+#ifdef Q_OS_WIN
+  const Qt::CaseSensitivity pathCs=Qt::CaseInsensitive;
+#else
+  const Qt::CaseSensitivity pathCs=Qt::CaseSensitive;
+#endif
+  for(auto v:s->rows("SELECT * FROM tracks WHERE deleted=0 AND mergedInto=''")) {
+    auto t=v.toMap(); const QString old=t["path"].toString(); const QString cleanOld=QDir::cleanPath(old);
+    if(cleanOld.startsWith(prefix,pathCs) && !QFileInfo(old).isFile()) {
       t["cache"] = hashesByTrack.value(t["id"].toString());
-      requests<<QVariantMap{{"track",t},{"path",QDir(newRoot).absoluteFilePath(old.mid(prefix.size()))}};
+      requests<<QVariantMap{{"track",t},{"path",QDir(newRoot).absoluteFilePath(cleanOld.mid(prefix.size()))}};
     }
   }
   auto stop=stopped;
@@ -206,7 +234,7 @@ void LibraryTools::findDuplicates() {
       QVariantList result;
       for(auto it=groups.cbegin();it!=groups.cend();++it) if(it.value().size()>1) {
         QString keep=it.value().first().toMap()["id"].toString();
-        for(auto v:it.value()) if(v.toMap()["path"]==loaded || v.toMap()["id"]==loadedId) keep=v.toMap()["id"].toString();
+        for(auto v:it.value()) if(samePath(v.toMap()["path"].toString(),loaded) || v.toMap()["id"]==loadedId) keep=v.toMap()["id"].toString();
         result<<QVariantMap{{"key",it.key()},{"hash",it.key()},{"tracks",it.value()},{"keep",keep}};
       }
       return QVariantMap{{"groups",result},{"hashes",hashes},{"failures",failures}};
@@ -218,9 +246,21 @@ void LibraryTools::consolidate(const QString &hash,const QString &keep) {
   QVariantList tracks;
   for(auto v:duplicates) if(v.toMap()["hash"]==hash) tracks=v.toMap()["tracks"].toList();
   if(tracks.size()<2) {status="Scan for duplicates again"; emit changed(); return;}
-  bool found=false;
-  for(auto v:tracks) {const auto t=v.toMap(); if(t["id"]==keep) found=true; else if(player->loaded() && (t["path"]==player->mediaPath() || (currentTrack && t["id"]==currentTrack()))) {status="Keep the loaded song, or load another song before consolidating this group";emit changed();return;}}
-  if(!found || !begin()) return;
+  QVariantMap keeperTrack;
+  for(auto v:tracks) {const auto t=v.toMap(); if(t["id"]==keep) {keeperTrack=t; break;}}
+  if(keeperTrack.isEmpty()) return;
+  const QString keeperPath=keeperTrack["path"].toString();
+  const QString keeperIdentity=keeperTrack["file"].toMap()["identity"].toString();
+  for(auto v:tracks) {
+    const auto t=v.toMap();
+    if(t["id"]==keep) continue;
+    // do not block consolidation when an extra only aliases the kept file on case-insensitive volumes
+    const bool aliasesKeeper=sameUnderlyingFile(t["path"].toString(),keeperPath,t["file"].toMap()["identity"].toString(),keeperIdentity);
+    if(player->loaded() && ((!aliasesKeeper && samePath(t["path"].toString(),player->mediaPath())) || (currentTrack && t["id"]==currentTrack()))) {
+      status="Keep the loaded song, or load another song before consolidating this group";emit changed();return;
+    }
+  }
+  if(!begin()) return;
   mergePlan={{"keep",keep},{"tracks",tracks},{"hash",hash}}; auto stop=stopped;
   launch("Verifying duplicates",[this,tracks,hash,stop] {
     try {int n=0; for(auto v:tracks) {const auto t=v.toMap();const auto checked=checkedFile(t,stop,true);require(checked["hash"]==hash && same(checked["file"].toMap(),t["file"].toMap()),"A duplicate changed; scan again before consolidating"); report(++n,tracks.size(),"Verifying duplicates");} return QVariantMap{{"verified",true}};}
@@ -235,6 +275,23 @@ void LibraryTools::mapReferences(const QString &keep,const QStringList &remove) 
     const auto counts=s->rows("SELECT * FROM track_listens WHERE track=?",{id});
     if(!counts.isEmpty()) {const auto c=counts.first().toMap();sql("INSERT INTO track_listens VALUES(?,?,?) ON CONFLICT(track) DO UPDATE SET plays=plays+excluded.plays,lastPlayed=MAX(lastPlayed,excluded.lastPlayed)",{keep,c["plays"],c["lastPlayed"]});sql("DELETE FROM track_listens WHERE track=?",{id});}
     sql("UPDATE listening_plays SET track=? WHERE track=?",{keep,id});
+    const auto srcLyrics=s->rows("SELECT * FROM track_lyrics WHERE track=?",{id});
+    if(!srcLyrics.isEmpty()) {
+      const auto keepLyrics=s->rows("SELECT picked FROM track_lyrics WHERE track=?",{keep});
+      const auto srcRow=srcLyrics.first().toMap();
+      const bool copyLyrics=keepLyrics.isEmpty() || (srcRow["picked"].toBool() && !keepLyrics.first().toMap()["picked"].toBool());
+      if(copyLyrics) {
+        sql("INSERT INTO track_lyrics(track,lyrics,isSynced,source,offsetMs,picked,suppressed,fetchedAt,updatedAt) "
+            "VALUES(?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(track) DO UPDATE SET lyrics=excluded.lyrics,isSynced=excluded.isSynced,"
+            "source=excluded.source,offsetMs=excluded.offsetMs,picked=excluded.picked,"
+            "suppressed=excluded.suppressed,fetchedAt=excluded.fetchedAt,updatedAt=excluded.updatedAt",
+            {keep,srcRow["lyrics"],srcRow["isSynced"],srcRow["source"],srcRow["offsetMs"],srcRow["picked"],srcRow["suppressed"],srcRow["fetchedAt"],srcRow["updatedAt"]});
+      }
+      sql("DELETE FROM track_lyrics WHERE track=?",{id});
+    }
+    sql("INSERT OR IGNORE INTO rpc_covers(track,url,provider,checkedAt) SELECT ?,url,provider,checkedAt FROM rpc_covers WHERE track=?",{keep,id});
+    sql("DELETE FROM rpc_covers WHERE track=?",{id});
     sql("UPDATE sync_counters SET track=? WHERE track=?",{keep,id});
     sql("UPDATE restore_ids SET local=? WHERE kind='track' AND local=?",{keep,id});
     sql("UPDATE tracks SET mergedInto=? WHERE mergedInto=?",{keep,id});
@@ -266,16 +323,25 @@ bool LibraryTools::commitRecovery(const QVariantList &rows,QString *error) {
     require(s->db().commit(),s->error()); emit remapped(remap); return true;
   } catch(const std::exception &e) {s->db().rollback();*error=QString::fromUtf8(e.what());return false;}
 }
-bool LibraryTools::commitMerge(const QString &keep,const QStringList &remove,QString *error) {
+bool LibraryTools::commitMerge(const QString &keep,const QStringList &remove,QString *error,QSet<QString> *sameFileIds) {
   emit beforeMerge();
   if(!s->db().transaction()) {*error="Cannot start consolidation transaction";return false;}
   try {
-    require(!lib->track(keep).isEmpty() && lib->track(keep)["mergedInto"].toString().isEmpty() && QFileInfo(lib->track(keep)["path"].toString()).isFile(),"Kept song is no longer available");
+    const auto keeperRow=lib->track(keep);
+    require(!keeperRow.isEmpty() && keeperRow["mergedInto"].toString().isEmpty() && QFileInfo(keeperRow["path"].toString()).isFile(),"Kept song is no longer available");
+    const QString keeperPath=keeperRow["path"].toString();
+    const auto keeperFp=fingerprint(keeperPath);
     for(const auto &id:remove) require(!lib->track(id).isEmpty() && lib->track(id)["mergedInto"].toString().isEmpty(),"Duplicate was already consolidated");
     for(auto v:mergePlan["tracks"].toList()) {
       const auto t=v.toMap(),f=t["file"].toMap();
-      require(same(fingerprint(t["path"].toString()),f),"A duplicate changed before committing; scan again");
-      if(remove.contains(t["id"].toString())) require(s->exec("UPDATE tracks SET size=?,mtime=?,identity=? WHERE id=?",{f["size"],f["mtime"],f["identity"],t["id"]}),s->error());
+      const auto currentFp=fingerprint(t["path"].toString());
+      require(same(currentFp,f),"A duplicate changed before committing; scan again");
+      const QString id=t["id"].toString();
+      if(remove.contains(id)) {
+        if(sameFileIds && sameUnderlyingFile(t["path"].toString(),keeperPath,currentFp["identity"].toString(),keeperFp["identity"].toString()))
+          sameFileIds->insert(id);
+        require(s->exec("UPDATE tracks SET size=?,mtime=?,identity=? WHERE id=?",{f["size"],f["mtime"],f["identity"],t["id"]}),s->error());
+      }
     }
     mapReferences(keep,remove); require(s->db().commit(),s->error());
     QVariantMap ids; for(const auto &id:remove) ids[id]=keep; emit remapped(ids); return true;
@@ -304,24 +370,48 @@ void LibraryTools::completed() {
   } else if(operation=="Verifying recovery") {
     QString error; if(commitRecovery(result["matches"].toList(),&error)) {status=QString("Reconnected %1 songs without changing their IDs").arg(result["matches"].toList().size());matches.clear();missingRows.clear();lib->rescan();}else status=error;
   } else if(operation=="Verifying duplicates") {
-    const QString keep=mergePlan["keep"].toString(); QStringList remove; QVariantList extras; QString keeper;
-    for(auto v:mergePlan["tracks"].toList()) {const auto t=v.toMap();if(t["id"]==keep) keeper=t["path"].toString();else {remove<<t["id"].toString();extras<<t;}}
+    const QString keep=mergePlan["keep"].toString(); QStringList remove; QVariantList extras; QString keeper,keeperIdentity;
+    for(auto v:mergePlan["tracks"].toList()) {const auto t=v.toMap();if(t["id"]==keep) {keeper=t["path"].toString();keeperIdentity=t["file"].toMap()["identity"].toString();} else {remove<<t["id"].toString();extras<<t;}}
     QString error;
     // a new song could have been loaded while hashing so never move its file
-    for(auto v:extras) if(player->loaded() && (player->mediaPath()==v.toMap()["path"] || (currentTrack && v.toMap()["id"]==currentTrack()))) {status="Loaded song changed; keep it or try again after loading another song";release();return;}
-    if(!commitMerge(keep,remove,&error)) {status=error;release();return;}
+    for(auto v:extras) {
+      const auto t=v.toMap();
+      const bool aliasesKeeper=sameUnderlyingFile(t["path"].toString(),keeper,t["file"].toMap()["identity"].toString(),keeperIdentity);
+      if(player->loaded() && ((!aliasesKeeper && samePath(player->mediaPath(),t["path"].toString())) || (currentTrack && t["id"]==currentTrack()))) {
+        status="Loaded song changed; keep it or try again after loading another song";release();return;
+      }
+    }
+    QSet<QString> sameFileIds;
+    if(!commitMerge(keep,remove,&error,&sameFileIds)) {status=error;release();return;}
     finishing=true; const QString hash=mergePlan["hash"].toString();
-    launch("Finishing Trash",[extras,keeper,hash] {
-      QVariantList failures; int moved=0; auto neverStop=std::make_shared<std::atomic_bool>(false);
-      for(auto v:extras) {const auto t=v.toMap();try {
+    QVariantList trashExtras;
+    for(auto v:extras) {
+      const auto t=v.toMap();
+      if(!sameFileIds.contains(t["id"].toString())) trashExtras<<t;
+    }
+    const int skippedInitial=extras.size()-trashExtras.size();
+    launch("Finishing Trash",[trashExtras,keeper,keeperIdentity,hash,skippedInitial] {
+      QVariantList failures; int moved=0,skippedSame=skippedInitial; auto neverStop=std::make_shared<std::atomic_bool>(false);
+      for(auto v:trashExtras) {const auto t=v.toMap();try {
+        const QString extraPath=t["path"].toString();
+        const auto keeperFp=fingerprint(keeper);
+        const auto extraFp=fingerprint(extraPath);
+        // never trash an alias that shares the kept file's canonical path or identity
+        if(sameUnderlyingFile(extraPath,keeper,extraFp["identity"].toString(),keeperFp["identity"].toString()) ||
+           (!keeperIdentity.isEmpty() && extraFp["identity"].toString()==keeperIdentity)) {
+          ++skippedSame;
+          continue;
+        }
         require(hashFile(keeper,neverStop)==hash,"Kept file changed; extra file was retained");
-        require(same(fingerprint(t["path"].toString()),t["file"].toMap()) && hashFile(t["path"].toString(),neverStop)==hash,"Extra file changed; it was retained");
-        QFile file(t["path"].toString());require(file.moveToTrash(),file.errorString());++moved;
+        require(same(extraFp,t["file"].toMap()) && hashFile(extraPath,neverStop)==hash,"Extra file changed; it was retained");
+        QFile file(extraPath);require(file.moveToTrash(),file.errorString());++moved;
       }catch(const std::exception &e){failures<<t["path"].toString()+": "+QString::fromUtf8(e.what());}}
-      return QVariantMap{{"moved",moved},{"failures",failures}};
+      return QVariantMap{{"moved",moved},{"skippedSame",skippedSame},{"failures",failures}};
     }); return;
   } else if(operation=="Finishing Trash") {
     status=QString("Consolidated references · %1 extra files moved to Trash").arg(result["moved"].toInt());
+    const int skippedSame=result["skippedSame"].toInt();
+    if(skippedSame>0) status+=QString(" · %1 shared the kept file and %2 kept").arg(skippedSame).arg(skippedSame==1?"was":"were");
     for(auto v:result["failures"].toList()) status+="\nRetained file: "+v.toString();
     duplicates.clear();mergePlan.clear();finishing=false;
   }

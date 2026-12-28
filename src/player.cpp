@@ -151,6 +151,7 @@ bool inspectAndRecoverLocalAudio(const QString &path, QString *repairedPath, QSt
     if (chunk.isEmpty()) break;
     if (out.write(chunk) != chunk.size()) return false;
   }
+  if (in.error() != QFileDevice::NoError || !in.atEnd()) return false;
   if (!out.commit()) return false;
   *repairedPath = dest;
   return true;
@@ -170,6 +171,19 @@ Player::Player(bool video, QObject *parent)
   // the timer is only a seek-timeout fallback, started only while pendingSeek is active
   timer.setInterval(1000);
   connect(&timer, &QTimer::timeout, this, &Player::poll);
+  // abort stuck remote opens so online streams recover quickly instead of spinning forever
+  remoteLoadTimer.setSingleShot(true);
+  remoteLoadTimer.setInterval(20000);
+  connect(&remoteLoadTimer, &QTimer::timeout, this, [this] {
+    if (!loadingRemote || hasFile) return;
+    loadingRemote = false;
+    stalled = false;
+    ++mediaGeneration;
+    command({"stop"});
+    err = QStringLiteral("Stream timed out while loading");
+    emit changed();
+    emit failed(false);
+  });
   // align seekbar and clock updates to whole-second boundaries while visible and playing
   uiPositionTimer.setSingleShot(true);
   uiPositionTimer.setTimerType(Qt::CoarseTimer);
@@ -301,7 +315,7 @@ void Player::setUiVisible(bool visible) {
 void Player::requestPositionSync(bool force) {
   if (!m || !hasFile || timePosInFlight) return;
   if (!force && syncClock.isValid() && syncClock.elapsed() < 10000) return;
-  const int rc = mpv_get_property_async(m, timePosRequest, "time-pos", MPV_FORMAT_DOUBLE);
+  const int rc = mpv_get_property_async(m, AsyncTimePos | timePosSerial, "time-pos", MPV_FORMAT_DOUBLE);
   if (rc >= 0) {
     timePosInFlight = true;
     syncClock.restart();
@@ -404,6 +418,8 @@ void Player::releaseBackend() {
   mpv_set_wakeup_callback(m, nullptr, nullptr);
   mpv_terminate_destroy(m);
   m = nullptr;
+  ++asyncEpoch;
+  ++timePosSerial;
   wakePending = false;
   volumeInFlight = volumeApplied = false;
   timePosInFlight = false;
@@ -414,6 +430,8 @@ void Player::releaseBackend() {
   pitchFilterActive = false;
 }
 void Player::shutdown() {
+  remoteLoadTimer.stop();
+  loadingRemote = false;
   uiPositionTimer.stop();
   fadeOutWakeTimer.stop();
   fadeTimer.stop();
@@ -477,13 +495,18 @@ void Player::load(const QString &path, const QString &audio,
   anchorPos = confirmedPos = 0;
   anchorRunning = false;
   playbackRestarted = false;
+  ++timePosSerial;
   timePosInFlight = false;
   syncClock.invalidate();
   lastEmittedPos = -1.0;
   lastEmittedSecond = -1;
+  const bool remote = path.startsWith("http://", Qt::CaseInsensitive) ||
+                      path.startsWith("https://", Qt::CaseInsensitive);
+  remoteLoadTimer.stop();
+  loadingRemote = remote;
   canSeek = false;
   hasFile = false;
-  stalled = false;
+  stalled = remote;
   pause = true;
   timer.stop();
   uiPositionTimer.stop();
@@ -503,6 +526,7 @@ void Player::loadMediaFile(const QString &path, const QString &audio, const QVar
                       path.startsWith("https://", Qt::CaseInsensitive);
   if (!videoEnabled) {
     // keep remote stream probe and readahead tight so online audio starts immediately without holding huge RAM
+    mpv_set_property_string(m, "network-timeout", remote ? "12" : "60");
     mpv_set_property_string(m, "cache-secs", remote ? "15" : "300");
     mpv_set_property_string(m, "demuxer-lavf-probesize", remote ? "65536" : "524288");
     mpv_set_property_string(m, "demuxer-lavf-analyzeduration", remote ? "1" : "5");
@@ -555,8 +579,13 @@ void Player::loadMediaFile(const QString &path, const QString &audio, const QVar
   node.u.list = &list;
   int rc = mpv_command_node(m, &node, nullptr);
   if (rc < 0) {
+    remoteLoadTimer.stop();
+    loadingRemote = false;
+    stalled = false;
     err = QString::fromUtf8(mpv_error_string(rc));
     emit changed();
+  } else if (remote) {
+    remoteLoadTimer.start(20000);
   }
 }
 void Player::play() {
@@ -625,7 +654,7 @@ void Player::flushVolume() {
   if (volumeApplied && std::abs(sentVolume - appliedVolume) < 0.000001) return;
   // one request in flight: newer user volume/fade gain replaces pending work, never queues stale gain writes behind a resume or mute operation
   volumeInFlight = true;
-  const int rc = mpv_set_property_async(m, volumeRequest, "volume", MPV_FORMAT_DOUBLE, &sentVolume);
+  const int rc = mpv_set_property_async(m, AsyncVolume | asyncEpoch, "volume", MPV_FORMAT_DOUBLE, &sentVolume);
   if (rc < 0) {
     volumeInFlight = volumeApplied = false;
     err = QString::fromUtf8(mpv_error_string(rc));
@@ -726,7 +755,7 @@ void Player::seek(double seconds) {
 }
 void Player::setVolume(double volume) {
   if (!std::isfinite(volume)) return;
-  volume = std::clamp(volume, 0.0, 100.0);
+  volume = std::clamp(volume, 0.0, 300.0);
   if (std::abs(vol - volume) < 0.000001) return;
   vol = volume;
   writeVolume();
@@ -734,7 +763,7 @@ void Player::setVolume(double volume) {
   emit effectiveVolumeChanged();
 }
 double Player::effectiveVolume() const {
-  // let per-song volume boost past 100 using the 0-100 main slider as the baseline like mobile does
+  // combine master and per-song volume and cap total gain at 300% like mobile does
   return std::clamp(vol * songVolume / 100.0, 0.0, 300.0);
 }
 void Player::setTrackVolume(double percent) {
@@ -759,7 +788,7 @@ void Player::updateFilters() {
   }
   const auto bytes = filters.toUtf8();
   const char *value = bytes.constData();
-  const int rc = mpv_set_property_async(m, filtersRequest, "af", MPV_FORMAT_STRING, &value);
+  const int rc = mpv_set_property_async(m, AsyncFilters | asyncEpoch, "af", MPV_FORMAT_STRING, &value);
   if(rc < 0) { err=mpv_error_string(rc); emit changed(); }
   else ++filtersInFlight;
 }
@@ -787,7 +816,7 @@ void Player::flushSpeed() {
   sentSpeed = playbackSpeed;
   int preserve = !sentPitch;
   auto submit = [this](const char *name, mpv_format format, void *value) {
-    const int rc=mpv_set_property_async(m,speedRequest,name,format,value);
+    const int rc=mpv_set_property_async(m, AsyncSpeed | asyncEpoch, name, format, value);
     if(rc>=0) ++speedInFlight;
     else {err=mpv_error_string(rc);emit changed();}
   };
@@ -831,8 +860,10 @@ void Player::rebuildEqFilter() {
   if (eqEnabledState) {
     static constexpr int freqs[10] = {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
     for (int i = 0; i < 10; ++i) {
-      const double g = std::clamp(eqGainsState.value(i).toDouble(), -12.0, 12.0);
-      if (!std::isfinite(g) || std::abs(g) < 0.05) continue;
+      const double raw = eqGainsState.value(i).toDouble();
+      if (!std::isfinite(raw)) continue;
+      const double g = std::clamp(raw, -12.0, 12.0);
+      if (std::abs(g) < 0.05) continue;
       peak = std::max(peak, g);
       filters << QString("equalizer=f=%1:t=o:w=1:g=%2").arg(freqs[i]).arg(g, 0, 'f', 2);
     }
@@ -906,6 +937,8 @@ void Player::setAudioDevice(const QString &device) {
 }
 void Player::stop() {
   pausePlayback();
+  remoteLoadTimer.stop();
+  loadingRemote = false;
   startAfterSpeed=false;
   ++mediaGeneration;
   pendingSeek = false;
@@ -918,6 +951,7 @@ void Player::stop() {
   anchorPos = confirmedPos = 0;
   anchorRunning = false;
   playbackRestarted = false;
+  ++timePosSerial;
   timePosInFlight = false;
   syncClock.invalidate();
   lastEmittedPos = -1.0;
@@ -931,38 +965,107 @@ void Player::stop() {
   emit changed();
   emitPositionSignals(true);
 }
+void Player::drainReleaseEvent(const mpv_event *e) {
+  if (!e) return;
+  const quint64 kind = e->reply_userdata & AsyncKindMask;
+  const quint64 epoch = e->reply_userdata & ~AsyncKindMask;
+  if (e->event_id == MPV_EVENT_SET_PROPERTY_REPLY) {
+    if (epoch != asyncEpoch) return;
+    if (kind == AsyncSpeed && speedInFlight > 0) --speedInFlight;
+    else if (kind == AsyncFilters && filtersInFlight > 0) --filtersInFlight;
+    else if (kind == AsyncVolume) {
+      volumeInFlight = false;
+      volumeApplied = e->error >= 0;
+      if (volumeApplied) appliedVolume = sentVolume;
+    }
+  } else if (e->event_id == MPV_EVENT_GET_PROPERTY_REPLY && kind == AsyncTimePos && epoch == timePosSerial) {
+    timePosInFlight = false;
+  }
+}
+void Player::releaseMediaFile(int timeoutMs) {
+  stop();
+  sourcePath.clear();
+  sourceAudio.clear();
+  if (!m) return;
+  // wait specifically for idle-active so the os file handle is closed before windows file replacement or trash
+  QElapsedTimer wait;
+  wait.start();
+  bool reachedIdle = false;
+  while (wait.elapsed() < timeoutMs) {
+    int idle = 0;
+    if (mpv_get_property(m, "idle-active", MPV_FORMAT_FLAG, &idle) >= 0 && idle) {
+      reachedIdle = true;
+      break;
+    }
+    auto *e = mpv_wait_event(m, 0.02);
+    if (e && e->event_id != MPV_EVENT_NONE)
+      drainReleaseEvent(e);
+  }
+  if (!reachedIdle) {
+    int idle = 0;
+    reachedIdle = mpv_get_property(m, "idle-active", MPV_FORMAT_FLAG, &idle) >= 0 && idle;
+  }
+  while (auto *e = mpv_wait_event(m, 0)) {
+    if (e->event_id == MPV_EVENT_NONE) break;
+    drainReleaseEvent(e);
+  }
+  // only invalidate unacknowledged replies after idle is reached so late replies cannot corrupt future counters
+  if (reachedIdle) {
+    if (volumeInFlight || speedInFlight || filtersInFlight) {
+      ++asyncEpoch;
+      volumeInFlight = false;
+      volumeApplied = false;
+      speedInFlight = filtersInFlight = 0;
+    }
+    if (timePosInFlight) {
+      ++timePosSerial;
+      timePosInFlight = false;
+    }
+  }
+  syncClock.invalidate();
+}
 void Player::poll() {
   if (!m)
     return;
   bool dirty = false;
   bool posMoved = false;
+  bool emitEnded = false;
+  bool emitFailed = false;
+  bool failedHadStarted = false;
+  const quint64 startGen = mediaGeneration;
   while (auto e = mpv_wait_event(m, 0)) {
     if (e->event_id == MPV_EVENT_NONE)
       break;
-    if (e->event_id == MPV_EVENT_SET_PROPERTY_REPLY && e->reply_userdata == speedRequest) {
-      if(speedInFlight) --speedInFlight;
-      if(e->error<0) {err=mpv_error_string(e->error);dirty=true;}
-      if(!speedInFlight) {
-        if(sentPitch!=pitchFollows || std::abs(sentSpeed-playbackSpeed)>=0.0001) flushSpeed();
-        else if(!startAfterSpeed && hasFile && resumePaused && canSeek) seek(position());
-        else if(hasFile && !pause) { requestPositionSync(true); scheduleTransitionFadeOut(); }
+    const quint64 replyKind = e->reply_userdata & AsyncKindMask;
+    const quint64 replyEpoch = e->reply_userdata & ~AsyncKindMask;
+    if (e->event_id == MPV_EVENT_SET_PROPERTY_REPLY && replyKind == AsyncSpeed) {
+      if (replyEpoch != asyncEpoch) continue;
+      if (speedInFlight > 0) --speedInFlight;
+      if (e->error < 0) { err = mpv_error_string(e->error); dirty = true; }
+      if (!speedInFlight && !emitEnded && !emitFailed) {
+        if (sentPitch != pitchFollows || std::abs(sentSpeed - playbackSpeed) >= 0.0001) flushSpeed();
+        else if (!startAfterSpeed && hasFile && resumePaused && canSeek) seek(position());
+        else if (hasFile && !pause) { requestPositionSync(true); scheduleTransitionFadeOut(); }
       }
-    } else if (e->event_id == MPV_EVENT_SET_PROPERTY_REPLY && e->reply_userdata == filtersRequest) {
-      if(filtersInFlight) --filtersInFlight;
-      if(e->error<0) {err=mpv_error_string(e->error);dirty=true;}
-    } else if (e->event_id == MPV_EVENT_SET_PROPERTY_REPLY && e->reply_userdata == volumeRequest) {
+    } else if (e->event_id == MPV_EVENT_SET_PROPERTY_REPLY && replyKind == AsyncFilters) {
+      if (replyEpoch != asyncEpoch) continue;
+      if (filtersInFlight > 0) --filtersInFlight;
+      if (e->error < 0) { err = mpv_error_string(e->error); dirty = true; }
+    } else if (e->event_id == MPV_EVENT_SET_PROPERTY_REPLY && replyKind == AsyncVolume) {
+      if (replyEpoch != asyncEpoch) continue;
       volumeInFlight = false;
       volumeApplied = e->error >= 0;
       if (volumeApplied) {
         appliedVolume = sentVolume;
-        writeVolume();
+        if (!emitEnded && !emitFailed) writeVolume();
       } else {
         err = QString::fromUtf8(mpv_error_string(e->error));
         dirty = true;
       }
-    } else if (e->event_id == MPV_EVENT_GET_PROPERTY_REPLY && e->reply_userdata == timePosRequest) {
+    } else if (e->event_id == MPV_EVENT_GET_PROPERTY_REPLY && replyKind == AsyncTimePos) {
+      if (replyEpoch != timePosSerial) continue;
       timePosInFlight = false;
-      if (e->error >= 0 && e->data && hasFile && !pendingSeek) {
+      if (e->error >= 0 && e->data && hasFile && !pendingSeek && !emitEnded && !emitFailed) {
         const auto p = static_cast<mpv_event_property *>(e->data);
         if (p->format == MPV_FORMAT_DOUBLE && p->data) {
           setAnchor(*static_cast<double *>(p->data), true);
@@ -971,10 +1074,12 @@ void Player::poll() {
         }
       }
     } else if (e->event_id == MPV_EVENT_COMMAND_REPLY && e->reply_userdata == seekSerial && e->error < 0) {
+      if (emitEnded || emitFailed) continue;
       pendingSeek = false; timer.stop(); heldPosition = -1; err = mpv_error_string(e->error); updatePlaybackClock(); requestPositionSync(true); dirty = true; posMoved = true;
     } else if (e->event_id == MPV_EVENT_SEEK) {
-      if (pendingSeek) seekStarted = true;
+      if (pendingSeek && !emitEnded && !emitFailed) seekStarted = true;
     } else if (e->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+      if (emitEnded || emitFailed) continue;
       playbackRestarted = true;
       double actual = pos;
       if (mpv_get_property(m, "time-pos", MPV_FORMAT_DOUBLE, &actual) >= 0)
@@ -990,12 +1095,14 @@ void Player::poll() {
       updatePlaybackClock();
       posMoved = true;
     } else if (e->event_id == MPV_EVENT_LOG_MESSAGE) {
+      if (emitFailed) continue;
       const auto message = static_cast<mpv_event_log_message *>(e->data);
       auto text = QString::fromUtf8(message->text).trimmed();
       // keep useful backend errors without exposing signed URLs in the UI
       text.replace(QRegularExpression("https?://[^\\s\\\"'<>]+"), "media stream");
       if (!text.isEmpty()) backendError = (backendError + " " + text).trimmed().right(800);
     } else if (e->event_id == MPV_EVENT_PROPERTY_CHANGE) {
+      if (emitEnded || emitFailed) continue;
       auto p = static_cast<mpv_event_property *>(e->data);
       if (!p->data || !p->name)
         continue;
@@ -1024,6 +1131,10 @@ void Player::poll() {
         }
       }
     } else if (e->event_id == MPV_EVENT_FILE_LOADED) {
+      if (emitEnded || emitFailed) continue;
+      remoteLoadTimer.stop();
+      loadingRemote = false;
+      stalled = false;
       hasFile = true;
       mpv_get_property(m, "duration", MPV_FORMAT_DOUBLE, &dur);
       int seekable = 0;
@@ -1055,10 +1166,24 @@ void Player::poll() {
       emit loadedFile();
       dirty = true;
       posMoved = true;
+      if (mediaGeneration != startGen) {
+        // reschedule drain because edge-triggered mpv wakeups may not re-fire after early break
+        QMetaObject::invokeMethod(this, [this] { poll(); }, Qt::QueuedConnection);
+        break;
+      }
     } else if (e->event_id == MPV_EVENT_END_FILE) {
-      resetFade();
-      resetTransitionFade();
+      if (emitEnded || emitFailed) continue;
       auto end = static_cast<mpv_event_end_file *>(e->data);
+      // keep the remote load watchdog armed when replace loadfile stops the outgoing item
+      if (!(end->reason == MPV_END_FILE_REASON_STOP && loadingRemote)) {
+        remoteLoadTimer.stop();
+        loadingRemote = false;
+        stalled = false;
+      }
+      resetFade();
+      // keep pendingFadeIn armed when replace loadfile stops the outgoing song
+      if (!(end->reason == MPV_END_FILE_REASON_STOP && pendingFadeIn))
+        resetTransitionFade();
       const bool hadStarted = hasFile && (confirmedPos > 0.05 || livePos() > 0.05);
       pendingSeek = false;
       timer.stop();
@@ -1070,6 +1195,7 @@ void Player::poll() {
       anchorRunning = false;
       playbackRestarted = false;
       anchorPos = confirmedPos = pos = 0.0;
+      ++timePosSerial;
       timePosInFlight = false;
       dirty = true;
       posMoved = true;
@@ -1089,30 +1215,40 @@ void Player::poll() {
                                      ? QString::fromUtf8(mpv_error_string(end->error))
                                      : QString::fromUtf8(mpv_error_string(end->error)) + ": " + backendError;
           err = friendly.isEmpty() ? rawErr : (friendly + " (" + rawErr + ")");
-          emit failed(hadStarted);
+          emitFailed = true;
+          failedHadStarted = hadStarted;
           continue;
         }
         err = mpv_error_string(end->error);
         if (!backendError.isEmpty()) err += ": " + backendError;
-        emit failed(hadStarted);
-      } else if (end->reason == MPV_END_FILE_REASON_EOF)
-        emit ended();
+        emitFailed = true;
+        failedHadStarted = hadStarted;
+      } else if (end->reason == MPV_END_FILE_REASON_EOF) {
+        emitEnded = true;
+      }
     }
   }
-  if(hasFile && startAfterSpeed && !speedInFlight && !filtersInFlight && !volumeInFlight && !speedTimer.isActive() && !volumeTimer.isActive() && sentPitch==pitchFollows && std::abs(sentSpeed-playbackSpeed)<0.0001) {
-    startAfterSpeed=false;
-    command({"set","pause",resumePaused?"yes":"no"});
-    pause = resumePaused;
-    if (!resumePaused && pendingFadeIn) startTransitionFadeIn();
-    updatePlaybackClock();
-    if (!resumePaused) requestPositionSync(true);
-    dirty = true;
-  }
-  if (pendingSeek && seekClock.elapsed() > 5000) {
-    pendingSeek = false; timer.stop(); heldPosition = -1; err = "Seek timed out"; updatePlaybackClock(); requestPositionSync(true); dirty = true; posMoved = true;
+  if (mediaGeneration == startGen && !emitEnded && !emitFailed) {
+    if(hasFile && startAfterSpeed && !speedInFlight && !filtersInFlight && !volumeInFlight && !speedTimer.isActive() && !volumeTimer.isActive() && sentPitch==pitchFollows && std::abs(sentSpeed-playbackSpeed)<0.0001) {
+      startAfterSpeed=false;
+      command({"set","pause",resumePaused?"yes":"no"});
+      pause = resumePaused;
+      if (!resumePaused && pendingFadeIn) startTransitionFadeIn();
+      updatePlaybackClock();
+      if (!resumePaused) requestPositionSync(true);
+      dirty = true;
+    }
+    if (pendingSeek && seekClock.elapsed() > 5000) {
+      pendingSeek = false; timer.stop(); heldPosition = -1; err = "Seek timed out"; updatePlaybackClock(); requestPositionSync(true); dirty = true; posMoved = true;
+    }
   }
   if (dirty)
     emit changed();
   if (posMoved && (uiVisible || dirty))
     emitPositionSignals(dirty);
+  // emit ended or failed after draining so replacement loads never inherit stale queue events
+  if (mediaGeneration == startGen) {
+    if (emitFailed) emit failed(failedHadStarted);
+    else if (emitEnded) emit ended();
+  }
 }

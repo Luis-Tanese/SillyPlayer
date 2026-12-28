@@ -100,17 +100,39 @@ ColumnLayout {
                 checked: app.sync.discoveryEnabled
                 onToggled: app.sync.setDiscoveryEnabled(checked)
             }
+            AppCheck {
+                objectName: "syncShuffleBlacklistCheck"
+                visible: app.sync.enabled
+                text: Theme.t("sync.shuffleBlacklist")
+                help: Theme.t("sync.shuffleBlacklistHelp")
+                checked: app.sync.syncShuffleBlacklist
+                onToggled: app.sync.setSyncShuffleBlacklist(checked)
+            }
             property string usbStatus: ""
             property bool usbOk: true
+            property bool usbNeedsAdb: false
             function chosenAddress() {
                 const list = app.sync.addresses || [];
                 return list[address.currentIndex] || list[0] || "127.0.0.1";
+            }
+            function applyUsbResult(res) {
+                if (!res || !res.message) return;
+                syncMainCard.usbOk = !!res.ok;
+                syncMainCard.usbStatus = res.message;
+                syncMainCard.usbNeedsAdb = !!res.adbNotFound;
+                if (res.ok) {
+                    Qt.callLater(function() {
+                        const usbIdx = (app.sync.addresses || []).indexOf("127.0.0.1");
+                        if (usbIdx >= 0) address.currentIndex = usbIdx;
+                    });
+                }
             }
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 10
                 visible: app.sync.enabled
                 AppCombo { id: address; model: (app.sync.addresses || []).map(a => a === "127.0.0.1" ? "127.0.0.1 (USB)" : a); Layout.fillWidth: true }
+                FlatButton { glyph: "refresh-cw"; hint: Theme.t("common.refresh"); outlined: true; onClicked: app.sync.refreshAddresses() }
                 FlatButton { text: Theme.t("sync.pairPhone"); glyph: "plus"; primary: true; onClicked: app.sync.pair(syncMainCard.chosenAddress()) }
             }
             Flow {
@@ -126,15 +148,17 @@ ColumnLayout {
                         objectName: "enableUsbSyncBtn"
                         text: Theme.t("sync.enableUsb")
                         outlined: true
-                        onClicked: {
-                            const res = app.sync.enableUsbSync();
-                            if (res && res.message) {
-                                syncMainCard.usbOk = !!res.ok;
-                                syncMainCard.usbStatus = res.message;
-                            }
-                        }
+                        onClicked: syncMainCard.applyUsbResult(app.sync.enableUsbSync())
                     }
                     HelpButton { anchors.verticalCenter: parent.verticalCenter; explanation: Theme.t("sync.usbHelp") }
+                }
+                FlatButton {
+                    objectName: "locateAdbBtn"
+                    visible: syncMainCard.usbNeedsAdb
+                    text: Theme.t("sync.locateAdb")
+                    glyph: "folder-search"
+                    outlined: true
+                    onClicked: syncMainCard.applyUsbResult(app.sync.chooseAdb())
                 }
             }
             Label { visible: app.sync.enabled && syncMainCard.usbStatus.length > 0; text: syncMainCard.usbStatus; color: syncMainCard.usbOk ? Theme.accent : Theme.danger; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
