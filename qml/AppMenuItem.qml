@@ -5,7 +5,7 @@ import "MenuIcons.js" as MenuIcons
 
 MenuItem {
     id: control
-    implicitHeight: 37
+    implicitHeight: Math.max(37, Theme.controlHeight + 1)
     leftPadding: 12
     rightPadding: 12
     required property string labelKey
@@ -28,7 +28,7 @@ MenuItem {
             text: control.text
             textFormat: Text.PlainText
             color: !control.enabled ? Theme.muted : control.destructive ? Theme.danger : Theme.text
-            font.pixelSize: 13
+            font.pixelSize: Theme.fs(13)
             elide: Text.ElideRight
             Layout.fillWidth: true
             Layout.alignment: Qt.AlignVCenter

@@ -19,7 +19,7 @@ Item {
         anchors.margins: Theme.pageMargin(pane.width)
         spacing: 16
         ScrollView {
-            Layout.preferredWidth: pane.wide ? 212 : pane.width
+            Layout.preferredWidth: pane.wide ? Math.min(280, Math.round(212 * Math.max(1.0, Theme.fontScale))) : pane.width
             Layout.fillHeight: true
             visible: pane.wide || !pane.category
             contentWidth: availableWidth
@@ -47,7 +47,7 @@ Item {
                         contentItem: RowLayout {
                             spacing: 10
                             AppIcon { glyph: categoryButton.glyph; color: pane.category === modelData ? Theme.accent : Theme.muted; Layout.preferredWidth: 18; Layout.preferredHeight: 18 }
-                            Label { text: Theme.t(pane.categoryKeys[index]); color: pane.category === modelData ? Theme.accent : Theme.text; font.pixelSize: 13; font.weight: pane.category === modelData ? Font.Medium : Font.Normal; Layout.fillWidth: true; elide: Text.ElideRight }
+                            Label { text: Theme.t(pane.categoryKeys[index]); color: pane.category === modelData ? Theme.accent : Theme.text; font.pixelSize: Theme.fs(13); font.weight: pane.category === modelData ? Font.Medium : Font.Normal; Layout.fillWidth: true; elide: Text.ElideRight }
                         }
                         text: Theme.t(pane.categoryKeys[index])
                         glyph: MenuIcons.glyphs[pane.categoryKeys[index]] || ""
@@ -92,7 +92,7 @@ Item {
                     implicitHeight: sectionLoader.implicitHeight + 24
                     Loader {
                         id: sectionLoader
-                        width: Math.min(parent.width - 8, 720)
+                        width: Math.min(parent.width - 8, Math.round(720 * Math.max(1.0, Theme.fontScale)))
                         sourceComponent: [category0, category2, category3, category4, category5, category6, category7][pane.categories.indexOf(pane.category)] || null
                     }
                 }
@@ -177,7 +177,7 @@ Item {
                         FlatButton { glyph: "folder"; hint: Theme.t("settings.appearance.font.openFolder"); onClicked: app.fonts.openFontsFolder() }
                         FlatButton { glyph: "refresh-cw"; hint: Theme.t("settings.appearance.font.reload"); onClicked: app.fonts.reload() }
                     }
-                    Label { visible: appearanceCard.fontMessage.length > 0; text: appearanceCard.fontMessage; color: Theme.accent; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                    Label { visible: appearanceCard.fontMessage.length > 0; text: appearanceCard.fontMessage; color: Theme.accent; font.pixelSize: Theme.fs(12); wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     RowLayout {
                         Label { text: Theme.t("settings.appearance.language.label"); color: Theme.muted }
                         HelpButton { explanation: Theme.t("settings.appearance.language.customHint") }
@@ -237,7 +237,7 @@ Item {
                             onClicked: i18n.reload()
                         }
                     }
-                    Label { visible: appearanceCard.languageMessage.length > 0; text: appearanceCard.languageMessage; color: Theme.accent; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                    Label { visible: appearanceCard.languageMessage.length > 0; text: appearanceCard.languageMessage; color: Theme.accent; font.pixelSize: Theme.fs(12); wrapMode: Text.WordWrap; Layout.fillWidth: true }
                     AppCheck {
                         objectName: "cropArtworkToggle"
                         Layout.topMargin: 4
@@ -245,6 +245,23 @@ Item {
                         help: Theme.t("settings.appearance.cropArtwork.desc")
                         checked: app.settings.cropArtwork !== undefined ? !!app.settings.cropArtwork : true
                         onToggled: app.setSetting("cropArtwork", checked)
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        AppCheck {
+                            objectName: "followSystemFontSizeToggle"
+                            text: Theme.t("settings.appearance.followSystemFontSize")
+                            help: Theme.t("settings.appearance.followSystemFontSize.desc")
+                            checked: !!app.settings.followSystemFontSize
+                            onToggled: app.setSetting("followSystemFontSize", checked)
+                        }
+                        Label {
+                            visible: !!app.settings.followSystemFontSize
+                            text: Math.round(app.fonts.systemFontScale * 100) + "%"
+                            color: Theme.muted
+                            font.pixelSize: Theme.detailSize
+                        }
                     }
                 }
             }
@@ -276,7 +293,7 @@ Item {
                     Label {
                         text: Theme.t("settings.playback.audioTransitions")
                         color: Theme.text
-                        font.pixelSize: 15
+                        font.pixelSize: Theme.fs(15)
                         font.weight: Font.Medium
                     }
                     Flow {
@@ -444,7 +461,7 @@ Item {
                     anchors.fill: parent
                     anchors.margins: Theme.cardPadding
                     spacing: 8
-                    Label { text: Theme.t("settings.lyrics.title"); color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
+                    Label { text: Theme.t("settings.lyrics.title"); color: Theme.text; font.pixelSize: Theme.fs(15); font.weight: Font.Medium }
                     AppCheck {
                         objectName: "autoFetchLyrics"
                         text: Theme.t("settings.lyrics.autoFetch")
@@ -458,7 +475,7 @@ Item {
                         text: Theme.t("settings.lyrics.privacy")
                         wrapMode: Text.Wrap
                         color: Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                     }
                     AppCheck {
                         objectName: "saveLyricsSidecar"
@@ -494,7 +511,7 @@ Item {
                         Label {
                             text: Theme.t("settings.discord.title")
                             color: Theme.text
-                            font.pixelSize: 15
+                            font.pixelSize: Theme.fs(15)
                             font.weight: Font.Medium
                             Layout.fillWidth: true
                         }
@@ -502,7 +519,7 @@ Item {
                             visible: !!app.settings.discordRpcEnabled
                             text: app.discord.status
                             color: app.discord.connected ? Theme.accent : Theme.muted
-                            font.pixelSize: 12
+                            font.pixelSize: Theme.fs(12)
                         }
                     }
                     AppCheck {
@@ -537,7 +554,7 @@ Item {
                         visible: !!app.settings.discordRpcEnabled
                         text: Theme.t("settings.discord.desc")
                         color: Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
                     }
@@ -550,8 +567,8 @@ Item {
                     id: scrobbleCard; anchors.fill: parent; anchors.margins: Theme.cardPadding; spacing: 8
                     RowLayout {
                         Layout.fillWidth: true; spacing: 10
-                        Label { text: Theme.t("settings.scrobble.title"); color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium; Layout.fillWidth: true }
-                        Label { visible: app.scrobbler.queuedCount > 0; text: Theme.t("settings.scrobble.queued", {count: app.scrobbler.queuedCount}); color: Theme.muted; font.pixelSize: 12 }
+                        Label { text: Theme.t("settings.scrobble.title"); color: Theme.text; font.pixelSize: Theme.fs(15); font.weight: Font.Medium; Layout.fillWidth: true }
+                        Label { visible: app.scrobbler.queuedCount > 0; text: Theme.t("settings.scrobble.queued", {count: app.scrobbler.queuedCount}); color: Theme.muted; font.pixelSize: Theme.fs(12) }
                     }
                     AppCheck {
                         objectName: "privateModeToggle"
@@ -560,41 +577,89 @@ Item {
                         checked: !!app.settings.privateMode
                         onToggled: app.setSetting("privateMode", checked)
                     }
+                    function syncScrobbleFields() {
+                        if (!lbTokenField.activeFocus) lbTokenField.text = app.settings.listenBrainzToken || "";
+                        if (!lbUrlField.activeFocus) lbUrlField.text = app.settings.listenBrainzUrl || "https://api.listenbrainz.org";
+                        if (!lfmKeyField.activeFocus) lfmKeyField.text = app.settings.lastFmApiKey || "";
+                        if (!lfmSecretField.activeFocus) lfmSecretField.text = app.settings.lastFmApiSecret || "";
+                    }
+                    Component.onCompleted: syncScrobbleFields()
+                    Connections {
+                        target: app
+                        function onSettingsChanged() { scrobbleCard.syncScrobbleFields(); }
+                    }
+                    Connections {
+                        target: app.scrobbler
+                        function onCredentialsChanged() {
+                            if (app.settings.lastFmSessionKey) lfmPassField.text = "";
+                        }
+                    }
                     AppCheck { objectName: "listenBrainzToggle"; text: Theme.t("settings.scrobble.listenBrainz"); help: Theme.t("settings.scrobble.listenBrainzHelp"); checked: !!app.settings.listenBrainzEnabled; onToggled: app.setSetting("listenBrainzEnabled", checked) }
                     RowLayout {
                         Layout.fillWidth: true; spacing: 8; visible: !!app.settings.listenBrainzEnabled
-                        AppField { id: lbTokenField; objectName: "listenBrainzTokenField"; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: Theme.t("settings.scrobble.listenBrainzToken"); text: app.settings.listenBrainzToken || ""; onEditingFinished: app.setSetting("listenBrainzToken", text.trim()) }
-                        FlatButton { text: Theme.t("settings.scrobble.verify"); outlined: true; enabled: !app.scrobbler.busy && lbTokenField.text.trim().length > 0; onClicked: { app.setSettings({"listenBrainzToken": lbTokenField.text.trim(), "listenBrainzUrl": lbUrlField.text.trim() || "https://api.listenbrainz.org"}); app.scrobbler.testListenBrainz(); } }
+                        AppField { id: lbTokenField; objectName: "listenBrainzTokenField"; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: Theme.t("settings.scrobble.listenBrainzToken"); onEditingFinished: app.setSetting("listenBrainzToken", text.trim()) }
+                        FlatButton {
+                            objectName: "listenBrainzVerifyButton"
+                            text: Theme.t("settings.scrobble.verify")
+                            outlined: true
+                            enabled: !app.scrobbler.lbBusy
+                            onClicked: {
+                                app.setSettings({"listenBrainzToken": lbTokenField.text.trim(), "listenBrainzUrl": lbUrlField.text.trim() || "https://api.listenbrainz.org"});
+                                app.scrobbler.testListenBrainz();
+                            }
+                        }
                     }
-                    AppField { id: lbUrlField; Layout.fillWidth: true; visible: !!app.settings.listenBrainzEnabled; placeholderText: "https://api.listenbrainz.org"; text: app.settings.listenBrainzUrl || "https://api.listenbrainz.org"; onEditingFinished: app.setSetting("listenBrainzUrl", text.trim() || "https://api.listenbrainz.org") }
+                    AppField { id: lbUrlField; objectName: "listenBrainzUrlField"; Layout.fillWidth: true; visible: !!app.settings.listenBrainzEnabled; placeholderText: "https://api.listenbrainz.org"; onEditingFinished: app.setSetting("listenBrainzUrl", text.trim() || "https://api.listenbrainz.org") }
+                    Label {
+                        objectName: "listenBrainzStatusLabel"
+                        visible: !!app.settings.listenBrainzEnabled && !!app.scrobbler.lbStatus
+                        text: app.scrobbler.lbStatus
+                        color: app.scrobbler.lbError ? Theme.danger : app.scrobbler.lbBusy ? Theme.muted : Theme.accent
+                        font.pixelSize: Theme.detailSize
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                    }
                     AppCheck { objectName: "lastFmToggle"; text: Theme.t("settings.scrobble.lastFm"); help: Theme.t("settings.scrobble.lastFm.desc"); checked: !!app.settings.lastFmEnabled; onToggled: app.setSetting("lastFmEnabled", checked) }
                     ColumnLayout {
                         Layout.fillWidth: true; spacing: 8; visible: !!app.settings.lastFmEnabled
                         RowLayout {
                             Layout.fillWidth: true; spacing: 8
-                            AppField { id: lfmKeyField; Layout.fillWidth: true; placeholderText: Theme.t("settings.scrobble.lastFmApiKey"); text: app.settings.lastFmApiKey || ""; onEditingFinished: app.setSetting("lastFmApiKey", text.trim()) }
-                            AppField { id: lfmSecretField; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: Theme.t("settings.scrobble.lastFmApiSecret"); text: app.settings.lastFmApiSecret || ""; onEditingFinished: app.setSetting("lastFmApiSecret", text.trim()) }
+                            AppField { id: lfmKeyField; objectName: "lastFmApiKeyField"; Layout.fillWidth: true; placeholderText: Theme.t("settings.scrobble.lastFmApiKey"); onEditingFinished: app.setSetting("lastFmApiKey", text.trim()) }
+                            AppField { id: lfmSecretField; objectName: "lastFmApiSecretField"; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: Theme.t("settings.scrobble.lastFmApiSecret"); onEditingFinished: app.setSetting("lastFmApiSecret", text.trim()) }
                         }
                         RowLayout {
                             Layout.fillWidth: true; spacing: 8; visible: !(app.settings.lastFmSessionKey || "")
-                            AppField { id: lfmUserField; Layout.fillWidth: true; placeholderText: Theme.t("settings.scrobble.lastFmUser") }
-                            AppField { id: lfmPassField; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: Theme.t("settings.scrobble.lastFmPass") }
+                            AppField { id: lfmUserField; objectName: "lastFmUserField"; Layout.fillWidth: true; placeholderText: Theme.t("settings.scrobble.lastFmUser") }
+                            AppField { id: lfmPassField; objectName: "lastFmPassField"; Layout.fillWidth: true; echoMode: TextInput.Password; placeholderText: Theme.t("settings.scrobble.lastFmPass") }
                             FlatButton {
+                                objectName: "lastFmConnectButton"
                                 text: Theme.t("settings.scrobble.connect"); primary: true
-                                enabled: !app.scrobbler.busy && lfmKeyField.text.trim().length > 0 && lfmSecretField.text.trim().length > 0 && lfmUserField.text.trim().length > 0 && lfmPassField.text.length > 0
-                                onClicked: { app.setSettings({"lastFmApiKey": lfmKeyField.text.trim(), "lastFmApiSecret": lfmSecretField.text.trim()}); app.scrobbler.authenticateLastFm(lfmUserField.text.trim(), lfmPassField.text); lfmPassField.text = ""; }
+                                enabled: !app.scrobbler.lfmBusy
+                                onClicked: {
+                                    app.setSettings({"lastFmApiKey": lfmKeyField.text.trim(), "lastFmApiSecret": lfmSecretField.text.trim()});
+                                    app.scrobbler.authenticateLastFm(lfmUserField.text.trim(), lfmPassField.text);
+                                }
                             }
                         }
                         RowLayout {
                             Layout.fillWidth: true; spacing: 8; visible: !!(app.settings.lastFmSessionKey || "")
-                            Label { text: Theme.t("settings.scrobble.lastFmConnected", {user: app.settings.lastFmUsername || "Last.fm"}); color: Theme.accent; font.pixelSize: 12; Layout.fillWidth: true }
+                            Label { text: Theme.t("settings.scrobble.lastFmConnected", {user: app.settings.lastFmUsername || "Last.fm"}); color: Theme.accent; font.pixelSize: Theme.detailSize; Layout.fillWidth: true }
                             FlatButton { text: Theme.t("settings.scrobble.disconnect"); outlined: true; danger: true; onClicked: app.scrobbler.disconnectLastFm() }
+                        }
+                        Label {
+                            objectName: "lastFmStatusLabel"
+                            visible: !!app.scrobbler.lfmStatus
+                            text: app.scrobbler.lfmStatus
+                            color: app.scrobbler.lfmError ? Theme.danger : app.scrobbler.lfmBusy ? Theme.muted : Theme.accent
+                            font.pixelSize: Theme.detailSize
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
                         }
                     }
                     RowLayout {
-                        Layout.fillWidth: true; spacing: 8; visible: !!app.scrobbler.status || app.scrobbler.queuedCount > 0
-                        Label { text: app.scrobbler.status; color: Theme.accent; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                        FlatButton { visible: app.scrobbler.queuedCount > 0; text: Theme.t("settings.scrobble.flush"); outlined: true; onClicked: app.scrobbler.flushQueue() }
+                        Layout.fillWidth: true; spacing: 8; visible: app.scrobbler.queuedCount > 0
+                        Label { text: Theme.t("settings.scrobble.queued", {count: app.scrobbler.queuedCount}); color: Theme.muted; font.pixelSize: Theme.detailSize; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                        FlatButton { text: Theme.t("settings.scrobble.flush"); outlined: true; onClicked: app.scrobbler.flushQueue() }
                     }
                 }
             }
@@ -639,7 +704,7 @@ Item {
                     Label {
                         text: Theme.t("settings.library.folders")
                         color: Theme.text
-                        font.pixelSize: 15
+                        font.pixelSize: Theme.fs(15)
                         font.weight: Font.Medium
                     }
                     RowLayout {
@@ -651,7 +716,7 @@ Item {
                             objectName: "libraryIndexStatus"
                             text: library.status
                             color: Theme.muted
-                            font.pixelSize: 12
+                            font.pixelSize: Theme.fs(12)
                             wrapMode: Text.WordWrap
                             Layout.fillWidth: true
                         }
@@ -702,7 +767,7 @@ Item {
                         visible: library.folders.length === 0
                         text: Theme.t("settings.library.foldersEmpty")
                         color: Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                     }
                     Flow {
                         Layout.fillWidth: true
@@ -746,7 +811,7 @@ Item {
                     anchors.margins: Theme.cardPadding
                     spacing: 8
                     RowLayout {
-                        Label { text: Theme.t("settings.library.downloadFolder"); color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
+                        Label { text: Theme.t("settings.library.downloadFolder"); color: Theme.text; font.pixelSize: Theme.fs(15); font.weight: Font.Medium }
                         HelpButton {
                             explanation: Theme.t("settings.library.downloadFolderDesc") + "\n" + (app.recovery.lastSaved > 0
                                 ? Theme.t("settings.library.dbLastSaved", {date: Qt.formatDateTime(new Date(app.recovery.lastSaved), Qt.DefaultLocaleShortDate)})
@@ -758,13 +823,13 @@ Item {
                         color: Theme.muted
                         Layout.fillWidth: true
                         elide: Text.ElideMiddle
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                     }
                     Label {
                         visible: !!app.recovery.status
                         text: app.recovery.status
                         color: Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
@@ -801,7 +866,7 @@ Item {
                         visible: !!storageSection.clearStatus
                         text: storageSection.clearStatus
                         color: Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
@@ -879,7 +944,7 @@ Item {
                         visible: !!storageSection.repairStatus
                         text: storageSection.repairStatus
                         color: Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
@@ -887,7 +952,8 @@ Item {
             }
             AppDialog {
                 id: clearFolderDialog
-                anchors.centerIn: Overlay.overlay
+                parent: Overlay.overlay
+                anchors.centerIn: parent
                 width: Math.min(pane.width - 40, 460)
                 title: Theme.t("settings.library.clearFolderTitle")
                 standardButtons: Dialog.Cancel
@@ -1035,18 +1101,18 @@ Item {
                             Label {
                                 text: "SillyPlayer"
                                 color: Theme.text
-                                font.pixelSize: 18
+                                font.pixelSize: Theme.fs(18)
                                 font.weight: Font.DemiBold
                             }
                             Label {
                                 text: "Silly Cat Productions"
                                 color: Theme.text
-                                font.pixelSize: 13
+                                font.pixelSize: Theme.fs(13)
                             }
                             Label {
                                 text: Theme.t("settings.about.version", {version: Qt.application.version})
                                 color: Theme.muted
-                                font.pixelSize: 12
+                                font.pixelSize: Theme.fs(12)
                             }
                         }
                     }
@@ -1054,7 +1120,7 @@ Item {
                         visible: aboutSection.devHint.length > 0
                         text: aboutSection.devHint
                         color: Theme.accent
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
@@ -1089,7 +1155,7 @@ Item {
                         Layout.fillWidth: true
                         text: Theme.t("settings.about.logInfo")
                         color: Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                         wrapMode: Text.WordWrap
                     }
                     FlatButton {
@@ -1123,7 +1189,7 @@ Item {
                     Label {
                         text: Theme.t("update.title")
                         color: Theme.text
-                        font.pixelSize: 15
+                        font.pixelSize: Theme.fs(15)
                         font.weight: Font.Medium
                     }
                     AppCheck {
@@ -1154,7 +1220,7 @@ Item {
                         visible: !!(app.updateInfo.status)
                         text: app.updateInfo.status || ""
                         color: app.updateInfo.available ? Theme.accent : Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
@@ -1179,7 +1245,7 @@ Item {
                         Label {
                             text: Theme.t("settings.about.devTools")
                             color: Theme.text
-                            font.pixelSize: 15
+                            font.pixelSize: Theme.fs(15)
                             font.weight: Font.Medium
                             Layout.fillWidth: true
                         }
@@ -1199,13 +1265,13 @@ Item {
                             anchors.fill: parent
                             anchors.margins: 10
                             spacing: 4
-                            Label { text: Theme.t("settings.about.devDiagnostics"); color: Theme.text; font.pixelSize: 12; font.weight: Font.Medium }
-                            Label { text: (aboutSection.diag.os || "") + " · Qt " + (aboutSection.diag.qt || "") + " · " + (aboutSection.diag.graphics || ""); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                            Label { text: "RAM: " + (aboutSection.diag.memory || "-"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                            Label { text: "Library: " + (aboutSection.diag.library || "-"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                            Label { text: "Audio: " + (aboutSection.diag.audio || "-"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                            Label { text: "Sync: " + (aboutSection.diag.sync || "-"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                            Label { visible: !!(aboutSection.diag.scanDetail); text: aboutSection.diag.scanDetail || ""; color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Label { text: Theme.t("settings.about.devDiagnostics"); color: Theme.text; font.pixelSize: Theme.fs(12); font.weight: Font.Medium }
+                            Label { text: (aboutSection.diag.os || "") + " · Qt " + (aboutSection.diag.qt || "") + " · " + (aboutSection.diag.graphics || ""); color: Theme.muted; font.pixelSize: Theme.fs(11); wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Label { text: "RAM: " + (aboutSection.diag.memory || "-"); color: Theme.muted; font.pixelSize: Theme.fs(11); wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Label { text: "Library: " + (aboutSection.diag.library || "-"); color: Theme.muted; font.pixelSize: Theme.fs(11); wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Label { text: "Audio: " + (aboutSection.diag.audio || "-"); color: Theme.muted; font.pixelSize: Theme.fs(11); wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Label { text: "Sync: " + (aboutSection.diag.sync || "-"); color: Theme.muted; font.pixelSize: Theme.fs(11); wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Label { visible: !!(aboutSection.diag.scanDetail); text: aboutSection.diag.scanDetail || ""; color: Theme.muted; font.pixelSize: Theme.fs(11); wrapMode: Text.WordWrap; Layout.fillWidth: true }
                         }
                     }
                     Flow {
@@ -1246,7 +1312,7 @@ Item {
                     Label {
                         text: Theme.t("settings.about.resetDesktopDesc")
                         color: Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
@@ -1267,7 +1333,7 @@ Item {
                         visible: !!aboutSection.resetStatus
                         text: aboutSection.resetStatus
                         color: Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }
@@ -1276,7 +1342,8 @@ Item {
             AppDialog {
                 id: resetLibraryDialog
                 objectName: "resetDesktopLibraryDialog"
-                anchors.centerIn: Overlay.overlay
+                parent: Overlay.overlay
+                anchors.centerIn: parent
                 width: Math.min(pane.width - 40, 460)
                 title: Theme.t("settings.about.resetDesktopTitle")
                 standardButtons: Dialog.Cancel
@@ -1287,7 +1354,7 @@ Item {
                     Label {
                         text: Theme.t("settings.about.resetDesktopConfirmDesc")
                         color: Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                     }

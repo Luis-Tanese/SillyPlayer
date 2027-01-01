@@ -427,7 +427,9 @@ cleanup_legacy_user_install() {
     cleanup_user_home "$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f6 || true)"
   fi
   for user_home in /home/*; do
-    [ -d "$user_home" ] && cleanup_user_home "$user_home"
+    if [ -d "$user_home" ]; then
+      cleanup_user_home "$user_home"
+    fi
   done
 }
 '''.strip() + "\n" + refresh_snippet

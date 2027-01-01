@@ -78,10 +78,13 @@ class Graph(val context: Context) {
     val engine = MutableStateFlow<PlaybackEngine?>(null)
 
     init {
+        errorLog.installCrashHandler(context)
+        errorLog.breadcrumb("startup", "Android API ${android.os.Build.VERSION.SDK_INT} v${BuildConfig.VERSION_NAME}")
         library.observeRecovery()
         // keep cold-start disk I/O and one-time legacy WorkManager cleanup off the main thread
         scope.launch {
             errorLog.clean()
+            errorLog.recordHistoricalExitIfNeeded(context)
             runCatching { LogCleanupWorker.schedule(context) }.onFailure { errorLog.record("log schedule", it) }
             val savedError =
                 runCatching { File(context.filesDir, "last-playback-error.txt").readText().take(16000) }
@@ -102,8 +105,22 @@ class Graph(val context: Context) {
     }
 
     fun trimMemory() {
+        errorLog.breadcrumb("memory", "trimMemory")
         runCatching { coil3.SingletonImageLoader.get(context).memoryCache?.clear() }
         System.gc()
+    }
+
+    suspend fun exportDiagnosticsLines(): List<String> {
+        val d = diagnosticsSnapshot()
+        return listOf(
+            "Version: ${d["version"].orEmpty()}",
+            "OS: ${d["os"].orEmpty()} | ABI ${android.os.Build.SUPPORTED_ABIS.firstOrNull().orEmpty()}",
+            "Memory: ${d["memory"].orEmpty()}",
+            "Library: ${d["library"].orEmpty()}",
+            "Last Scan: ${d["scanDetail"].orEmpty().ifBlank { "none" }}",
+            "Audio: ${d["audio"].orEmpty()}",
+            "Sync: ${d["sync"].orEmpty()}",
+        )
     }
 
     suspend fun diagnosticsSnapshot(): Map<String, String> = withContext(Dispatchers.IO) {

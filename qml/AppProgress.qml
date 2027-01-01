@@ -89,14 +89,14 @@ ColumnLayout {
         Label {
             text: control.etaText
             color: Theme.muted
-            font.pixelSize: 11
+            font.pixelSize: Theme.fs(11)
             elide: Text.ElideRight
             Layout.fillWidth: true
         }
         Label {
             text: control.percent + "%"
             color: Theme.accent
-            font.pixelSize: 11
+            font.pixelSize: Theme.fs(11)
             font.weight: Font.Medium
         }
     }

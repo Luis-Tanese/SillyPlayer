@@ -63,7 +63,7 @@ Item {
                         : Theme.t("browse.format.mp3Desc");
                     return streamQuality ? (Theme.t("browse.format.source", {quality: streamQuality}) + "\n" + base) : base;
                 }
-                color: Theme.muted; font.pixelSize: 12; wrapMode: Text.Wrap; Layout.fillWidth: true
+                color: Theme.muted; font.pixelSize: Theme.fs(12); wrapMode: Text.Wrap; Layout.fillWidth: true
             }
             RowLayout {
                 Layout.fillWidth: true
@@ -84,7 +84,7 @@ Item {
             }
         }
         footer: Item {
-            implicitHeight: 64
+            implicitHeight: Theme.controlHeight + 28
             RowLayout {
                 anchors.right: parent.right
                 anchors.rightMargin: 24

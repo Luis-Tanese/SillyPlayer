@@ -132,24 +132,26 @@ internal class AdaptiveTransferGate(private val pacer: SyncTransferPacer) {
             else CompletableDeferred<Unit>().also { waiters.addLast(it) }
         }
         if (waiter != null) try { waiter.await() } catch (e: Throwable) {
-            val handedOff = mutex.withLock { !waiters.remove(waiter) && waiter.isCompleted && !waiter.isCancelled }
-            if (handedOff) release()
+            withContext(NonCancellable) {
+                val handedOff = mutex.withLock {
+                    !waiters.remove(waiter) && waiter.isCompleted && !waiter.isCancelled
+                }
+                if (handedOff) release()
+            }
             throw e
         }
-        return try { block() } finally { release() }
+        return try { block() } finally { withContext(NonCancellable) { release() } }
     }
 
     private suspend fun release() {
-        val wake = mutex.withLock {
+        mutex.withLock {
             active = (active - 1).coerceAtLeast(0)
-            buildList {
-                while (active < pacer.targetConcurrency() && waiters.isNotEmpty()) {
-                    val next = waiters.removeFirst()
-                    if (!next.isCancelled) { active++; add(next) }
-                }
+            while (active < pacer.targetConcurrency() && waiters.isNotEmpty()) {
+                val next = waiters.removeFirst()
+                // complete inside mutex and only count active when handoff actually succeeds
+                if (next.complete(Unit)) active++
             }
         }
-        wake.forEach { it.complete(Unit) }
     }
 }
 

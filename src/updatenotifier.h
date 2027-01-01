@@ -16,6 +16,7 @@
 #endif
 #ifdef Q_OS_WIN
 #include <QProcess>
+#include <QTimer>
 #include <windows.h>
 #endif
 
@@ -39,7 +40,10 @@ public:
   }
 
   static bool isAllowedReleaseUrl(const QString &url) {
-    return url.startsWith(QLatin1String("https://github.com/"));
+    const QUrl u(url.trimmed());
+    return u.isValid() && u.scheme() == QLatin1String("https") &&
+           u.host().compare(QLatin1String("github.com"), Qt::CaseInsensitive) == 0 &&
+           u.userInfo().isEmpty() && u.path().startsWith(QLatin1String("/Luis-Tanese/SillyPlayer/"));
   }
 
   static QString escapeXml(const QString &text) {
@@ -154,6 +158,13 @@ public:
               if (code != 0 || status != QProcess::NormalExit) fallback();
               proc->deleteLater();
             });
+    auto *timeout = new QTimer(proc);
+    timeout->setSingleShot(true);
+    connect(timeout, &QTimer::timeout, proc, [proc, fallback] {
+      if (proc->state() != QProcess::NotRunning) proc->kill();
+      fallback();
+    });
+    timeout->start(12000);
     proc->start(QStringLiteral("powershell.exe"),
                 {QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"),
                  QStringLiteral("-WindowStyle"), QStringLiteral("Hidden"),

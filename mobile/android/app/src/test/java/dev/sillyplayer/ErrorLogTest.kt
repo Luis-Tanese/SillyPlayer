@@ -46,4 +46,30 @@ class ErrorLogTest {
         log.clean(now + 8 * 86_400_000L)
         assertFalse(file.exists())
     }
+
+    @Test
+    fun capturesCrashReportBreadcrumbsAndSanitizesMessages() {
+        val file = File(folder.root, "errors.log")
+        val log = ErrorLog(file, "test")
+        log.breadcrumb("nav", "page=Settings content://com.android.externalstorage/secret.mp3")
+        log.recordMessage("session", "previous process ended: native crash https://private.lan/?token=secret123", now)
+        val boom = IllegalStateException("https://private.lan/?token=secret123", NullPointerException("topsecret"))
+        log.recordUncaughtCrash("main", true, boom, "Android 14 (API 34)", now + 1000)
+
+        val output = log.export(35, now + 2000, diagnostics = listOf("Memory: 24.0 MiB JVM")).decodeToString()
+        assertTrue(output.length <= 65536)
+        assertTrue(output.contains("--- Runtime Diagnostics ---"))
+        assertTrue(output.contains("Memory: 24.0 MiB JVM"))
+        assertTrue(output.contains("--- Last Crash Report ---"))
+        assertTrue(output.contains("fault=java.lang.NullPointerException"))
+        assertTrue(output.contains("--- Recent Activity ---"))
+        assertTrue(output.contains("nav: page=Settings <path>"))
+        assertTrue(output.contains("crash | NullPointerException"))
+        assertTrue(output.contains("previous process ended: native crash"))
+        assertFalse(output.contains("secret123") || output.contains("topsecret") || output.contains("private.lan"))
+
+        log.clean(now + 8 * 86_400_000L)
+        assertFalse(file.exists())
+        assertFalse(File(folder.root, "crash-last.log").exists())
+    }
 }

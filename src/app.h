@@ -186,11 +186,17 @@ public:
   Q_INVOKABLE QVariantMap diagnostics() const;
   Q_INVOKABLE QString exportErrorLog();
   Q_INVOKABLE bool copyDiagnostics() const;
+  Q_INVOKABLE void recordBreadcrumb(const QString &tag, const QString &detail);
   Q_INVOKABLE void openDataFolder() const;
   Q_INVOKABLE void openCacheFolder() const;
   void setUiVisible(bool visible);
   void setReleasePlayingOnTagWrite(bool enabled) { releasePlayingOnTagWrite = enabled; }
   void setTrimHook(std::function<void(bool)> hook) { trimHook = std::move(hook); }
+  void setWindowDiagnosticsProvider(std::function<QStringList()> provider) {
+    windowDiagnosticsProvider = std::move(provider);
+  }
+  ErrorLog *errorLogger() { return &errorLog; }
+  QStringList runtimeDiagnosticsLines() const;
   void save();
   void shutdown();
 signals:
@@ -207,10 +213,13 @@ signals:
   void toggleWindowRequested();
 
 private:
+  void relayError(const QString &component, const QString &message);
   ErrorLog errorLog;
+  bool suppressingAppErrorLog = false;
   Store *s;
   QString cache;
   std::function<void(bool)> trimHook;
+  std::function<QStringList()> windowDiagnosticsProvider;
   QVariantMap m_updateInfo{{"checking", false}, {"available", false}, {"version", ""}, {"url", ""}, {"status", ""}};
   QVariantList entries;
   QStringList normalQueueOrder;

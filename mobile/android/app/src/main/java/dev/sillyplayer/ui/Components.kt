@@ -427,12 +427,12 @@ fun ToolPillButton(
         shape = shape,
         color = bg,
         border = BorderStroke(1.dp, border),
-        modifier = Modifier.height(34.dp),
+        modifier = Modifier.heightIn(min = 34.dp),
     ) {
         Row(
             Modifier
                 .clickable(enabled = enabled, onClick = onClick)
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -445,6 +445,7 @@ fun ToolPillButton(
                 fontWeight = FontWeight.Medium,
                 color = contentColor,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

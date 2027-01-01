@@ -1,5 +1,6 @@
 #include "app.h"
 #include "artistsplit.h"
+#include "crashhandler.h"
 #include "memorytrim.h"
 #include "foldertree.h"
 #include "m3u.h"
@@ -63,11 +64,16 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   connect(cleanup, &QTimer::timeout, this, [this] { errorLog.clean(); });
   cleanup->start(24 * 60 * 60 * 1000);
   errorLog.clean();
-  connect(this, &App::error, this, [this](const QString &message) { errorLog.record("app", message); });
+  connect(this, &App::error, this, [this](const QString &message) {
+    if (!suppressingAppErrorLog) errorLog.record("app", message);
+  });
   connect(&online, &Online::diagnosticError, this, [this](const QString &component, const QString &message) {
     errorLog.record(component, message);
   });
   auto watchPlayer = [this](Player *player, const QString &component) {
+    connect(player, &Player::diagnosticError, this, [this, component](const QString &detail) {
+      errorLog.record(component, detail);
+    });
     auto check = [this, player, component, previous = QString()]() mutable {
       const auto message = player->error();
       if (message == previous) return;
@@ -75,16 +81,28 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
       if (message.isEmpty()) return;
       const auto path = player->mediaPath();
       const bool missing = player == &music && !path.isEmpty() && !QFileInfo::exists(path);
-      errorLog.record(component, missing ? "file not found" : message);
+      if (missing) {
+        const QString ext = QFileInfo(path).suffix().toLower();
+        errorLog.record(component, ext.isEmpty() ? QStringLiteral("file not found")
+                                                 : (QStringLiteral("file not found (.") + ext.left(10) + ")"));
+      } else {
+        errorLog.record(component, message);
+      }
     };
     check();
     connect(player, &Player::changed, this, check);
     connect(player, &Player::failed, this, check);
   };
-  watchPlayer(&music, "local playback");
-  watchPlayer(&youtube, "stream playback");
+  watchPlayer(&music, "player.music");
+  watchPlayer(&youtube, "player.stream");
   connect(&backup, &Backup::changed, this, [this] {
     if (backup.state() == "Failed") errorLog.record("backup", backup.message());
+  });
+  connect(&recovery, &DesktopRecovery::changed, this, [this] {
+    const QString st = recovery.status();
+    if (st.contains("failed", Qt::CaseInsensitive) || st.contains("cannot", Qt::CaseInsensitive) ||
+        st.contains("could not", Qt::CaseInsensitive))
+      errorLog.record("recovery", st);
   });
   // restore and sync can reuse prepared SQL statements outside Store::exec
   // their structural notifications must also invalidate cached snapshots otherwise it gets messed up
@@ -147,6 +165,7 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     listening.reload();
     const auto opts=settings();
     i18n.setLanguage(opts["language"].toString());
+    fonts.setFollowSystemFontSize(opts["followSystemFontSize"].toBool());
     hotkeys.configure(opts["globalHotkeysEnabled"].toBool(),opts["globalHotkeys"].toMap());
     music.setEq(opts["eqEnabled"].toBool(),opts["eqGains"].toList());
     music.setPauseFade(opts["pauseFadeEnabled"].toBool(),opts["pauseFadeMs"].toInt());
@@ -158,7 +177,7 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     emit collectionsChanged();
     emit settingsChanged();
   });
-  connect(&sync,&SyncManager::error,this,&App::error);
+  connect(&sync, &SyncManager::error, this, [this](const QString &msg) { relayError("sync", msg); });
   connect(&sync,&SyncManager::applied,this,[this]{
     listening.reload();
     // library.changed already cascades collectionsChanged, currentChanged, queueChanged, and recentChanged
@@ -169,7 +188,9 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   libraryTools.setCurrentTrack([this] {return current()["id"].toString();});
   connect(&libraryTools,&LibraryTools::beforeMerge,&listening,&Listening::flush);
   connect(&libraryTools,&LibraryTools::remapped,this,[this](const QVariantMap &ids) {
-    for(auto &v:entries) {auto item=v.toMap(); const auto id=item["trackId"].toString();if(ids.contains(id)) {item["trackId"]=ids[id];v=item;}}
+    bool queueRemapped = false;
+    for(auto &v:entries) {auto item=v.toMap(); const auto id=item["trackId"].toString();if(ids.contains(id)) {item["trackId"]=ids[id];v=item;queueRemapped=true;}}
+    if (queueRemapped) markQueueDirty();
     const auto excluded = s->setting("excludedShuffleTracks", QStringList{}).toStringList();
     QStringList remappedExcluded;
     QSet<QString> seenExcluded;
@@ -195,7 +216,7 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     music.pauseWithFade(); youtube.pauseWithFade();
   });
   connect(&listening,&Listening::rankingsChanged,this,&App::recentChanged);
-  connect(&listening,&Listening::error,this,&App::error);
+  connect(&listening, &Listening::error, this, [this](const QString &msg) { relayError("listening", msg); });
   connect(&music, &Player::wantsPlay, &youtube, &Player::pausePlayback);
   connect(&music, &Player::wantsPlay, &online, &Online::cancelResolution);
   connect(&youtube, &Player::wantsPlay, &music, &Player::pausePlayback);
@@ -225,8 +246,8 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   connect(&library, &Library::statusChanged, this, [this] {
     if (!library.scanning() && !library.trashing()) trimMemory(false);
   });
-  connect(&library, &Library::error, this, &App::error);
-  connect(&online, &Online::error, this, &App::error);
+  connect(&library, &Library::error, this, [this](const QString &msg) { relayError("library", msg); });
+  connect(&online, &Online::error, this, [this](const QString &msg) { relayError("online", msg); });
   connect(&library, &Library::changed, this, [this] {
     currentSerial=queueSerial=settingsSerial=quint64(-1);
     if (batchTrashing) return;
@@ -238,8 +259,19 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   connect(&library, &Library::trashFinished, this, [this](const QVariantMap &result) {
     const auto suspended = std::exchange(batchTrashSuspended, {});
     const auto successful = result.value("successful").toStringList();
+    const QString suspendedPath = normalizedLocalPath(suspended.value("path").toString());
+    bool removedPath = false;
+    if (suspended.value("active").toBool() && !suspendedPath.isEmpty()) {
+      for (const auto &tid : successful) {
+        if (normalizedLocalPath(library.track(tid).value("path").toString()) == suspendedPath) {
+          removedPath = true;
+          break;
+        }
+      }
+    }
     const bool removedCurrent =
-        suspended.value("active").toBool() && successful.contains(suspended.value("trackId").toString());
+        suspended.value("active").toBool() &&
+        (successful.contains(suspended.value("trackId").toString()) || removedPath);
     if (removedCurrent) releaseSuspension(suspended, false);
     removeTrashedFromQueue(successful, removedCurrent ? suspended.value("paused").toBool() : music.requestedPause());
     batchTrashing=false;
@@ -267,14 +299,6 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
       m_source = {{"kind",item["kind"]},{"id",item["id"]},{"name",item["name"]}};
     }
   }
-  if (index >= 0 && index < entries.size()) {
-    auto t = current();
-    if (QFileInfo(t["path"].toString()).isFile()) {
-      listening.begin(t["id"].toString(),true);
-      music.load(t["path"].toString(), {}, {},
-                 s->setting("position", 0).toDouble(), true);
-    }
-  }
   auto opts = settings();
   const QString dbFile = s->db().databaseName();
   if (!dbFile.isEmpty() && dbFile != ":memory:")
@@ -299,6 +323,7 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
       if (!id.isEmpty()) like(id);
     } else if (action == "toggleWindow") emit toggleWindowRequested();
   });
+  // apply audio device, volume, speed, EQ, DSP, and ReplayGain before loading the saved track into libmpv
   music.setVolume(opts["volume"].toDouble());
   music.setTrackVolume(current().value("volumePercent",100.0).toDouble());
   youtube.setVolume(opts["youtubeVolume"].toDouble());
@@ -320,6 +345,14 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
   music.setPauseFade(opts["pauseFadeEnabled"].toBool(), opts["pauseFadeMs"].toInt());
   music.setCrossfadeMs(opts["crossfadeMs"].toInt());
   music.setReplayGainMode(opts["replayGainMode"].toString());
+  if (index >= 0 && index < entries.size()) {
+    auto t = current();
+    if (QFileInfo(t["path"].toString()).isFile()) {
+      listening.begin(t["id"].toString(),true);
+      music.load(t["path"].toString(), {}, {},
+                 s->setting("position", 0).toDouble(), true);
+    }
+  }
   lyrics.loadForCurrentTrack(false);
   youtube.setPauseFade(opts["pauseFadeEnabled"].toBool(), opts["pauseFadeMs"].toInt());
   discord.setLookupCovers(opts["discordRpcLookupCovers"].toBool());
@@ -329,7 +362,8 @@ App::App(Store *store, const QString &cacheDir, QObject *parent)
     if (settings()["privateMode"].toBool()) return;
     if (const auto t = library.track(trackId); !t.isEmpty()) scrobbler.enqueueScrobble(toScrobble(t, playedAtMs / 1000));
   });
-  connect(&scrobbler, &Scrobbler::statusChanged, this, &App::settingsChanged);
+  connect(&scrobbler, &Scrobbler::credentialsChanged, this, &App::settingsChanged);
+  connect(&scrobbler, &Scrobbler::errorLogged, this, [this](const QString &msg) { errorLog.record("scrobbler", msg); });
   if (opts["discordRpcEnabled"].toBool() && !opts["privateMode"].toBool())
     QTimer::singleShot(1500, this, [this] {
       const auto cur = settings();
@@ -391,6 +425,7 @@ QVariantMap App::settings() const {
       {"light", false},
       {"language", "system"},
       {"cropArtwork", true},
+      {"followSystemFontSize", false},
       {"globalHotkeysEnabled", false},
       {"globalHotkeys", GlobalHotkeys::defaultBindings()},
       {"pauseFadeEnabled", false},
@@ -499,6 +534,7 @@ void App::setSettings(const QVariantMap &values) {
     return std::any_of(keys.begin(), keys.end(), [&](const char *k) { return values.contains(k); });
   };
   if (values.contains("language")) i18n.setLanguage(values.value("language").toString());
+  if (values.contains("followSystemFontSize")) fonts.setFollowSystemFontSize(values.value("followSystemFontSize").toBool());
   if (hasAny({"globalHotkeysEnabled", "globalHotkeys"})) {
     const auto opts = settings();
     hotkeys.configure(opts["globalHotkeysEnabled"].toBool(), opts["globalHotkeys"].toMap());
@@ -895,7 +931,17 @@ void App::playIndex(int i, bool force, bool autoTransition) {
   }
   const auto t = library.track(entries[i].toMap().value("trackId").toString());
   if (t.isEmpty() || !QFileInfo(t["path"].toString()).isFile()) {
+    const QString path = t["path"].toString();
+    const QString ext = QFileInfo(path).suffix().toLower();
+    errorLog.record("player.music",
+                    QString("track unavailable (inDb=%1, available=%2, exists=%3, ext=%4)")
+                        .arg(t.isEmpty() ? 0 : 1)
+                        .arg(t.value("available").toBool() ? 1 : 0)
+                        .arg(!path.isEmpty() && QFileInfo::exists(path) ? 1 : 0)
+                        .arg(ext.isEmpty() ? QStringLiteral("none") : ("." + ext.left(10))));
+    suppressingAppErrorLog = true;
     emit error("Song unavailable: " + t["title"].toString());
+    suppressingAppErrorLog = false;
     emit queueChanged();
     return;
   }
@@ -1819,8 +1865,12 @@ void App::trashTrack(const QString &id) {
     resumeSuspendedMusic(suspended);
     return;
   }
+  const QString suspendedPath = normalizedLocalPath(suspended.value("path").toString());
+  const QString trashedPath = normalizedLocalPath(t.value("path").toString());
   const bool removedCurrent =
-      suspended.value("active").toBool() && suspended.value("trackId").toString() == id;
+      suspended.value("active").toBool() &&
+      (suspended.value("trackId").toString() == id ||
+       (!suspendedPath.isEmpty() && suspendedPath == trashedPath));
   if (removedCurrent) releaseSuspension(suspended, false);
   forgetRemovedTrack(id, wasPaused);
   if (!removedCurrent) resumeSuspendedMusic(suspended);
@@ -2089,18 +2139,6 @@ QVariantMap App::resetDesktopLibrary(bool removeCachedMedia) {
     emit error(msg);
     return {{"ok", false}, {"message", msg}};
   }
-  music.stop();
-  youtube.stop();
-  sleepTimer.cancel();
-  online.resetJobs();
-  entries.clear();
-  normalQueueOrder.clear();
-  markQueueDirty();
-  savedQueueVersion = quint64(-1);
-  index = -1;
-  m_context = "Songs";
-  m_source = {{"kind", "songs"}, {"id", ""}, {"name", "Songs"}};
-
   if (!s->db().transaction()) {
     const QString msg = "Could not start library reset";
     emit error(msg);
@@ -2147,6 +2185,17 @@ QVariantMap App::resetDesktopLibrary(bool removeCachedMedia) {
     emit error(msg);
     return {{"ok", false}, {"message", msg}};
   }
+  music.stop();
+  youtube.stop();
+  sleepTimer.cancel();
+  online.resetJobs();
+  entries.clear();
+  normalQueueOrder.clear();
+  markQueueDirty();
+  savedQueueVersion = quint64(-1);
+  index = -1;
+  m_context = "Songs";
+  m_source = {{"kind", "songs"}, {"id", ""}, {"name", "Songs"}};
   if (removeCachedMedia) {
     for (const auto &sub : {"art", "covers", "youtube-art", "sync"}) {
       QDir(cache + "/" + sub).removeRecursively();
@@ -2157,6 +2206,7 @@ QVariantMap App::resetDesktopLibrary(bool removeCachedMedia) {
   savedPlayback.clear();
   listening.resetState();
   sync.resetLocalState();
+  lyrics.reloadFromStore();
   emit library.changed();
   emit library.likesChanged();
   emit collectionsChanged();
@@ -2311,9 +2361,9 @@ QVariantMap App::importPlaylistM3u() {
   for (const auto &v : allTracks) {
     const auto t = v.toMap();
     const QString id = t.value("id").toString();
-    const QString tPath = QDir::cleanPath(QFileInfo(t.value("path").toString()).absoluteFilePath());
+    const QString tPath = normalizedLocalPath(t.value("path").toString());
     if (!tPath.isEmpty())
-      byPath.insert(tPath.toLower(), id);
+      byPath.insert(tPath, id);
     const QString fn = QFileInfo(t.value("path").toString()).fileName().toLower();
     if (!fn.isEmpty() && !byFileName.contains(fn))
       byFileName.insert(fn, id);
@@ -2332,7 +2382,7 @@ QVariantMap App::importPlaylistM3u() {
   for (const auto &entry : entries) {
     QString found;
     if (!entry.path.isEmpty() && !entry.path.contains("://")) {
-      const QString clean = QDir::cleanPath(QFileInfo(entry.path).absoluteFilePath()).toLower();
+      const QString clean = normalizedLocalPath(entry.path);
       found = byPath.value(clean);
       if (found.isEmpty()) {
         const QString fn = QFileInfo(entry.path).fileName().toLower();
@@ -2601,7 +2651,18 @@ void App::setUiVisible(bool visible) {
   music.setUiVisible(visible);
   youtube.setUiVisible(visible);
 }
+void App::relayError(const QString &component, const QString &message) {
+  errorLog.record(component, message);
+  suppressingAppErrorLog = true;
+  emit error(message);
+  suppressingAppErrorLog = false;
+}
+void App::recordBreadcrumb(const QString &tag, const QString &detail) {
+  const QByteArray t = tag.trimmed().left(24).toLatin1();
+  CrashHandler::breadcrumb(t.isEmpty() ? "ui" : t.constData(), detail);
+}
 void App::trimMemory(bool deep) {
+  if (deep) CrashHandler::breadcrumb("memory", "trimMemory deep=1");
   if (closing) return;
   if (!youtube.loaded() || youtube.paused()) {
     if (!online.resolving()) youtube.releaseBackend();
@@ -2686,27 +2747,47 @@ QVariantMap App::diagnostics() const {
   };
 }
 
+QStringList App::runtimeDiagnosticsLines() const {
+  const auto d = diagnostics();
+  const QString musicState = !music.loaded() ? QStringLiteral("idle")
+                             : music.paused() ? QStringLiteral("loaded/paused")
+                                              : QStringLiteral("playing");
+  const QString streamState = !youtube.loaded() ? QStringLiteral("idle")
+                              : youtube.paused() ? QStringLiteral("loaded/paused")
+                                                 : QStringLiteral("playing");
+  QStringList lines{
+      "Version: " + d["version"].toString() + " | OS: " + d["os"].toString() +
+          " | Qt " + d["qt"].toString() + " | Renderer: " + d["graphics"].toString(),
+      "Memory: " + d["memory"].toString(),
+      "Library: " + d["library"].toString(),
+      "Last Scan: " + (d["scanDetail"].toString().isEmpty() ? QStringLiteral("none") : d["scanDetail"].toString()),
+      "Audio: " + d["audio"].toString() + " | music=" + musicState + " | stream=" + streamState,
+      "Sync: " + d["sync"].toString(),
+      "Pending Scrobbles: " + QString::number(d["scrobbleQueued"].toInt()),
+  };
+  if (windowDiagnosticsProvider) {
+    for (const auto &line : windowDiagnosticsProvider())
+      if (!line.trimmed().isEmpty()) lines << line;
+  }
+  const QString dump = CrashHandler::crashDumpSummary();
+  if (!dump.isEmpty()) lines << ("Crash Dump On Disk: " + dump);
+  return lines;
+}
+
 QString App::exportErrorLog() {
   const auto path = QFileDialog::getSaveFileName(nullptr, i18n.t("settings.about.exportLog"),
       QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) + "/SillyPlayer-errors.txt",
       "Text (*.txt)");
   if (path.isEmpty()) return {};
-  return i18n.t(errorLog.exportTo(path) ? "settings.about.logSaved" : "settings.about.logFailed");
+  const bool ok = errorLog.exportTo(path, runtimeDiagnosticsLines(),
+                                    CrashHandler::readLastCrashReport(),
+                                    CrashHandler::recentBreadcrumbs());
+  return i18n.t(ok ? "settings.about.logSaved" : "settings.about.logFailed");
 }
 
 bool App::copyDiagnostics() const {
-  const auto d = diagnostics();
-  const QStringList lines{
-      "SillyPlayer Diagnostics (tokens redacted)",
-      "Version: " + d["version"].toString(),
-      "OS: " + d["os"].toString() + " · Qt " + d["qt"].toString() + " · Renderer: " + d["graphics"].toString(),
-      "Memory: " + d["memory"].toString(),
-      "Library: " + d["library"].toString(),
-      "Last Scan: " + (d["scanDetail"].toString().isEmpty() ? QString("none") : d["scanDetail"].toString()),
-      "Audio: " + d["audio"].toString(),
-      "Sync: " + d["sync"].toString(),
-      "Pending Scrobbles: " + QString::number(d["scrobbleQueued"].toInt()),
-  };
+  QStringList lines{"SillyPlayer Diagnostics (tokens redacted)"};
+  lines += runtimeDiagnosticsLines();
   if (auto *cb = QGuiApplication::clipboard()) {
     cb->setText(lines.join("\n"));
     return true;
@@ -2729,6 +2810,7 @@ void App::shutdown() {
   if (closing)
     return;
   closing = true;
+  CrashHandler::breadcrumb("app", "shutdown");
   saver.stop();
   updateTimer.stop();
   hotkeys.unregisterAll();
@@ -2747,4 +2829,5 @@ void App::shutdown() {
   online.shutdown();
   music.pausePlayback();
   youtube.pausePlayback();
+  CrashHandler::endSession();
 }

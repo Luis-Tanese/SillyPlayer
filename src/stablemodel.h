@@ -144,8 +144,11 @@ private:
     for(int i=0;i<values.size();++i)trackRows[values[i].toMap().value("id").toString()].append(i);
   }
   static QString identity(const QVariant &value) {
-    auto row = value.toMap();
-    return row.value("entryId", row.value("memberId", row.value("key", row.value("id"))))
-        .toString();
+    const auto row = value.toMap();
+    for (const auto *key : {"entryId", "memberId", "key", "id"}) {
+      const QString s = row.value(QLatin1String(key)).toString();
+      if (!s.isEmpty()) return s;
+    }
+    return {};
   }
 };

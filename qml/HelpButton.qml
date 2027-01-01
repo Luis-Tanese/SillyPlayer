@@ -57,7 +57,7 @@ ToolButton {
         x: (button.width - width) / 2
         margins: 8
         padding: 12
-        width: Math.max(120, Math.min(300, (button.Window.width || 400) - 16))
+        width: Math.max(120, Math.min(Math.round(300 * Math.max(1.0, Theme.fontScale)), (button.Window.width || 400) - 16))
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
         onClosed: {
             if (Theme.pinnedHelp === button) Theme.pinnedHelp = null;
@@ -73,7 +73,7 @@ ToolButton {
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             color: Theme.text
-            font.pixelSize: 13
+            font.pixelSize: Theme.fs(13)
         }
     }
 }

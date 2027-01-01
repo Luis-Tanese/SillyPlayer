@@ -580,20 +580,24 @@ class SyncClient(private val g: Graph) {
         WorkManager.getInstance(g.context).cancelUniqueWork("sillyplayer-sync")
     }
 
-    suspend fun unpair(peer: Peer) {
-        if (connectedPeer.value == peer.id) connectedPeer.value = null
-        credentialCache.remove(peer.credential)
-        peerCaps.remove(peer.id)
-        g.db.withTransaction {
-            g.dao.deletePeer(peer.id)
-            g.dao.clearPeerOutbox(peer.id)
-            g.dao.clearPeerReplicas(peer.id)
-            g.dao.clearPeerConflicts(peer.id)
-        }
-        val remainingPeers = g.dao.peers()
-        if (remainingPeers.none { it.fingerprint == peer.fingerprint }) {
-            clients.remove(peer.fingerprint)?.let { client ->
-                withContext(Dispatchers.IO) { client.connectionPool.evictAll() }
+    suspend fun unpair(peer: Peer) = withContext(Dispatchers.IO) {
+        cancel()
+        g.syncGate.withLock {
+            if (connectedPeer.value == peer.id) connectedPeer.value = null
+            pendingMediaSyncPeers.remove(peer.id)
+            credentialCache.remove(peer.credential)
+            peerCaps.remove(peer.id)
+            g.db.withTransaction {
+                g.dao.deletePeer(peer.id)
+                g.dao.clearPeerOutbox(peer.id)
+                g.dao.clearPeerReplicas(peer.id)
+                g.dao.clearPeerConflicts(peer.id)
+            }
+            val remainingPeers = g.dao.peers()
+            if (remainingPeers.none { it.fingerprint == peer.fingerprint }) {
+                clients.remove(peer.fingerprint)?.let { client ->
+                    client.connectionPool.evictAll()
+                }
             }
         }
     }
@@ -646,11 +650,14 @@ class SyncClient(private val g: Graph) {
 
     suspend fun refreshPeerHost(peer: Peer): Peer? {
         val host = discoverDesktop(peer) ?: return null
-        val updated = peer.copy(host = host)
-        peerCaps[peer.id] = probeCaps(updated, client(peer.fingerprint), 3000L) ?: return null
-        if (host == peer.host) return peer
-        g.dao.putPeer(updated)
-        return updated
+        val probeTarget = peer.copy(host = host)
+        val caps = probeCaps(probeTarget, client(peer.fingerprint), 3000L) ?: return null
+        return g.db.withTransaction {
+            val current = g.dao.peers().firstOrNull { it.id == peer.id } ?: return@withTransaction null
+            peerCaps[current.id] = caps
+            if (host == current.host) current
+            else current.copy(host = host).also { g.dao.putPeer(it) }
+        }
     }
 
     suspend fun rediscover(peer: Peer): String {
@@ -853,7 +860,7 @@ class SyncClient(private val g: Graph) {
                     }
                 }
                 // refresh peer in case remap updated its selection while keeping the active USB sessionHost intact
-                peer = (g.dao.peers().firstOrNull { it.id == peer.id } ?: peer).copy(host = sessionHost)
+                peer = (g.dao.peers().firstOrNull { it.id == peer.id } ?: error("Desktop is no longer paired")).copy(host = sessionHost)
                 val pendingById = pending.associateBy { it.opId }
                 require(results.isNotEmpty()) { "Desktop acknowledged no changes; pending changes are kept" }
                 val acknowledged = mutableSetOf<String>()
@@ -912,7 +919,7 @@ class SyncClient(private val g: Graph) {
                     }
                 }
                 if (remapsAfter.isNotEmpty()) {
-                    peer = (g.dao.peers().firstOrNull { it.id == peer.id } ?: peer).copy(host = sessionHost)
+                    peer = (g.dao.peers().firstOrNull { it.id == peer.id } ?: error("Desktop is no longer paired")).copy(host = sessionHost)
                 }
                 publishTrackChanges(updates, removals)
                 sentOutbox += pending.size
@@ -1014,231 +1021,241 @@ class SyncClient(private val g: Graph) {
                 }
             }
 
-            coroutineScope {
-                tracks.map { t ->
-                    async(Dispatchers.IO) {
-                        transferGate.withPermit {
-                            currentCoroutineContext().ensureActive()
-                            val needsAudioUpload =
-                                t.hash.matches(hashRegex) &&
-                                    (missingOnDesktop == null || t.hash in missingOnDesktop)
-                            val needsAudioDownload = t.hash.matches(hashRegex) && (!t.available || t.uri.isBlank())
-                            val needsAudioCheck = needsAudioUpload || needsAudioDownload
-                            val artFileCached =
-                                t.artHash.matches(hashRegex) && File(artSyncDir, "${t.artHash}.img").let { it.isFile && it.length() > 0L }
-                            val needsArtUpload =
-                                t.artHash.matches(hashRegex) &&
-                                    (missingOnDesktop == null || t.artHash in missingOnDesktop)
-                            val needsArtDownload = t.artHash.matches(hashRegex) && t.art.isBlank()
-                            val needsArtCheck = needsArtUpload || needsArtDownload
-                            var updatedTrack: Track? = null
-                            try {
-                                if (needsAudioCheck) {
-                                    val readable =
-                                        t.uri.isNotBlank() &&
-                                            runCatching { g.input(t.uri).use { it.read() >= 0 } }
-                                                .getOrDefault(false)
-                                    val verifiedLocal =
-                                        readable &&
-                                            (t.available ||
-                                                runCatching { g.input(t.uri).use { it.sha256() } == t.hash }
-                                                    .getOrDefault(false))
-                                    if (verifiedLocal) {
-                                        if (!t.available) {
-                                            updatedTrack = (g.dao.track(t.id) ?: t).copy(available = true)
-                                        }
-                                        if (needsAudioUpload && uploadedHashes.add(t.hash)) {
-                                            val skipHead = missingOnDesktop != null && t.hash in missingOnDesktop
-                                            val sentBytes =
-                                                hashLock(t.hash).withLock {
-                                                    upload(peer, http, t.hash, t.uri, t.size, skipHeadCheck = skipHead, pacer = pacer) { done, total ->
-                                                        if (total > 0) {
-                                                            activeFractions[t.id] = (done.toFloat() / total).coerceIn(0f, 1f)
-                                                            publishMediaProgress("Uploading ${t.title} · ${done / 1024} / ${total / 1024} KiB")
+            try {
+                coroutineScope {
+                    tracks.map { t ->
+                        async(Dispatchers.IO) {
+                            transferGate.withPermit {
+                                currentCoroutineContext().ensureActive()
+                                val needsAudioUpload =
+                                    t.hash.matches(hashRegex) &&
+                                        (missingOnDesktop == null || t.hash in missingOnDesktop)
+                                val needsAudioDownload = t.hash.matches(hashRegex) && (!t.available || t.uri.isBlank())
+                                val needsAudioCheck = needsAudioUpload || needsAudioDownload
+                                val artFileCached =
+                                    t.artHash.matches(hashRegex) && File(artSyncDir, "${t.artHash}.img").let { it.isFile && it.length() > 0L }
+                                val needsArtUpload =
+                                    t.artHash.matches(hashRegex) &&
+                                        (missingOnDesktop == null || t.artHash in missingOnDesktop)
+                                val needsArtDownload = t.artHash.matches(hashRegex) && t.art.isBlank()
+                                val needsArtCheck = needsArtUpload || needsArtDownload
+                                var updatedTrack: Track? = null
+                                try {
+                                    if (needsAudioCheck) {
+                                        val readable =
+                                            t.uri.isNotBlank() &&
+                                                runCatching { g.input(t.uri).use { it.read() >= 0 } }
+                                                    .getOrDefault(false)
+                                        val verifiedLocal =
+                                            readable &&
+                                                (t.available ||
+                                                    runCatching { g.input(t.uri).use { it.sha256() } == t.hash }
+                                                        .getOrDefault(false))
+                                        if (verifiedLocal) {
+                                            if (!t.available) {
+                                                updatedTrack = (g.dao.track(t.id) ?: t).copy(available = true)
+                                            }
+                                            if (needsAudioUpload && uploadedHashes.add(t.hash)) {
+                                                val skipHead = missingOnDesktop != null && t.hash in missingOnDesktop
+                                                val sentBytes =
+                                                    hashLock(t.hash).withLock {
+                                                        upload(peer, http, t.hash, t.uri, t.size, skipHeadCheck = skipHead, pacer = pacer) { done, total ->
+                                                            if (total > 0) {
+                                                                activeFractions[t.id] = (done.toFloat() / total).coerceIn(0f, 1f)
+                                                                publishMediaProgress("Uploading ${t.title} · ${done / 1024} / ${total / 1024} KiB")
+                                                            }
                                                         }
                                                     }
+                                                if (sentBytes > 0L) {
+                                                    uploaded.incrementAndGet()
+                                                    bytes.addAndGet(sentBytes)
                                                 }
-                                            if (sentBytes > 0L) {
-                                                uploaded.incrementAndGet()
+                                            }
+                                        } else {
+                                            val downloadedInfo =
+                                                hashLock(t.hash).withLock {
+                                                    val file =
+                                                        download(peer, http, t.hash, streamFull = streamBlobs, pacer = pacer) { done, total ->
+                                                            if (total > 0) {
+                                                                activeFractions[t.id] = (done.toFloat() / total).coerceIn(0f, 1f)
+                                                                publishMediaProgress("Downloading ${t.title} · ${done / 1024} / ${total / 1024} KiB")
+                                                            }
+                                                        }
+                                                    val wire =
+                                                        g.dao.replica(peer.id, "tracks", t.id)?.payload?.let {
+                                                            JsonCodec.parseToJsonElement(it).jsonObject
+                                                        }
+                                                    val filename =
+                                                        wire?.get("fileName")?.jsonPrimitive?.content
+                                                            ?: safeName(t.title) + ".mp3"
+                                                    val sizeBytes = file.length()
+                                                    val publishedUri =
+                                                        g.fileGate.withLock {
+                                                            if (readable) {
+                                                                g.library.replaceContentUnlocked(t.uri, file)
+                                                                t.uri
+                                                            } else {
+                                                                g.library.publish(
+                                                                    file,
+                                                                    filename,
+                                                                    syncAudioMime(filename),
+                                                                    expectedHash = t.hash,
+                                                                )
+                                                            }
+                                                        }
+                                                    file.delete()
+                                                    publishedUri to sizeBytes
+                                                }
+                                            val meta = g.library.documentMeta(downloadedInfo.first)
+                                            val baseTrack = updatedTrack ?: g.dao.track(t.id) ?: t
+                                            updatedTrack =
+                                                baseTrack.copy(
+                                                    uri = downloadedInfo.first,
+                                                    root = baseTrack.root.ifBlank { matchedMusicRoot },
+                                                    available = true,
+                                                    deleted = false,
+                                                    managed = true,
+                                                    size = if (meta.size > 0L) meta.size else downloadedInfo.second,
+                                                    modified = meta.modified,
+                                                    fileName = meta.name.ifBlank { baseTrack.fileName },
+                                                )
+                                            downloaded.incrementAndGet()
+                                            bytes.addAndGet(downloadedInfo.second)
+                                        }
+                                    } else if (!t.hash.matches(hashRegex) && (!t.available || t.uri.isBlank())) {
+                                        missingAudio.incrementAndGet()
+                                        synchronized(missingSamples) {
+                                            if (missingSamples.size < 3) missingSamples += t.title
+                                        }
+                                    }
+
+                                    if (needsArtCheck) {
+                                        val cachedTarget = File(artSyncDir, "${t.artHash}.img")
+                                        val localArt =
+                                            when {
+                                                t.art.isNotBlank() &&
+                                                    runCatching { g.input(t.art).use { it.read() >= 0 } }.getOrDefault(false) -> t.art
+                                                artFileCached -> cachedTarget.toURI().toString()
+                                                else -> null
+                                            }
+                                        if (localArt != null) {
+                                            if (t.art.isBlank()) {
+                                                updatedTrack = (updatedTrack ?: g.dao.track(t.id) ?: t).copy(art = localArt)
+                                            }
+                                            if (needsArtUpload && uploadedHashes.add(t.artHash)) {
+                                                val skipHead = missingOnDesktop != null && t.artHash in missingOnDesktop
+                                                val sentBytes =
+                                                    hashLock(t.artHash).withLock {
+                                                        upload(peer, http, t.artHash, localArt, skipHeadCheck = skipHead, pacer = pacer)
+                                                    }
                                                 bytes.addAndGet(sentBytes)
                                             }
+                                        } else {
+                                            val target =
+                                                hashLock(t.artHash).withLock {
+                                                    if (cachedTarget.isFile && cachedTarget.length() > 0L) {
+                                                        cachedTarget
+                                                    } else {
+                                                        val file = download(peer, http, t.artHash, streamFull = streamBlobs, pacer = pacer)
+                                                        val published = publishSyncBlob(file, artSyncDir, t.artHash, "img", alreadyVerified = true)
+                                                        bytes.addAndGet(published.length())
+                                                        if (file.exists()) file.delete()
+                                                        published
+                                                    }
+                                                }
+                                            updatedTrack =
+                                                (updatedTrack ?: g.dao.track(t.id) ?: t).copy(art = target.toURI().toString())
                                         }
-                                    } else {
-                                        val downloadedInfo =
-                                            hashLock(t.hash).withLock {
-                                                val file =
-                                                    download(peer, http, t.hash, streamFull = streamBlobs, pacer = pacer) { done, total ->
-                                                        if (total > 0) {
-                                                            activeFractions[t.id] = (done.toFloat() / total).coerceIn(0f, 1f)
-                                                            publishMediaProgress("Downloading ${t.title} · ${done / 1024} / ${total / 1024} KiB")
-                                                        }
-                                                    }
-                                                val wire =
-                                                    g.dao.replica(peer.id, "tracks", t.id)?.payload?.let {
-                                                        JsonCodec.parseToJsonElement(it).jsonObject
-                                                    }
-                                                val filename =
-                                                    wire?.get("fileName")?.jsonPrimitive?.content
-                                                        ?: safeName(t.title) + ".mp3"
-                                                val sizeBytes = file.length()
-                                                val publishedUri =
-                                                    g.fileGate.withLock {
-                                                        if (readable) {
-                                                            g.library.replaceContentUnlocked(t.uri, file)
-                                                            t.uri
-                                                        } else {
-                                                            g.library.publish(
-                                                                file,
-                                                                filename,
-                                                                syncAudioMime(filename),
-                                                                expectedHash = t.hash,
-                                                            )
-                                                        }
-                                                    }
-                                                file.delete()
-                                                publishedUri to sizeBytes
-                                            }
-                                        val meta = g.library.documentMeta(downloadedInfo.first)
-                                        val baseTrack = updatedTrack ?: g.dao.track(t.id) ?: t
-                                        updatedTrack =
-                                            baseTrack.copy(
-                                                uri = downloadedInfo.first,
-                                                root = baseTrack.root.ifBlank { matchedMusicRoot },
-                                                available = true,
-                                                deleted = false,
-                                                managed = true,
-                                                size = if (meta.size > 0L) meta.size else downloadedInfo.second,
-                                                modified = meta.modified,
-                                                fileName = meta.name.ifBlank { baseTrack.fileName },
-                                            )
-                                        downloaded.incrementAndGet()
-                                        bytes.addAndGet(downloadedInfo.second)
                                     }
-                                } else if (!t.hash.matches(hashRegex) && (!t.available || t.uri.isBlank())) {
-                                    missingAudio.incrementAndGet()
-                                    synchronized(missingSamples) {
-                                        if (missingSamples.size < 3) missingSamples += t.title
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: SyncPausedException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    recordFailure("${t.title}: ${e.message ?: "Media transfer failed"}")
+                                } finally {
+                                    if (updatedTrack != null) {
+                                        pendingTrackWrites[updatedTrack.id] = updatedTrack
                                     }
+                                    activeFractions.remove(t.id)
                                 }
+                                if (updatedTrack != null) {
+                                    flushTrackWrites(force = false)
+                                }
+                                val doneCount = completed.incrementAndGet()
+                                if (needsAudioCheck || needsArtCheck || doneCount == 1 || doneCount % 15 == 0 || doneCount == totalMedia) {
+                                    publishMediaProgress("Syncing audio $doneCount/$totalMedia: ${t.title}", force = doneCount == totalMedia)
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+            } finally {
+                withContext(NonCancellable) { flushTrackWrites(force = true) }
+            }
 
-                                if (needsArtCheck) {
-                                    val cachedTarget = File(artSyncDir, "${t.artHash}.img")
+            val pendingCollectionWrites = ConcurrentHashMap<String, Pair<String, String>>()
+            try {
+                coroutineScope {
+                    selectedCollections.map { c ->
+                        async(Dispatchers.IO) {
+                            transferGate.withPermit {
+                                try {
+                                    val cachedTarget = File(artSyncDir, "${c.artHash}.img")
                                     val localArt =
                                         when {
-                                            t.art.isNotBlank() &&
-                                                runCatching { g.input(t.art).use { it.read() >= 0 } }.getOrDefault(false) -> t.art
-                                            artFileCached -> cachedTarget.toURI().toString()
+                                            c.art.isNotBlank() &&
+                                                runCatching { g.input(c.art).use { it.read() >= 0 } }.getOrDefault(false) -> c.art
+                                            cachedTarget.isFile && cachedTarget.length() > 0L -> cachedTarget.toURI().toString()
                                             else -> null
                                         }
                                     if (localArt != null) {
-                                        if (t.art.isBlank()) {
-                                            updatedTrack = (updatedTrack ?: g.dao.track(t.id) ?: t).copy(art = localArt)
-                                        }
-                                        if (needsArtUpload && uploadedHashes.add(t.artHash)) {
-                                            val skipHead = missingOnDesktop != null && t.artHash in missingOnDesktop
-                                            val sentBytes =
-                                                hashLock(t.artHash).withLock {
-                                                    upload(peer, http, t.artHash, localArt, skipHeadCheck = skipHead, pacer = pacer)
-                                                }
-                                            bytes.addAndGet(sentBytes)
+                                        if (localArt != c.art) pendingCollectionWrites[c.id] = c.artHash to localArt
+                                        if ((missingOnDesktop == null || c.artHash in missingOnDesktop) && uploadedHashes.add(c.artHash)) {
+                                            val skipHead = missingOnDesktop != null && c.artHash in missingOnDesktop
+                                            hashLock(c.artHash).withLock {
+                                                upload(peer, http, c.artHash, localArt, skipHeadCheck = skipHead, pacer = pacer)
+                                            }
                                         }
                                     } else {
                                         val target =
-                                            hashLock(t.artHash).withLock {
-                                                if (cachedTarget.isFile && cachedTarget.length() > 0L) {
-                                                    cachedTarget
-                                                } else {
-                                                    val file = download(peer, http, t.artHash, streamFull = streamBlobs, pacer = pacer)
-                                                    val published = publishSyncBlob(file, artSyncDir, t.artHash, "img", alreadyVerified = true)
-                                                    bytes.addAndGet(published.length())
+                                            hashLock(c.artHash).withLock {
+                                                if (cachedTarget.isFile && cachedTarget.length() > 0L) cachedTarget
+                                                else {
+                                                    val file = download(peer, http, c.artHash, streamFull = streamBlobs, pacer = pacer)
+                                                    val published = publishSyncBlob(file, artSyncDir, c.artHash, "img", alreadyVerified = true)
                                                     if (file.exists()) file.delete()
                                                     published
                                                 }
                                             }
-                                        updatedTrack =
-                                            (updatedTrack ?: g.dao.track(t.id) ?: t).copy(art = target.toURI().toString())
+                                        val targetUri = target.toURI().toString()
+                                        if (targetUri != c.art) pendingCollectionWrites[c.id] = c.artHash to targetUri
                                     }
+                                    val doneCount = completed.incrementAndGet()
+                                    publishMediaProgress("Syncing artwork $doneCount/$totalMedia: ${c.name}", force = doneCount == totalMedia)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: SyncPausedException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    completed.incrementAndGet()
+                                    recordFailure("${c.name} artwork: ${e.message}")
                                 }
-                                if (updatedTrack != null) {
-                                    pendingTrackWrites[updatedTrack.id] = updatedTrack
-                                    flushTrackWrites(force = false)
-                                }
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: SyncPausedException) {
-                                throw e
-                            } catch (e: Exception) {
-                                recordFailure("${t.title}: ${e.message ?: "Media transfer failed"}")
-                            } finally {
-                                activeFractions.remove(t.id)
-                            }
-                            val doneCount = completed.incrementAndGet()
-                            if (needsAudioCheck || needsArtCheck || doneCount == 1 || doneCount % 15 == 0 || doneCount == totalMedia) {
-                                publishMediaProgress("Syncing audio $doneCount/$totalMedia: ${t.title}", force = doneCount == totalMedia)
                             }
                         }
-                    }
-                }.awaitAll()
-            }
-            flushTrackWrites(force = true)
-
-            val pendingCollectionWrites = ConcurrentHashMap<String, Pair<String, String>>()
-            coroutineScope {
-                selectedCollections.map { c ->
-                    async(Dispatchers.IO) {
-                        transferGate.withPermit {
-                            try {
-                                val cachedTarget = File(artSyncDir, "${c.artHash}.img")
-                                val localArt =
-                                    when {
-                                        c.art.isNotBlank() &&
-                                            runCatching { g.input(c.art).use { it.read() >= 0 } }.getOrDefault(false) -> c.art
-                                        cachedTarget.isFile && cachedTarget.length() > 0L -> cachedTarget.toURI().toString()
-                                        else -> null
-                                    }
-                                if (localArt != null) {
-                                    if (localArt != c.art) pendingCollectionWrites[c.id] = c.artHash to localArt
-                                    if ((missingOnDesktop == null || c.artHash in missingOnDesktop) && uploadedHashes.add(c.artHash)) {
-                                        val skipHead = missingOnDesktop != null && c.artHash in missingOnDesktop
-                                        hashLock(c.artHash).withLock {
-                                            upload(peer, http, c.artHash, localArt, skipHeadCheck = skipHead, pacer = pacer)
-                                        }
-                                    }
-                                } else {
-                                    val target =
-                                        hashLock(c.artHash).withLock {
-                                            if (cachedTarget.isFile && cachedTarget.length() > 0L) cachedTarget
-                                            else {
-                                                val file = download(peer, http, c.artHash, streamFull = streamBlobs, pacer = pacer)
-                                                val published = publishSyncBlob(file, artSyncDir, c.artHash, "img", alreadyVerified = true)
-                                                if (file.exists()) file.delete()
-                                                published
-                                            }
-                                        }
-                                    val targetUri = target.toURI().toString()
-                                    if (targetUri != c.art) pendingCollectionWrites[c.id] = c.artHash to targetUri
+                    }.awaitAll()
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    if (pendingCollectionWrites.isNotEmpty()) {
+                        g.db.withTransaction {
+                            for ((id, entry) in pendingCollectionWrites) {
+                                val (expectedArtHash, art) = entry
+                                val current = g.dao.collection(id) ?: continue
+                                if (current.artHash == expectedArtHash && art != current.art) {
+                                    g.dao.putCollection(current.copy(art = art))
                                 }
-                                val doneCount = completed.incrementAndGet()
-                                publishMediaProgress("Syncing artwork $doneCount/$totalMedia: ${c.name}", force = doneCount == totalMedia)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: SyncPausedException) {
-                                throw e
-                            } catch (e: Exception) {
-                                completed.incrementAndGet()
-                                recordFailure("${c.name} artwork: ${e.message}")
                             }
-                        }
-                    }
-                }.awaitAll()
-            }
-            if (pendingCollectionWrites.isNotEmpty()) {
-                g.db.withTransaction {
-                    for ((id, entry) in pendingCollectionWrites) {
-                        val (expectedArtHash, art) = entry
-                        val current = g.dao.collection(id) ?: continue
-                        if (current.artHash == expectedArtHash && art != current.art) {
-                            g.dao.putCollection(current.copy(art = art))
                         }
                     }
                 }
@@ -1253,9 +1270,9 @@ class SyncClient(private val g: Graph) {
                 })
             }
             if (!usedScopedPull) {
-                g.dao.putPeer(
-                    (g.dao.peers().firstOrNull { it.id == peer.id } ?: peer).copy(cursor = cursor)
-                )
+                g.dao.peers().firstOrNull { it.id == peer.id }?.let {
+                    g.dao.putPeer(it.copy(cursor = cursor))
+                }
             }
             require(failures.get() == 0) {
                 "${failures.get()} media transfers need retry. ${failureSamples.joinToString("; ")}"
@@ -1717,9 +1734,48 @@ class SyncClient(private val g: Graph) {
             } else if (entity == "collections") {
                 val old = g.dao.collection(remote)
                 if (old != null) {
-                    g.dao.putCollection(old.copy(id = canonical))
+                    val existing = g.dao.collection(canonical)
+                    g.dao.putCollection(
+                        old.copy(
+                            id = canonical,
+                            art = existing?.art?.takeIf { it.isNotBlank() } ?: old.art,
+                            artHash = existing?.artHash?.takeIf { it.isNotBlank() } ?: old.artHash,
+                        )
+                    )
                     for (m in g.dao.members(remote)) g.dao.putMember(m.copy(collection = canonical))
                     g.dao.deleteCollection(remote)
+                }
+                val db = g.db.openHelper.writableDatabase
+                db.execSQL(
+                    "UPDATE download_members SET collection=? WHERE collection=?",
+                    arrayOf<Any>(canonical, remote),
+                )
+                if (peerId != null) {
+                    db.execSQL(
+                        "DELETE FROM replicas WHERE peer=? AND entity IN ('collections','orders') AND `key`=?",
+                        arrayOf<Any>(peerId, remote),
+                    )
+                    db.execSQL(
+                        "DELETE FROM conflicts WHERE peer=? AND entity IN ('collections','orders') AND `key`=?",
+                        arrayOf<Any>(peerId, remote),
+                    )
+                    if (cleanupOutbox) {
+                        db.execSQL(
+                            "DELETE FROM outbox WHERE (peer=? OR peer='') AND entity='collections' AND `key`=?",
+                            arrayOf<Any>(peerId, remote),
+                        )
+                        if (g.dao.pending(peerId, "orders", canonical) != null) {
+                            db.execSQL(
+                                "DELETE FROM outbox WHERE (peer=? OR peer='') AND entity='orders' AND `key`=?",
+                                arrayOf<Any>(peerId, remote),
+                            )
+                        } else {
+                            db.execSQL(
+                                "UPDATE outbox SET `key`=? WHERE (peer=? OR peer='') AND entity='orders' AND `key`=?",
+                                arrayOf<Any>(canonical, peerId, remote),
+                            )
+                        }
+                    }
                 }
                 remappedCollection = true
             }
@@ -2119,15 +2175,14 @@ class SyncClient(private val g: Graph) {
                     if (canBatch) {
                         try {
                             g.db.withTransaction { applyChunk(true) }
+                            updates.putAll(chunkUpdates)
+                            for (key in chunkUpdates.keys) removals.remove(key)
+                            for (key in chunkRemovals) { updates.remove(key); removals += key }
                         } catch (_: SyncReviewRequired) {
                             // a local import raced the preparation check
                             // roll back and review individually, without holding a database transaction
                             applyChunk(false)
-                            continue
                         }
-                        updates.putAll(chunkUpdates)
-                        for (key in chunkUpdates.keys) removals.remove(key)
-                        for (key in chunkRemovals) { updates.remove(key); removals += key }
                     } else applyChunk(false)
                     received += chunk.size
                     if (reportProgress && latest > initial) {
@@ -2147,7 +2202,7 @@ class SyncClient(private val g: Graph) {
                 "Desktop returned an invalid sync cursor"
             }
             cursor = next
-            g.dao.putPeer((g.dao.peers().firstOrNull { it.id == peer.id } ?: peer).copy(cursor = cursor))
+            g.dao.peers().firstOrNull { it.id == peer.id }?.let { g.dao.putPeer(it.copy(cursor = cursor)) }
             if (reportProgress && (latest > initial || received > 0)) {
                 val frac = when {
                     latest > initial -> ((cursor - initial).toFloat() / (latest - initial)).coerceIn(0f, 1f)
@@ -2186,7 +2241,7 @@ class SyncClient(private val g: Graph) {
                     if (peer.allMedia) {
                         val cursor = receiveChanges(peer, http, peer.cursor)
                         cursorChanged = cursor != peer.cursor
-                        g.dao.putPeer((g.dao.peers().firstOrNull { it.id == id } ?: storedPeer).copy(cursor = cursor))
+                        g.dao.peers().firstOrNull { it.id == id }?.let { g.dao.putPeer(it.copy(cursor = cursor)) }
                         exchange(peer, http, "POST", "/ack", buildJsonObject { put("cursor", cursor) })
                     }
                     // mirror new phone edits into existing shared choices before a desktop click
@@ -2368,19 +2423,19 @@ class SyncClient(private val g: Graph) {
                         if (choice.id in remaining) skipped++ else resolved++
                     }
                     if (resolved > 0) {
-                        val latestPeer = g.dao.peers().firstOrNull { it.id == peer.id } ?: storedPeer
-                        if (latestPeer.allMedia) {
+                        val latestPeer = g.dao.peers().firstOrNull { it.id == peer.id }
+                        if (latestPeer != null && latestPeer.allMedia) {
                             val activeLatest = latestPeer.copy(host = sessionHost)
                             val nextCursor = receiveChanges(activeLatest, http, latestPeer.cursor)
-                            g.dao.putPeer(latestPeer.copy(cursor = nextCursor))
+                            g.dao.peers().firstOrNull { it.id == peer.id }?.let { g.dao.putPeer(it.copy(cursor = nextCursor)) }
                             exchange(activeLatest, http, "POST", "/ack", buildJsonObject { put("cursor", nextCursor) })
                         }
-                        pendingMediaSyncPeers.add(peer.id)
+                        if (latestPeer != null) pendingMediaSyncPeers.add(peer.id)
                     }
                     val result = summary(detail = "Changed and new choices remain for review")
                     resolutionSummary.value = result
                     state.value = SyncState(message = result.message, stage = "Choices applied", progress = 1f)
-                    if (resolved > 0 && remaining.isEmpty()) start(peer)
+                    if (resolved > 0 && remaining.isEmpty() && g.dao.peers().any { it.id == peer.id }) start(peer)
                     result
                 } catch (error: CancellationException) {
                     withContext(NonCancellable) { commitResolved() }
@@ -2423,11 +2478,11 @@ class SyncClient(private val g: Graph) {
             require(remaining.none { it.id == conflict.id }) {
                 "Desktop changed again; review the updated choice"
             }
-            val latestPeer = g.dao.peers().firstOrNull { it.id == peer.id } ?: storedPeer
+            val latestPeer = g.dao.peers().firstOrNull { it.id == peer.id } ?: return@withLock
             if (latestPeer.allMedia) {
                 val activeLatest = latestPeer.copy(host = sessionHost)
                 val nextCursor = receiveChanges(activeLatest, http, latestPeer.cursor)
-                g.dao.putPeer(latestPeer.copy(cursor = nextCursor))
+                g.dao.peers().firstOrNull { it.id == peer.id }?.let { g.dao.putPeer(it.copy(cursor = nextCursor)) }
                 exchange(activeLatest, http, "POST", "/ack", buildJsonObject { put("cursor", nextCursor) })
             }
             pendingMediaSyncPeers.add(peer.id)

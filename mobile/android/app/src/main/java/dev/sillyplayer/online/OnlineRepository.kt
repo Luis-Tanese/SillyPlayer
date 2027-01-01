@@ -33,7 +33,7 @@ fun provider(url: String): String {
     val trimmed = url.trim()
     if (trimmed.startsWith("spotify:", ignoreCase = true)) return "spotify"
     val u = Uri.parse(trimmed)
-    if (u.scheme !in listOf("http", "https") || u.host.isNullOrBlank() || u.userInfo != null) return "invalid"
+    if (u.scheme?.lowercase() !in listOf("http", "https") || u.host.isNullOrBlank() || u.userInfo != null) return "invalid"
     return when (u.host?.lowercase()) {
         "youtube.com",
         "www.youtube.com",
@@ -986,8 +986,13 @@ class OnlineRepository(private val g: Graph) {
     }
 
     suspend fun stop(id: String, pause: Boolean) {
-        val job = g.dao.job(id) ?: return
-        g.dao.putJob(job.copy(state = if (pause) "Paused" else "Cancelled", activityAt = System.currentTimeMillis()))
+        val stopped = g.db.withTransaction {
+            val job = g.dao.job(id) ?: return@withTransaction false
+            if (job.state in listOf("Completed", "Failed", "Cancelled")) return@withTransaction false
+            g.dao.putJob(job.copy(state = if (pause) "Paused" else "Cancelled", activityAt = System.currentTimeMillis()))
+            true
+        }
+        if (!stopped) return
         WorkManager.getInstance(g.context).cancelAllWorkByTag("download:" + id)
         if (!pause) {
             jobDurations.remove(id)

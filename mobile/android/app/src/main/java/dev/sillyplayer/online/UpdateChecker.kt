@@ -16,6 +16,7 @@ import dev.sillyplayer.Graph
 import dev.sillyplayer.R
 import dev.sillyplayer.data.JsonCodec
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -92,7 +93,6 @@ class UpdateChecker(private val g: Graph) {
 
     suspend fun check(manual: Boolean = false) {
         if (state.value.checking) return
-        lastCheckAt = SystemClock.elapsedRealtime()
         state.value = state.value.copy(checking = true, status = if (manual) "Checking for updates…" else state.value.status)
         try {
             val request =
@@ -108,6 +108,7 @@ class UpdateChecker(private val g: Graph) {
                         response.body?.string() ?: error("Empty response")
                     }
                 }
+            lastCheckAt = SystemClock.elapsedRealtime()
             val obj = JsonCodec.parseToJsonElement(body).jsonObject
             if (obj["draft"]?.jsonPrimitive?.booleanOrNull == true ||
                 obj["prerelease"]?.jsonPrimitive?.booleanOrNull == true
@@ -135,8 +136,9 @@ class UpdateChecker(private val g: Graph) {
                     )
                 val prefs = g.prefs.state.value
                 if (!manual && prefs.updateNotifications && prefs.lastNotifiedVersion != cleanVersion) {
-                    showNotification(cleanVersion, url)
-                    g.prefs.update { it.copy(lastNotifiedVersion = cleanVersion) }
+                    if (showNotification(cleanVersion, url)) {
+                        g.prefs.update { it.copy(lastNotifiedVersion = cleanVersion) }
+                    }
                 }
             } else {
                 state.value =
@@ -148,6 +150,9 @@ class UpdateChecker(private val g: Graph) {
                         status = if (manual) "You're on the latest version (v${BuildConfig.VERSION_NAME})" else "",
                     )
             }
+        } catch (e: CancellationException) {
+            state.value = state.value.copy(checking = false)
+            throw e
         } catch (e: Exception) {
             state.value =
                 state.value.copy(
@@ -166,14 +171,14 @@ class UpdateChecker(private val g: Graph) {
         }
     }
 
-    private fun showNotification(version: String, url: String) {
+    private fun showNotification(version: String, url: String): Boolean {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(g.context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            return
+            return false
         }
-        val manager = g.context.getSystemService(NotificationManager::class.java) ?: return
+        val manager = g.context.getSystemService(NotificationManager::class.java) ?: return false
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "App Updates", NotificationManager.IMPORTANCE_DEFAULT)
         )
@@ -193,6 +198,7 @@ class UpdateChecker(private val g: Graph) {
                 .setContentIntent(openIntent)
                 .build()
         manager.notify(NOTIFICATION_ID, notification)
+        return true
     }
 
     companion object {

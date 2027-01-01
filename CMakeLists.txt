@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(SillyPlayer VERSION 1.5.3 LANGUAGES C CXX)
+project(SillyPlayer VERSION 1.5.4 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -107,7 +107,7 @@ add_library(sillycore STATIC
   src/store.cpp src/sync.cpp src/sync_exchange.cpp src/sync_http.cpp src/third_party/qrcodegen.cpp src/listening.cpp
   src/library.cpp src/librarytools.cpp src/player.cpp src/online.cpp
   src/youtubeplaylist.cpp src/youtubeinnertube.cpp src/youtubedownload.cpp src/spotify.cpp src/lyrics.cpp src/directtransfer.cpp src/extraction.cpp src/catalogue.cpp
-  src/app.cpp src/errorlog.cpp src/backup.cpp src/recovery.cpp src/discordrpc.cpp src/i18n.cpp
+  src/app.cpp src/errorlog.cpp src/crashhandler.cpp src/backup.cpp src/recovery.cpp src/discordrpc.cpp src/i18n.cpp
   src/fontmanager.cpp src/autoeq.cpp src/scrobbler.cpp src/globalhotkeys.cpp
   src/sleeptimer.h src/stablemodel.h)
 target_compile_definitions(sillycore PUBLIC SILLYPLAYER_VERSION="${PROJECT_VERSION}")

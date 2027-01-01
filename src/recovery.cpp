@@ -21,6 +21,7 @@ const QStringList kPortableSettings = {
     "light",
     "language",
     "cropArtwork",
+    "followSystemFontSize",
     "globalHotkeysEnabled",
     "globalHotkeys",
     "pauseFadeEnabled",
@@ -198,7 +199,19 @@ void DesktopRecovery::startAsyncSave() {
 QVariantMap DesktopRecovery::saveNow(bool allowEmpty) {
   debounce.stop();
   saveAgain = false;
-  if (worker.isRunning()) worker.waitForFinished();
+  if (worker.isRunning()) {
+    worker.waitForFinished();
+    // waitForFinished does not pump the event loop so consume the finished result and clear m_saving here
+    const auto prev = worker.result();
+    if (prev.value("ok").toBool() && prev.value("folder").toString() == inspectedFolder) {
+      newestSlot = prev.value("slot", newestSlot).toInt();
+      m_lastSaved = prev.value("lastSaved", m_lastSaved).toLongLong();
+    }
+    if (!prev.value("message").toString().isEmpty())
+      m_status = prev.value("message").toString();
+    worker.setFuture(QFuture<QVariantMap>{});
+    m_saving = false;
+  }
   return saveInternal(allowEmpty, true);
 }
 
@@ -262,7 +275,7 @@ QVariantMap DesktopRecovery::runSnapshotWorker(const QString &sourceDbPath, cons
         ok = false;
         err = snap.lastError().text();
       } else {
-        snap.transaction();
+        ok = snap.transaction();
         QSqlQuery q(snap);
         const QStringList stripTables = {
             "sync_peers", "sync_operations", "sync_conflicts", "sync_aliases",
@@ -270,16 +283,17 @@ QVariantMap DesktopRecovery::runSnapshotWorker(const QString &sourceDbPath, cons
             "sync_media_pending", "roots", "track_roots",
         };
         for (const auto &tbl : stripTables) {
-          q.exec("DELETE FROM " + tbl);
+          if (ok) ok = q.exec("DELETE FROM " + tbl);
         }
         // only keep portable settings so local tokens and window positions dont leak into the folder copy
-        QStringList placeholders;
-        for (int i = 0; i < kPortableSettings.size(); ++i) placeholders << "?";
-        q.prepare("DELETE FROM settings WHERE key NOT IN (" + placeholders.join(',') + ")");
-        for (const auto &k : kPortableSettings) q.addBindValue(k);
-        q.exec();
-
-        ok = q.exec("CREATE TABLE IF NOT EXISTS sillyplayer_portable_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        if (ok) {
+          QStringList placeholders;
+          for (int i = 0; i < kPortableSettings.size(); ++i) placeholders << "?";
+          q.prepare("DELETE FROM settings WHERE key NOT IN (" + placeholders.join(',') + ")");
+          for (const auto &k : kPortableSettings) q.addBindValue(k);
+          ok = q.exec();
+        }
+        if (ok) ok = q.exec("CREATE TABLE IF NOT EXISTS sillyplayer_portable_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
         auto putMeta = [&](const QString &k, const QString &v) {
           q.prepare("INSERT OR REPLACE INTO sillyplayer_portable_meta(key,value) VALUES(?,?)");
           q.addBindValue(k);
@@ -418,24 +432,50 @@ QVariantMap DesktopRecovery::recoverFromFolder(const QString &folderInput) {
         return tq.exec() && tq.next();
       };
       auto copyTable = [&](const QString &table, const QStringList &cols, bool optional = false) {
-        if (optional && !hasSourceTable(table)) return 0;
-        QSqlQuery q(src);
-        if (!q.exec("SELECT " + cols.join(',') + " FROM " + table)) {
+        if (!ok) return 0;
+        if (!hasSourceTable(table)) {
           if (!optional) {
-            ++failedRows;
-            if (firstRowError.isEmpty()) firstRowError = table + ": " + q.lastError().text();
+            ok = false;
+            err = "Missing required table in library mirror: " + table;
+          }
+          return 0;
+        }
+        // intersect with existing columns so older mirror schemas still recover cleanly without failing SELECT
+        QSet<QString> availableCols;
+        {
+          QSqlQuery infoQ(src);
+          if (infoQ.exec("PRAGMA table_info(" + table + ")")) {
+            while (infoQ.next()) availableCols.insert(infoQ.value(1).toString());
+          }
+        }
+        QStringList activeCols;
+        for (const auto &c : cols) {
+          if (availableCols.isEmpty() || availableCols.contains(c)) activeCols << c;
+        }
+        if (activeCols.isEmpty()) {
+          if (!optional) {
+            ok = false;
+            err = "No compatible columns in library mirror table: " + table;
+          }
+          return 0;
+        }
+        QSqlQuery q(src);
+        if (!q.exec("SELECT " + activeCols.join(',') + " FROM " + table)) {
+          if (!optional) {
+            ok = false;
+            err = table + ": " + q.lastError().text();
             qWarning() << "recovery failed reading" << table << q.lastError().text();
           }
           return 0;
         }
         QStringList placeholders;
-        for (int i = 0; i < cols.size(); ++i) placeholders << "?";
-        const QString insertSql = "INSERT OR REPLACE INTO " + table + "(" + cols.join(',') +
+        for (int i = 0; i < activeCols.size(); ++i) placeholders << "?";
+        const QString insertSql = "INSERT OR REPLACE INTO " + table + "(" + activeCols.join(',') +
                                   ") VALUES(" + placeholders.join(',') + ")";
         int n = 0;
         while (q.next()) {
           QVariantList vals;
-          for (int i = 0; i < cols.size(); ++i) vals << q.value(i);
+          for (int i = 0; i < activeCols.size(); ++i) vals << q.value(i);
           if (s->exec(insertSql, vals)) {
             ++n;
           } else {
@@ -477,11 +517,11 @@ QVariantMap DesktopRecovery::recoverFromFolder(const QString &folderInput) {
         }
       }
       s->exec("UPDATE sync_control SET applying=0 WHERE id=1");
-      if (!s->db().commit()) {
+      if (!ok || !s->db().commit()) {
         s->db().rollback();
         s->exec("UPDATE sync_control SET applying=0 WHERE id=1");
         ok = false;
-        err = s->error();
+        if (err.isEmpty()) err = s->error();
       }
       src.close();
     }

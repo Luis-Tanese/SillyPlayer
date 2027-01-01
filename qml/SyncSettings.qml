@@ -8,6 +8,12 @@ ColumnLayout {
     Layout.fillWidth: true
     spacing: 10
     property var conflictRows: app.sync.conflicts
+    onConflictRowsChanged: {
+        if (bulkPeer && (songConflictCounts[bulkPeer] || 0) <= 1) {
+            bulkPeer = "";
+            bulkSnapshot = [];
+        }
+    }
     property string bulkPeer: ""
     property var bulkSnapshot: []
     readonly property var songConflictCounts: {
@@ -91,7 +97,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 10
                 AppCheck { text: Theme.t("sync.enableWifi"); help: Theme.t("sync.hint"); checked: app.sync.enabled; onToggled: app.sync.setEnabled(checked); Layout.fillWidth: true }
-                Label { text: app.sync.status; color: app.sync.enabled ? Theme.accent : Theme.muted; font.pixelSize: 12 }
+                Label { text: app.sync.status; color: app.sync.enabled ? Theme.accent : Theme.muted; font.pixelSize: Theme.fs(12) }
             }
             AppCheck {
                 visible: app.sync.enabled
@@ -99,14 +105,6 @@ ColumnLayout {
                 help: Theme.t("sync.discoveryHelp")
                 checked: app.sync.discoveryEnabled
                 onToggled: app.sync.setDiscoveryEnabled(checked)
-            }
-            AppCheck {
-                objectName: "syncShuffleBlacklistCheck"
-                visible: app.sync.enabled
-                text: Theme.t("sync.shuffleBlacklist")
-                help: Theme.t("sync.shuffleBlacklistHelp")
-                checked: app.sync.syncShuffleBlacklist
-                onToggled: app.sync.setSyncShuffleBlacklist(checked)
             }
             property string usbStatus: ""
             property bool usbOk: true
@@ -122,6 +120,7 @@ ColumnLayout {
                 syncMainCard.usbNeedsAdb = !!res.adbNotFound;
                 if (res.ok) {
                     Qt.callLater(function() {
+                        if (!address) return;
                         const usbIdx = (app.sync.addresses || []).indexOf("127.0.0.1");
                         if (usbIdx >= 0) address.currentIndex = usbIdx;
                     });
@@ -161,14 +160,14 @@ ColumnLayout {
                     onClicked: syncMainCard.applyUsbResult(app.sync.chooseAdb())
                 }
             }
-            Label { visible: app.sync.enabled && syncMainCard.usbStatus.length > 0; text: syncMainCard.usbStatus; color: syncMainCard.usbOk ? Theme.accent : Theme.danger; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            Label { visible: app.sync.enabled && syncMainCard.usbStatus.length > 0; text: syncMainCard.usbStatus; color: syncMainCard.usbOk ? Theme.accent : Theme.danger; font.pixelSize: Theme.fs(12); wrapMode: Text.WordWrap; Layout.fillWidth: true }
             AppProgress {
                 visible: app.sync.busy
                 Layout.fillWidth: true
                 indeterminate: app.sync.progress < 0
                 value: Math.max(0, app.sync.progress)
             }
-            Label { visible: !!app.sync.pairingLink; text: Theme.t("sync.pairWarning"); color: Theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            Label { visible: !!app.sync.pairingLink; text: Theme.t("sync.pairWarning"); color: Theme.muted; font.pixelSize: Theme.fs(12); wrapMode: Text.WordWrap; Layout.fillWidth: true }
             Rectangle {
                 visible: !!app.sync.pairingQr
                 Layout.preferredWidth: 316
@@ -200,7 +199,7 @@ ColumnLayout {
             anchors.fill: parent
             anchors.margins: Theme.cardPadding
             spacing: 10
-            Label { text: Theme.t("sync.pairedDevices"); color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
+            Label { text: Theme.t("sync.pairedDevices"); color: Theme.text; font.pixelSize: Theme.fs(15); font.weight: Font.Medium }
             Repeater {
                 model: app.sync.devices
                 RowLayout {
@@ -273,7 +272,7 @@ ColumnLayout {
                 Label {
                     text: Theme.t("sync.songConflictsDesc", {count: modelData.items.length})
                     color: Theme.muted
-                    font.pixelSize: 12
+                    font.pixelSize: Theme.fs(12)
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
                 }
@@ -324,7 +323,7 @@ ColumnLayout {
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 8
-                    Label { text: syncSettings.title(conflictCard.modelData); color: Theme.text; font.pixelSize: 14; font.weight: Font.DemiBold; Layout.fillWidth: true; wrapMode: Text.WordWrap }
+                    Label { text: syncSettings.title(conflictCard.modelData); color: Theme.text; font.pixelSize: Theme.fs(14); font.weight: Font.DemiBold; Layout.fillWidth: true; wrapMode: Text.WordWrap }
                     FlatButton {
                         text: syncSettings.appliesToAll(conflictCard.modelData) ? Theme.t("sync.conflict.keepDesktopAll") : Theme.t("sync.conflict.keepDesktop")
                         primary: true
@@ -349,7 +348,7 @@ ColumnLayout {
                     visible: syncSettings.appliesToAll(conflictCard.modelData)
                     text: Theme.t("sync.applyToAllNote")
                     color: Theme.muted
-                    font.pixelSize: 12
+                    font.pixelSize: Theme.fs(12)
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
                 }
@@ -370,8 +369,8 @@ ColumnLayout {
                                 anchors.fill: parent
                                 anchors.margins: 6
                                 spacing: 2
-                                Label { text: modelData.label + " · " + Theme.t("sync.deviceDesktop"); color: Theme.accent; font.pixelSize: 10; font.weight: Font.Medium }
-                                Label { text: modelData.desktop; color: Theme.text; font.pixelSize: 12; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true }
+                                Label { text: modelData.label + " · " + Theme.t("sync.deviceDesktop"); color: Theme.accent; font.pixelSize: Theme.fs(10); font.weight: Font.Medium }
+                                Label { text: modelData.desktop; color: Theme.text; font.pixelSize: Theme.fs(12); wrapMode: Text.WrapAnywhere; Layout.fillWidth: true }
                             }
                         }
                         Rectangle {
@@ -385,14 +384,14 @@ ColumnLayout {
                                 anchors.fill: parent
                                 anchors.margins: 6
                                 spacing: 2
-                                Label { text: modelData.label + " · " + Theme.t("sync.devicePhone"); color: Theme.muted; font.pixelSize: 10; font.weight: Font.Medium }
-                                Label { text: modelData.phone; color: Theme.text; font.pixelSize: 12; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true }
+                                Label { text: modelData.label + " · " + Theme.t("sync.devicePhone"); color: Theme.muted; font.pixelSize: Theme.fs(10); font.weight: Font.Medium }
+                                Label { text: modelData.phone; color: Theme.text; font.pixelSize: Theme.fs(12); wrapMode: Text.WrapAnywhere; Layout.fillWidth: true }
                             }
                         }
                     }
                 }
-                Label { visible: conflictCard.parsedDiffs.length === 0; text: visible ? syncSettings.details(conflictCard.modelData) : ""; color: Theme.muted; font.pixelSize: 11; Layout.fillWidth: true; wrapMode: Text.WrapAnywhere }
-                Label { text: Theme.t("sync.conflict.desktopNote"); color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                Label { visible: conflictCard.parsedDiffs.length === 0; text: visible ? syncSettings.details(conflictCard.modelData) : ""; color: Theme.muted; font.pixelSize: Theme.fs(11); Layout.fillWidth: true; wrapMode: Text.WrapAnywhere }
+                Label { text: Theme.t("sync.conflict.desktopNote"); color: Theme.muted; font.pixelSize: Theme.fs(11); wrapMode: Text.WordWrap; Layout.fillWidth: true }
             }
         }
     }

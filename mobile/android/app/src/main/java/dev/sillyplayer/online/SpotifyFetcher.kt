@@ -132,17 +132,26 @@ object SpotifyMatcher {
 
         var artistMatch = 100.0
         if (mainArtistSlug.isNotEmpty()) {
-            val cleanMain = stripJoinWords(mainArtistSlug)
-            val cleanUp = stripJoinWords(uploaderSlug)
+            val cleanMain = stripJoinWords(mainArtistSlug).ifEmpty { mainArtistSlug }
+            val cleanUp = stripJoinWords(uploaderSlug).ifEmpty { uploaderSlug }
+            val candUpWords = cleanUp.split(' ').filter { it.isNotEmpty() }.toSet()
             artistMatch = ratio(basedSort(cleanMain, cleanUp), basedSort(cleanUp, cleanMain))
-            if (artistMatch < 70.0 && candRawSlug.contains(cleanMain)) artistMatch = max(artistMatch, 85.0)
+            val mainContained =
+                cleanMain.isNotEmpty() &&
+                    if (cleanMain.length >= 2) candRawSlug.contains(cleanMain)
+                    else cleanMain in candRawWords
+            if (artistMatch < 70.0 && mainContained) artistMatch = max(artistMatch, 85.0)
             if (target.artists.size > 1) {
                 var sum = 0.0
                 for (art in target.artists) {
-                    val aSlug = stripJoinWords(slugify(art))
+                    val rawArtSlug = slugify(art)
+                    val aSlug = stripJoinWords(rawArtSlug).ifEmpty { rawArtSlug }
                     if (aSlug.isEmpty()) continue
                     var s = ratio(basedSort(aSlug, cleanUp), basedSort(cleanUp, aSlug))
-                    if (candRawSlug.contains(aSlug) || cleanUp.contains(aSlug)) s = max(s, 90.0)
+                    val artContained =
+                        if (aSlug.length >= 2) candRawSlug.contains(aSlug) || cleanUp.contains(aSlug)
+                        else aSlug in candRawWords || aSlug in candUpWords
+                    if (artContained) s = max(s, 90.0)
                     sum += s
                 }
                 artistMatch = max(artistMatch, (artistMatch + sum / target.artists.size) * 0.5)
@@ -324,6 +333,46 @@ object SpotifyFetcher {
         return FetchedCollection(title, owner, cover, rows)
     }
 
+    internal fun unescapeJsString(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            if (c != '\\' || i + 1 >= raw.length) {
+                sb.append(c)
+                i++
+                continue
+            }
+            when (val next = raw[i + 1]) {
+                '\\', '\'', '"' -> { sb.append(next); i += 2 }
+                'n' -> { sb.append('\n'); i += 2 }
+                'r' -> { sb.append('\r'); i += 2 }
+                't' -> { sb.append('\t'); i += 2 }
+                'x' -> {
+                    val code = raw.substring(i + 2).take(2).takeIf { it.length == 2 }?.toIntOrNull(16)
+                    if (code != null) { sb.append(code.toChar()); i += 4 } else { sb.append(next); i += 2 }
+                }
+                'u' -> {
+                    if (i + 2 < raw.length && raw[i + 2] == '{') {
+                        val end = raw.indexOf('}', i + 3)
+                        val cp = if (end > i + 3) raw.substring(i + 3, end).toIntOrNull(16) else null
+                        if (cp != null && Character.isValidCodePoint(cp)) {
+                            sb.append(Character.toChars(cp))
+                            i = end + 1
+                        } else {
+                            sb.append(next); i += 2
+                        }
+                    } else {
+                        val code = raw.substring(i + 2).take(4).takeIf { it.length == 4 }?.toIntOrNull(16)
+                        if (code != null) { sb.append(code.toChar()); i += 6 } else { sb.append(next); i += 2 }
+                    }
+                }
+                else -> { sb.append(next); i += 2 }
+            }
+        }
+        return sb.toString()
+    }
+
     private fun generateTotp(secretStr: String, timestampMs: Long): String {
         val digits = StringBuilder()
         for (i in secretStr.indices) {
@@ -409,7 +458,7 @@ object SpotifyFetcher {
                     if (v > foundVer) {
                         foundVer = v
                         bestVer = v
-                        bestSecret = m.groupValues[2]
+                        bestSecret = unescapeJsString(m.groupValues[2])
                     }
                 }
             }

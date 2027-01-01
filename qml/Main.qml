@@ -44,11 +44,25 @@ ApplicationWindow {
         height = Math.max(minimumHeight, Number(app.settings.windowHeight) || 800);
         const sx = Number(app.settings.windowX);
         const sy = Number(app.settings.windowY);
-        if (isFinite(sx) && isFinite(sy) && sx >= Screen.virtualX && sy >= Screen.virtualY &&
-            sx < Screen.virtualX + Screen.desktopAvailableWidth - 100 &&
-            sy < Screen.virtualY + Screen.desktopAvailableHeight - 100) {
-            x = sx;
-            y = sy;
+        if (isFinite(sx) && isFinite(sy)) {
+            const screens = Qt.application.screens;
+            let onAnyScreen = false;
+            for (let i = 0; i < screens.length; ++i) {
+                const sc = screens[i];
+                const left = sc.virtualX;
+                const top = sc.virtualY;
+                const right = left + sc.width;
+                const bottom = top + sc.height;
+                if (sx + width > left + 100 && sx < right - 100 &&
+                    sy >= top - 40 && sy < bottom - 80) {
+                    onAnyScreen = true;
+                    break;
+                }
+            }
+            if (onAnyScreen) {
+                x = sx;
+                y = sy;
+            }
         }
         if (app.settings.windowMaximized)
             showMaximized();
@@ -88,7 +102,7 @@ ApplicationWindow {
     onHeightChanged: if (geometryReady && visibility === Window.Windowed) windowStateSaver.restart()
     onXChanged: if (geometryReady && visibility === Window.Windowed) windowStateSaver.restart()
     onYChanged: if (geometryReady && visibility === Window.Windowed) windowStateSaver.restart()
-    onVisibilityChanged: if (geometryReady && (visibility === Window.Windowed || visibility === Window.Maximized)) windowStateSaver.restart()
+    onVisibilityChanged: function(visibility) { if (geometryReady && (visibility === Window.Windowed || visibility === Window.Maximized)) windowStateSaver.restart(); }
     property bool showLyrics: false
     Binding {
         target: app.lyrics
@@ -96,7 +110,10 @@ ApplicationWindow {
         value: root.visible && root.visibility !== Window.Minimized && root.expanded && musicPane.lyricsVisible
     }
     property bool expanded: false
-    onExpandedChanged: if (!expanded) pageTrimTimer.restart()
+    onExpandedChanged: {
+        app.recordBreadcrumb("ui", "expanded=" + (expanded ? "1" : "0") + " page=" + page);
+        if (!expanded) pageTrimTimer.restart();
+    }
     property bool updateBannerDismissed: false
     property string returnPage: "Music"
     property bool videoOpen: false
@@ -129,6 +146,17 @@ ApplicationWindow {
             loader.source = "";
             pageTrimTimer.restart();
         });
+    }
+    // defer page loader teardown a tick so button handlers and open popups finish unwinding before destruction
+    function syncPageLoader(loader, wantActive, url, props) {
+        if (wantActive) {
+            if (!loader.item || loader.source.toString() !== url)
+                loader.setSource(url, props || ({}));
+        } else {
+            Qt.callLater(function() {
+                if (loader && !loader.wantActive) loader.source = "";
+            });
+        }
     }
     // load dialogs by url on demand so startup does not compile a pile of dialogs nobody opened yet
     function openLazy(loader, url, props) {
@@ -176,8 +204,10 @@ ApplicationWindow {
     palette.link: Theme.accent
     palette.linkVisited: Theme.accent
     font.family: Theme.fontFamily
-    font.pixelSize: 13
+    font.pixelSize: Theme.fs(13)
     function navigate(target) {
+        if (Theme.pinnedHelp && Theme.pinnedHelp.dismiss)
+            Theme.pinnedHelp.dismiss();
         if (target !== "Browse" && target !== "Split")
             youtubePlayer.pausePlayback();
         if (expanded)
@@ -273,6 +303,7 @@ ApplicationWindow {
             showMinimized();
     }
     onPageChanged: {
+        app.recordBreadcrumb("nav", "page=" + page + " expanded=" + (expanded ? "1" : "0"));
         if (geometryReady) {
             windowStateSaver.restart();
             pageTrimTimer.restart();
@@ -292,7 +323,7 @@ ApplicationWindow {
     Connections {
         target: music
         function onChanged() {
-            if (music.error) {
+            if (music.error && !errorDialog.opened) {
                 errorLabel.text = music.error;
             }
         }
@@ -381,22 +412,22 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Space"
-        enabled: !root.editingText && !root.modalActive && !root.videoKeyboard
+        enabled: !root.editingText && !root.modalActive && !queueDrawer.opened && !root.videoKeyboard
         onActivated: app.toggle()
     }
     Shortcut {
         sequence: "Space"
-        enabled: !root.editingText && !root.modalActive && root.videoKeyboard
+        enabled: !root.editingText && !root.modalActive && !queueDrawer.opened && root.videoKeyboard
         onActivated: youtubePlayer.toggle()
     }
     Shortcut {
         sequence: "Ctrl+Left"
-        enabled: !root.editingText && !root.modalActive
+        enabled: !root.editingText && !root.modalActive && !queueDrawer.opened
         onActivated: app.previous()
     }
     Shortcut {
         sequence: "Ctrl+Right"
-        enabled: !root.editingText && !root.modalActive
+        enabled: !root.editingText && !root.modalActive && !queueDrawer.opened
         onActivated: app.next()
     }
     function focusQuickSearch() {
@@ -412,12 +443,12 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Ctrl+K"
-        enabled: !root.modalActive
+        enabled: !root.modalActive && !queueDrawer.opened
         onActivated: root.focusQuickSearch()
     }
     Shortcut {
         sequence: "Ctrl+F"
-        enabled: !root.modalActive
+        enabled: !root.modalActive && !queueDrawer.opened
         onActivated: root.focusQuickSearch()
     }
     Shortcut {
@@ -427,7 +458,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "M"
-        enabled: !root.editingText && !root.modalActive
+        enabled: !root.editingText && !root.modalActive && !queueDrawer.opened
         onActivated: {
             if (root.videoKeyboard)
                 youtubePlayer.volume = youtubePlayer.volume > 0 ? 0 : 70;
@@ -437,7 +468,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Left"
-        enabled: !root.editingText && !root.modalActive && root.playerKeyboard
+        enabled: !root.editingText && !root.modalActive && !queueDrawer.opened && root.playerKeyboard
         onActivated: {
             let p = root.videoKeyboard ? youtubePlayer : music;
             p.seek(p.position - 5);
@@ -445,7 +476,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Right"
-        enabled: !root.editingText && !root.modalActive && root.playerKeyboard
+        enabled: !root.editingText && !root.modalActive && !queueDrawer.opened && root.playerKeyboard
         onActivated: {
             let p = root.videoKeyboard ? youtubePlayer : music;
             p.seek(p.position + 5);
@@ -453,7 +484,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Up"
-        enabled: !root.editingText && !root.modalActive && root.playerKeyboard
+        enabled: !root.editingText && !root.modalActive && !queueDrawer.opened && root.playerKeyboard
         onActivated: {
             let p = root.videoKeyboard ? youtubePlayer : music;
             const cap = (!root.videoKeyboard && root.expanded) ? 300 : Math.max(100, p.volume);
@@ -462,7 +493,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Down"
-        enabled: !root.editingText && !root.modalActive && root.playerKeyboard
+        enabled: !root.editingText && !root.modalActive && !queueDrawer.opened && root.playerKeyboard
         onActivated: {
             let p = root.videoKeyboard ? youtubePlayer : music;
             p.volume = Math.max(0, p.volume - 5);
@@ -470,7 +501,7 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Ctrl+A"
-        enabled: !root.editingText && !root.modalActive && !root.expanded && (root.page === "Music" || root.page === "Split") && musicPane.listKeyboard
+        enabled: !root.editingText && !root.modalActive && !queueDrawer.opened && !root.expanded && (root.page === "Music" || root.page === "Split") && musicPane.listKeyboard
         onActivated: musicPane.selectAll()
     }
     Shortcut {
@@ -485,6 +516,8 @@ ApplicationWindow {
         onActivated: {
             if (Theme.pinnedHelp && Theme.pinnedHelp.dismiss)
                 Theme.pinnedHelp.dismiss();
+            else if (compactPlayer.volumePopupOpen)
+                compactPlayer.closeVolumePopup();
             else if (mePaneLoader.item && mePaneLoader.item.timeTooltipOpen)
                 mePaneLoader.item.dismissTimeTooltip();
             else if (root.visibility === Window.FullScreen)
@@ -504,7 +537,7 @@ ApplicationWindow {
     }
 
     header: Item {
-        height: 56
+        height: Math.max(56, Theme.controlHeight + 20)
         // drag empty bar space to move window and double-click to toggle maximize across x11, wayland, and windows
         MouseArea {
             id: titleDragArea
@@ -550,7 +583,7 @@ ApplicationWindow {
                 text: "SillyPlayer"
                 color: Theme.text
                 font.weight: Font.DemiBold
-                font.pixelSize: 14
+                font.pixelSize: Theme.fs(14)
                 Layout.rightMargin: 20
                 visible: root.width > 820
             }
@@ -771,7 +804,7 @@ ApplicationWindow {
                 Label {
                     text: Theme.t("update.available", {version: app.updateInfo.version || ""})
                     color: Theme.text
-                    font.pixelSize: 12
+                    font.pixelSize: Theme.fs(12)
                     font.weight: Font.Medium
                     Layout.fillWidth: true
                 }
@@ -813,7 +846,7 @@ ApplicationWindow {
                     Label {
                         text: Theme.t("split.widenHint")
                         color: Theme.muted
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fs(11)
                     }
                 }
                 QtObject {
@@ -847,10 +880,7 @@ ApplicationWindow {
                         SplitView.minimumWidth: 340
                         readonly property bool wantActive: root.page === "Browse" || root.page === "Split" || root.videoOpen
                         visible: root.page === "Browse" || (root.page === "Split" && (root.width >= 960 || narrowPane.currentIndex === 1))
-                        onWantActiveChanged: {
-                            if (wantActive) setSource("qrc:/qml/YouTubePane.qml", { shell: root });
-                            else source = "";
-                        }
+                        onWantActiveChanged: root.syncPageLoader(youtubePaneLoader, wantActive, "qrc:/qml/YouTubePane.qml", { shell: root })
                         Component.onCompleted: if (wantActive) setSource("qrc:/qml/YouTubePane.qml", { shell: root })
                     }
                 }
@@ -860,10 +890,7 @@ ApplicationWindow {
                 anchors.fill: parent
                 readonly property bool wantActive: root.page === "Me!"
                 visible: wantActive
-                onWantActiveChanged: {
-                    if (wantActive) setSource("qrc:/qml/MePane.qml", { objectName: "mePane", shell: root });
-                    else source = "";
-                }
+                onWantActiveChanged: root.syncPageLoader(mePaneLoader, wantActive, "qrc:/qml/MePane.qml", { objectName: "mePane", shell: root })
                 Component.onCompleted: if (wantActive) setSource("qrc:/qml/MePane.qml", { objectName: "mePane", shell: root })
             }
             Loader {
@@ -871,10 +898,7 @@ ApplicationWindow {
                 anchors.fill: parent
                 readonly property bool wantActive: root.page === "Settings"
                 visible: wantActive
-                onWantActiveChanged: {
-                    if (wantActive) setSource("qrc:/qml/SettingsPane.qml", { shell: root });
-                    else source = "";
-                }
+                onWantActiveChanged: root.syncPageLoader(settingsPaneLoader, wantActive, "qrc:/qml/SettingsPane.qml", { shell: root })
                 Component.onCompleted: if (wantActive) setSource("qrc:/qml/SettingsPane.qml", { shell: root })
             }
             Loader {
@@ -883,15 +907,13 @@ ApplicationWindow {
                 anchors.margins: Theme.pageMargin(root.width)
                 readonly property bool wantActive: root.page === "Downloads"
                 visible: wantActive
-                onWantActiveChanged: {
-                    if (wantActive) setSource("qrc:/qml/DownloadsPane.qml", { shell: root });
-                    else source = "";
-                }
+                onWantActiveChanged: root.syncPageLoader(downloadsPaneLoader, wantActive, "qrc:/qml/DownloadsPane.qml", { shell: root })
                 Component.onCompleted: if (wantActive) setSource("qrc:/qml/DownloadsPane.qml", { shell: root })
             }
         }
         PlayerBar {
             id: compactPlayer
+            objectName: "compactPlayer"
             Layout.fillWidth: true
             visible: !root.expanded
             shell: root
@@ -921,10 +943,7 @@ ApplicationWindow {
             anchors.fill: parent
             anchors.margins: Theme.pageMargin(queueDrawer.width)
             readonly property bool wantActive: queueDrawer.visible
-            onWantActiveChanged: {
-                if (wantActive) setSource("qrc:/qml/QueueDrawerContent.qml", { drawer: queueDrawer });
-                else source = "";
-            }
+            onWantActiveChanged: root.syncPageLoader(queueDrawerLoader, wantActive, "qrc:/qml/QueueDrawerContent.qml", { drawer: queueDrawer })
             Component.onCompleted: if (wantActive) setSource("qrc:/qml/QueueDrawerContent.qml", { drawer: queueDrawer })
         }
     }
@@ -1123,7 +1142,7 @@ ApplicationWindow {
             }
             Label {
                 text: Theme.t("music.removeDuplicates.keepOrder")
-                color: Theme.muted; font.pixelSize: 12; Layout.fillWidth: true; wrapMode: Text.WordWrap
+                color: Theme.muted; font.pixelSize: Theme.fs(12); Layout.fillWidth: true; wrapMode: Text.WordWrap
             }
             FlatButton {
                 objectName: "confirmRemovePlaylistDuplicates"
@@ -1281,7 +1300,7 @@ ApplicationWindow {
             width: parent.width; height: Math.min(300, root.height - 200); clip: true; contentWidth: availableWidth
             onContentItemChanged: Theme.tuneScroll(this)
             Component.onCompleted: Theme.tuneScroll(this)
-            Label { id: technicalDetails; width: parent.width; wrapMode: Text.WrapAnywhere; color: Theme.text; font.pixelSize: 12 }
+            Label { id: technicalDetails; width: parent.width; wrapMode: Text.WrapAnywhere; color: Theme.text; font.pixelSize: Theme.fs(12) }
         }
     }
     Loader { id: addDialogLoader }

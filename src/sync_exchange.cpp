@@ -528,19 +528,30 @@ QVariantMap SyncManager::applyOperations(const QString &peer, const QVariantList
           payload = incoming;
         }
       }
-      if (entity == "counters" && !incoming.isEmpty()) {
+      if (entity == "counters") {
+        if (incoming.isEmpty())
+          throw std::runtime_error("Cannot delete listening counters");
         if (incoming["device"].toString() != peer)
           throw std::runtime_error("Cannot publish another device's counters");
         key = incoming["device"].toString() + ":" +
               incoming.value("component", incoming["track"]).toString();
       }
-      if (entity == "plays" && !incoming.isEmpty()) {
-        key = incoming.value("session", key).toString();
+      if (entity == "plays") {
+        if (incoming.isEmpty())
+          throw std::runtime_error("Cannot delete listening play history");
+        const QString sessionKey = incoming.value("session", key).toString().trimmed();
+        if (sessionKey.isEmpty() || sessionKey.size() > 200)
+          throw std::runtime_error("Invalid listening play session key");
+        key = sessionKey;
       }
       current = s->rows("SELECT * FROM sync_entities WHERE entity=? AND key=?",
                         {entity, key})
                     .value(0)
                     .toMap();
+      if (entity == "plays" && !current.isEmpty() && !current["author"].toString().isEmpty() &&
+          current["author"].toString() != peer) {
+        throw std::runtime_error("Cannot overwrite another device's listening play");
+      }
       const auto revision = current["revision"].toLongLong(),
                  base = op["base"].toLongLong();
       auto currentPayload = decode(current["payload"].toByteArray());
@@ -587,7 +598,7 @@ QVariantMap SyncManager::applyOperations(const QString &peer, const QVariantList
           mergedOrder = true;
         }
       }
-      if (!mergedOrder && entity != "counters" && entity != "plays" &&
+      if (!mergedOrder && entity != "counters" && entity != "plays" && entity != "lyrics" &&
           json(payload) != json(currentPayload)) {
         if (payload.isNull() || !payload.isValid()) {
           if (currentPayload.isValid() && !currentPayload.isNull() &&
@@ -636,7 +647,7 @@ QVariantMap SyncManager::applyOperations(const QString &peer, const QVariantList
         QString why;
         if (!apply(entity, key, payload, &why))
           throw std::runtime_error(why.toStdString());
-        if (entity == "counters" || entity == "orders")
+        if (entity == "counters" || entity == "orders" || entity == "lyrics")
           payload = wire(entity, key);
         if (entity == "plays" && !payload.toMap().isEmpty()) {
           auto p = payload.toMap();

@@ -172,7 +172,7 @@ AppDialog {
                         }
                     }
                 }
-                Label { visible: !!eqDialog.presetError; text: eqDialog.presetError; color: Theme.danger; font.pixelSize: 12 }
+                Label { visible: !!eqDialog.presetError; text: eqDialog.presetError; color: Theme.danger; font.pixelSize: Theme.fs(12) }
             }
         }
         RowLayout {
@@ -202,7 +202,7 @@ AppDialog {
                     Label {
                         text: modelData
                         color: Theme.muted
-                        font.pixelSize: 10
+                        font.pixelSize: Theme.fs(10)
                         Layout.alignment: Qt.AlignHCenter
                     }
                 }
@@ -217,20 +217,20 @@ AppDialog {
         }
         GridLayout {
             Layout.fillWidth: true; columns: 3; columnSpacing: 10; rowSpacing: 6
-            Label { text: Theme.t("player.eq.preamp"); color: Theme.muted; font.pixelSize: 12 }
+            Label { text: Theme.t("player.eq.preamp"); color: Theme.muted; font.pixelSize: Theme.fs(12) }
             AppSlider { id: preampSlider; objectName: "eqPreampSlider"; from: -12; to: 12; stepSize: 0.5; decimals: 1; suffix: " dB"; value: Number(app.settings.eqPreamp) || 0; Layout.fillWidth: true; onMoved: if (!pressed) eqDialog.commitDsp(); onPressedChanged: if (!pressed) eqDialog.commitDsp() }
-            Label { text: (preampSlider.value >= 0 ? "+" : "") + preampSlider.value.toFixed(1) + " dB"; color: Theme.muted; font.pixelSize: 11; Layout.preferredWidth: 52; horizontalAlignment: Text.AlignRight }
-            Label { text: Theme.t("player.eq.bass"); color: Theme.muted; font.pixelSize: 12 }
+            Label { text: (preampSlider.value >= 0 ? "+" : "") + preampSlider.value.toFixed(1) + " dB"; color: Theme.muted; font.pixelSize: Theme.fs(11); Layout.preferredWidth: 52; horizontalAlignment: Text.AlignRight }
+            Label { text: Theme.t("player.eq.bass"); color: Theme.muted; font.pixelSize: Theme.fs(12) }
             AppSlider { id: bassSlider; objectName: "eqBassSlider"; from: -12; to: 12; stepSize: 0.5; decimals: 1; suffix: " dB"; value: Number(app.settings.eqBass) || 0; Layout.fillWidth: true; onMoved: if (!pressed) eqDialog.commitDsp(); onPressedChanged: if (!pressed) eqDialog.commitDsp() }
-            Label { text: (bassSlider.value >= 0 ? "+" : "") + bassSlider.value.toFixed(1) + " dB"; color: Theme.muted; font.pixelSize: 11; Layout.preferredWidth: 52; horizontalAlignment: Text.AlignRight }
-            Label { text: Theme.t("player.eq.treble"); color: Theme.muted; font.pixelSize: 12 }
+            Label { text: (bassSlider.value >= 0 ? "+" : "") + bassSlider.value.toFixed(1) + " dB"; color: Theme.muted; font.pixelSize: Theme.fs(11); Layout.preferredWidth: 52; horizontalAlignment: Text.AlignRight }
+            Label { text: Theme.t("player.eq.treble"); color: Theme.muted; font.pixelSize: Theme.fs(12) }
             AppSlider { id: trebleSlider; objectName: "eqTrebleSlider"; from: -12; to: 12; stepSize: 0.5; decimals: 1; suffix: " dB"; value: Number(app.settings.eqTreble) || 0; Layout.fillWidth: true; onMoved: if (!pressed) eqDialog.commitDsp(); onPressedChanged: if (!pressed) eqDialog.commitDsp() }
-            Label { text: (trebleSlider.value >= 0 ? "+" : "") + trebleSlider.value.toFixed(1) + " dB"; color: Theme.muted; font.pixelSize: 11; Layout.preferredWidth: 52; horizontalAlignment: Text.AlignRight }
+            Label { text: (trebleSlider.value >= 0 ? "+" : "") + trebleSlider.value.toFixed(1) + " dB"; color: Theme.muted; font.pixelSize: Theme.fs(11); Layout.preferredWidth: 52; horizontalAlignment: Text.AlignRight }
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: Theme.separator }
         RowLayout {
             Layout.fillWidth: true; spacing: 6
-            Label { text: Theme.t("player.eq.autoEqTitle"); color: Theme.text; font.pixelSize: 13; font.weight: Font.Medium }
+            Label { text: Theme.t("player.eq.autoEqTitle"); color: Theme.text; font.pixelSize: Theme.fs(13); font.weight: Font.Medium }
             HelpButton { explanation: Theme.t("player.eq.autoEqHelp") }
         }
         RowLayout {
@@ -249,7 +249,7 @@ AppDialog {
                 app.autoEq.search(eqDialog.detectedHeadphone);
             }
         }
-        Label { visible: !!app.autoEq.status; text: app.autoEq.status; color: Theme.muted; font.pixelSize: 11; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+        Label { visible: !!app.autoEq.status; text: app.autoEq.status; color: Theme.muted; font.pixelSize: Theme.fs(11); wrapMode: Text.WordWrap; Layout.fillWidth: true }
         ListView {
             visible: (app.autoEq.results || []).length > 0; Layout.fillWidth: true; Layout.preferredHeight: visible ? Math.min(144, count * 36) : 0; clip: true
             Component.onCompleted: Theme.tuneScroll(this)

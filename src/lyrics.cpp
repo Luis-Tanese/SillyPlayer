@@ -692,7 +692,10 @@ void LyricsManager::fetchOnlineForTrack(const QVariantMap &track, bool force, bo
     emit changed();
     return;
   }
-  if (inFlightTracks.contains(id)) return;
+  if (inFlightTracks.contains(id)) {
+    if (!force || activeFetchForced) return;
+    inFlightTracks.remove(id);
+  }
   const qint64 now = QDateTime::currentMSecsSinceEpoch();
   if (!force && rateLimitedUntilMs > now) {
     m_loading = false;

@@ -87,8 +87,11 @@ signals:
   void wantsPlay();
   void loadedFile();
   void failed(bool hadStarted);
+  void diagnosticError(const QString &detail);
 
 private:
+  QString sourceSummary() const;
+  void setMpvError(const char *op, int rc, const QString &extra = {});
   mpv_handle *m = nullptr;
   bool videoEnabled = false;
   bool pitchFilterActive = false;
@@ -140,6 +143,8 @@ private:
   bool pitchFollows = false, pendingSeek = false, seekStarted = false;
   double seekTarget = 0, heldPosition = -1, resumeFloor = -1;
   quint64 mediaGeneration = 0, seekSerial = 0;
+  int64_t activeEntryId = 0;
+  bool awaitingStartFile = false;
   QElapsedTimer seekClock, anchorClock, syncClock;
   double lastEmittedPos = -1.0;
   int lastEmittedSecond = -1;

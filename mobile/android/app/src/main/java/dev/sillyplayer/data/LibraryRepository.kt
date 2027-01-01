@@ -1696,8 +1696,10 @@ class LibraryRepository(private val g: Graph) {
                 trashed += id
             } catch (e: Exception) {
                 if (!originalRemoved) {
-                    stored.delete()
-                    g.dao.deleteTrash(id)
+                    withContext(NonCancellable) {
+                        runCatching { stored.delete() }
+                        runCatching { g.dao.deleteTrash(id) }
+                    }
                 }
                 throw e
             }
@@ -1719,10 +1721,19 @@ class LibraryRepository(private val g: Graph) {
                 if (g.input(target.uri.toString()).use { it.sha256() } != entry.hash) {
                     error("Trash restore failed its checksum; original kept in Trash")
                 }
+                val meta = documentMeta(target.uri.toString())
+                val matchedRoot =
+                    g.prefs.state.value.musicDir.takeIf { it.isNotBlank() }?.let { dir ->
+                        g.dao.roots().firstOrNull { it.uri == dir }?.id.orEmpty()
+                    }.orEmpty()
                 val old = g.dao.track(entry.track) ?: error("Song record missing")
                 saveTrack(
                     old.copy(
                         uri = target.uri.toString(),
+                        root = matchedRoot.ifBlank { old.root },
+                        fileName = meta.name.ifBlank { old.fileName },
+                        size = if (meta.size > 0L) meta.size else old.size,
+                        modified = if (meta.modified > 0L) meta.modified else old.modified,
                         available = true,
                         deleted = false,
                         mergedInto = "",
@@ -1977,7 +1988,25 @@ class LibraryRepository(private val g: Graph) {
             require(old.hash.isBlank() || hash == old.hash) {
                 "The selected file is not an exact match"
             }
-            saveTrack(old.copy(uri = uri, available = true, deleted = false, hash = hash))
+            val meta = documentMeta(uri)
+            val matchedRoot =
+                g.dao.roots().firstOrNull { root ->
+                    val rootKey = documentKey(root.uri)
+                    uri.startsWith(root.uri) || (rootKey.isNotBlank() && documentKey(uri).startsWith(rootKey))
+                }?.id.orEmpty()
+            saveTrack(
+                old.copy(
+                    uri = uri,
+                    root = matchedRoot.ifBlank { old.root },
+                    fileName = meta.name.ifBlank { old.fileName },
+                    size = if (meta.size > 0L) meta.size else old.size,
+                    modified = if (meta.modified > 0L) meta.modified else old.modified,
+                    available = true,
+                    deleted = false,
+                    mergedInto = "",
+                    hash = hash,
+                )
+            )
         }
 }
 

@@ -698,6 +698,7 @@ internal class YouTubeInnerTube(
             }.getOrNull()
         }
         val master = fetchText(url) ?: return null
+        if (!master.trimStart('\uFEFF', ' ', '\t', '\r', '\n').startsWith("#EXTM3U")) return null
         val uriRegex = Regex("""URI="(https?://[^"]+)"""")
         val groupRegex = Regex("""GROUP-ID="([^"]+)"""")
         val audioLines =
@@ -723,6 +724,7 @@ internal class YouTubeInnerTube(
                 ?: master.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("https://") || it.startsWith("http://") }
                 ?: return url
         val mediaPlaylist = fetchText(variantUrl) ?: return null
+        if (!mediaPlaylist.trimStart('\uFEFF', ' ', '\t', '\r', '\n').startsWith("#EXTM3U")) return null
         val firstSegment =
             mediaPlaylist.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("https://") || it.startsWith("http://") }
                 ?: return if (chosenAudioLine != null) variantUrl else url

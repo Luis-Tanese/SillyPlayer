@@ -644,4 +644,29 @@ class YouTubeInnerTubeProbeTest {
             extractSignedIpFamily("https://example.com/audio.mp3?ip=203.0.113.10"),
         )
     }
+
+    @Test fun resolvePlayableHlsRejectsNonPlaylistHtmlResponse() {
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                when (request.path) {
+                    "/html" -> MockResponse().setResponseCode(200).setBody("<html><body>Captcha</body></html>")
+                    "/valid" -> MockResponse().setResponseCode(200).setBody("#EXTM3U\n#EXT-X-TARGETDURATION:5\nseg0.ts\n")
+                    else -> MockResponse().setResponseCode(404)
+                }
+        }
+        server.start()
+        try {
+            val http = OkHttpClient()
+            val transport = ExtractorTransport(http)
+            val innerTube = YouTubeInnerTube(http)
+            assertNull(innerTube.resolvePlayableHls(server.url("/html").toString(), "UA", transport, 2000L))
+            assertEquals(
+                server.url("/valid").toString(),
+                innerTube.resolvePlayableHls(server.url("/valid").toString(), "UA", transport, 2000L),
+            )
+        } finally {
+            server.shutdown()
+        }
+    }
 }

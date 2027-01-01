@@ -36,6 +36,7 @@ internal data class PortableSettings(
     val light: Boolean = false,
     val language: String = "system",
     val cropArtwork: Boolean = true,
+    val followSystemFontSize: Boolean = false,
     val master: Float = 100f,
     val onlineVolume: Float = 100f,
     val mode: Int = 0,
@@ -78,6 +79,7 @@ internal data class PortableSettings(
             light = light,
             language = language.ifBlank { prefs.language },
             cropArtwork = cropArtwork,
+            followSystemFontSize = followSystemFontSize,
             master = master.takeIf { it.isFinite() }?.coerceIn(0f, 300f) ?: prefs.master,
             onlineVolume = onlineVolume.takeIf { it.isFinite() }?.coerceIn(0f, 300f) ?: prefs.onlineVolume,
             mode = mode.coerceIn(0, 2),
@@ -112,6 +114,7 @@ internal data class PortableSettings(
                 light = prefs.light,
                 language = prefs.language,
                 cropArtwork = prefs.cropArtwork,
+                followSystemFontSize = prefs.followSystemFontSize,
                 master = prefs.master,
                 onlineVolume = prefs.onlineVolume,
                 mode = prefs.mode,
@@ -798,7 +801,13 @@ class LibraryRecovery(private val g: Graph) {
                 check(busy == 0 && (logFrames < 0 || checkpointed == logFrames)) {
                     "Database checkpoint incomplete (busy=$busy)"
                 }
-                g.context.getDatabasePath("library.sqlite3").copyTo(stage, overwrite = true)
+                // hold a write-blocking transaction during file copy so concurrent Room writes cannot tear the snapshot
+                writable.beginTransaction()
+                try {
+                    g.context.getDatabasePath("library.sqlite3").copyTo(stage, overwrite = true)
+                } finally {
+                    writable.endTransaction()
+                }
             }
         }
         SQLiteDatabase.openDatabase(stage.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { snap ->

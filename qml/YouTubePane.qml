@@ -20,7 +20,7 @@ FocusScope {
             const state = pane.sourceViews[pane.shownProvider] || {query: "", scroll: 0};
             query.text = state.query;
             shell.closeVideo();
-            Qt.callLater(function() { results.cancelFlick(); results.contentY = Math.max(0, Math.min(state.scroll, Math.max(0, results.contentHeight - results.height))); });
+            Qt.callLater(function() { if (!results) return; results.cancelFlick(); results.contentY = Math.max(0, Math.min(state.scroll, Math.max(0, results.contentHeight - results.height))); });
         }
     }
     function focusSearch() {
@@ -103,7 +103,7 @@ FocusScope {
             Label {
                 text: Theme.t("browse.searching", {provider: online.providerName})
                 color: Theme.muted
-                font.pixelSize: 12
+                font.pixelSize: Theme.fs(12)
             }
         }
         ColumnLayout {
@@ -115,7 +115,7 @@ FocusScope {
                 color: Theme.muted
                 Layout.topMargin: 12
                 Layout.bottomMargin: 8
-                font.pixelSize: 13
+                font.pixelSize: Theme.fs(13)
             }
             Repeater {
                 model: online.history
@@ -209,7 +209,7 @@ FocusScope {
                             anchors.margins: 6
                             visible: !!result.record.duration
                             width: durationLabel.implicitWidth + 10
-                            height: 21
+                            height: Math.max(21, durationLabel.implicitHeight + 6)
                             radius: 4
                             color: "#c0121218"
                             Label {
@@ -217,7 +217,7 @@ FocusScope {
                                 anchors.centerIn: parent
                                 text: app.time(result.record.duration || 0)
                                 color: "#f0f0f5"
-                                font.pixelSize: 10
+                                font.pixelSize: Theme.fs(10)
                             }
                         }
                     }
@@ -227,7 +227,7 @@ FocusScope {
                         Label {
                             text: result.record.title || Theme.t("common.unknownTitle")
                             color: Theme.text
-                            font.pixelSize: pane.width > 650 ? Theme.bodySize : 13
+                            font.pixelSize: pane.width > 650 ? Theme.bodySize : Theme.fs(13)
                             font.weight: Font.Medium
                             maximumLineCount: 2
                             wrapMode: Text.WordWrap
@@ -237,7 +237,7 @@ FocusScope {
                         Label {
                             text: result.record.channel || result.record.uploader || Theme.t("common.unknownArtist")
                             color: Theme.muted
-                            font.pixelSize: 12
+                            font.pixelSize: Theme.fs(12)
                             elide: Text.ElideRight
                             Layout.fillWidth: true
                         }
@@ -310,7 +310,7 @@ FocusScope {
                 Label {
                     text: app.time(youtubeSeek.displayedSeconds) + " / " + (youtubePlayer.duration > 0 ? app.time(youtubePlayer.duration) : "–:––")
                     color: Theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fs(11)
                 }
                 Item {
                     Layout.fillWidth: true
@@ -342,7 +342,7 @@ FocusScope {
                         objectName: "videoTitle"
                         text: online.details.track || online.details.title || (online.resolving ? Theme.t("browse.loadingAudio") : "")
                         color: Theme.text
-                        font.pixelSize: pane.width > 650 ? 19 : 16
+                        font.pixelSize: Theme.fs(pane.width > 650 ? 19 : 16)
                         font.weight: Font.DemiBold
                         maximumLineCount: 2
                         wrapMode: Text.WordWrap
@@ -352,7 +352,7 @@ FocusScope {
                     Label {
                         text: (online.details.artist || online.details.creator || Theme.t("common.unknownArtist")) + ((online.details.uploader || online.details.channel) ? " · " + Theme.t("browse.uploader", {name: online.details.uploader || online.details.channel}) : "")
                         color: Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                         elide: Text.ElideRight
                         Layout.fillWidth: true
                     }
@@ -377,7 +377,7 @@ FocusScope {
             visible: !!text && !shell.videoOpen && !online.busy
             wrapMode: Text.WordWrap
             color: Theme.muted
-            font.pixelSize: 12
+            font.pixelSize: Theme.fs(12)
         }
     }
 }

@@ -1,4 +1,5 @@
 #include "discordrpc.h"
+#include "source.h"
 #include "sourcetags.h"
 #include "tagcleanup.h"
 #include <QBuffer>
@@ -7,6 +8,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QHostAddress>
 #include <QHttpMultiPart>
 #include <QImage>
 #include <QJsonArray>
@@ -293,11 +295,25 @@ QVariantMap DiscordRpc::buildActivityPayload(const QVariantMap &track, bool play
     };
     activity["assets"] = assets;
 
-    // clickable "Listen on ..." button if we have a public source link
+    // clickable "Listen on ..." button only for public non-credentialed http/https links
     QString listenUrl;
-    if (sourceUrl.startsWith("https://", Qt::CaseInsensitive) ||
-        sourceUrl.startsWith("http://", Qt::CaseInsensitive)) {
-      listenUrl = sourceUrl;
+    if (Source::http(sourceUrl)) {
+      const QUrl parsed(sourceUrl);
+      const QString host = parsed.host().toLower();
+      QHostAddress addr;
+      const bool isPrivateIp = addr.setAddress(host) &&
+          (addr.isLoopback() || addr.isLinkLocal() ||
+           (addr.protocol() == QAbstractSocket::IPv4Protocol &&
+            (((addr.toIPv4Address() >> 24) == 10) ||
+             ((addr.toIPv4Address() >> 20) == (172u << 4 | 1u)) ||
+             ((addr.toIPv4Address() >> 16) == (192u << 8 | 168u)))) ||
+           (addr.protocol() == QAbstractSocket::IPv6Protocol &&
+            ((addr.toIPv6Address()[0] & 0xfe) == 0xfc ||
+             (addr.toIPv6Address()[0] == 0xfe && (addr.toIPv6Address()[1] & 0xc0) == 0x80))));
+      const bool isLocalHost = host.isEmpty() || host == "localhost" || !host.contains('.') ||
+                               host.endsWith(".local") || host.endsWith(".lan") ||
+                               host.endsWith(".home") || host.endsWith(".internal");
+      if (!isPrivateIp && !isLocalHost) listenUrl = sourceUrl;
     } else if (ytIdRe.match(videoId).hasMatch()) {
       listenUrl = QStringLiteral("https://www.youtube.com/watch?v=%1").arg(videoId);
     }

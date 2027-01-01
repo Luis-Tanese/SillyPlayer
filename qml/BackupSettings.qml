@@ -18,7 +18,7 @@ ColumnLayout {
             anchors.margins: Theme.cardPadding
             spacing: 8
             RowLayout {
-                Label { text: Theme.t("settings.backup.zipArchive"); color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
+                Label { text: Theme.t("settings.backup.zipArchive"); color: Theme.text; font.pixelSize: Theme.fs(15); font.weight: Font.Medium }
                 HelpButton { explanation: Theme.t("settings.backup.desc") }
             }
             Flow {
@@ -31,7 +31,7 @@ ColumnLayout {
                 visible: app.backup.state !== "Idle"
                 text: app.backup.message
                 color: app.backup.state === "Failed" ? Theme.danger : Theme.muted
-                font.pixelSize: 12
+                font.pixelSize: Theme.fs(12)
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
             }
@@ -49,7 +49,7 @@ ColumnLayout {
                     path: app.settings.musicDir
                 })
                 color: Theme.muted
-                font.pixelSize: 12
+                font.pixelSize: Theme.fs(12)
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
             }
@@ -57,7 +57,7 @@ ColumnLayout {
                 visible: (app.backup.state === "Backup ready" || app.backup.state === "Restore ready") && (app.backup.preview.omissions || []).length > 0
                 text: (app.backup.preview.omissions || []).map(item => (item.title || item.id) + ": " + item.reason).join("\n")
                 color: Theme.muted
-                font.pixelSize: 12
+                font.pixelSize: Theme.fs(12)
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
             }

@@ -128,7 +128,8 @@ QVariantMap hashPrepareBatch(const QVariantList &items, const QVariantMap &byPat
         if (!fi.isFile())
           continue;
         const auto cached = byPath[path].toMap();
-        if (cached["size"].toLongLong() == fi.size() &&
+        if (!cached.isEmpty() && !cached["hash"].toString().isEmpty() &&
+            cached["size"].toLongLong() == fi.size() &&
             cached["mtime"].toLongLong() == fi.lastModified().toMSecsSinceEpoch()) {
           cachedHashes.insert(path, {{"hash", cached["hash"].toString()},
                                      {"size", fi.size()},
@@ -853,6 +854,12 @@ bool SyncManager::commitPreparedResult(const QVariantMap &result, QString *error
                 .toMap();
         if (dirty["generation"] != item["generation"])
           continue;
+      } else {
+        // first-time scoped prep (generation 0) must not clobber or clear a concurrent local edit
+        if (!s->rows("SELECT 1 FROM sync_dirty WHERE entity=? AND key=? LIMIT 1",
+                     {item["entity"], item["key"]})
+                 .isEmpty())
+          continue;
       }
       if (item.value("hashFailed").toBool()) {
         ++deferred;
@@ -1173,18 +1180,20 @@ void SyncManager::handleScopedPull(QSslSocket *socket, const QStringList &reques
               return;
             }
             QString err;
-            const bool ok = commitPreparedResult(result, &err);
+            int committed = 0, deferred = 0;
+            const bool ok = commitPreparedResult(result, &err, &committed, &deferred);
             if (!ok) {
               emitStatus(true);
               if (connection) reply(connection, 500, {{"error", err.isEmpty() ? QStringLiteral("Could not prepare selected music") : err}});
               return;
             }
-            if (partial) {
-              message = QString("Preparing selected music (%1 remaining)").arg(qMax(0, totalNeed - 100));
+            if (partial || deferred > 0) {
+              const int left = partial ? qMax(1, totalNeed - 100) : deferred;
+              message = QString("Preparing selected music (%1 remaining)").arg(left);
               emitStatus(false);
               if (connection) {
                 reply(connection, 503,
-                      {{"error", QString("Preparing selected music (%1 remaining)").arg(qMax(0, totalNeed - 100))},
+                      {{"error", QString("Preparing selected music (%1 remaining)").arg(left)},
                        {"retry", true}});
               }
               return;
@@ -1450,11 +1459,23 @@ QVariantMap SyncManager::enableUsbSync() {
   }
   if (okCount == 0)
     return {{"ok", false}, {"message", lastErr.isEmpty() ? "Could not create USB sync tunnel" : lastErr}};
+  // auto-open a USB pairing code when no phone is paired yet so users arent told to tap a Sync button that doesnt exist yet
+  const bool hasPaired = !devices().isEmpty();
+  if (!hasPaired) {
+    pair(QStringLiteral("127.0.0.1"));
+    const QString base = okCount > 1
+        ? QString("USB sync ready on %1 devices (port %2) - scan the QR code below on your phone to pair, then tap Sync Now").arg(okCount).arg(activePort)
+        : QString("USB sync ready (port %1) - scan the QR code below on your phone to pair, then tap Sync Now").arg(activePort);
+    const QString msg = unauthorized > 0
+        ? base + QStringLiteral(" (another USB device still needs Allow USB Debugging)")
+        : base;
+    return {{"ok", true}, {"needsPairing", true}, {"message", msg}};
+  }
   if (okCount > 1)
-    return {{"ok", true}, {"message", QString("USB sync ready on %1 devices (port %2) - tap Sync on your phone").arg(okCount).arg(activePort)}};
+    return {{"ok", true}, {"message", QString("USB sync ready on %1 devices (port %2) - tap Sync Now on your phone").arg(okCount).arg(activePort)}};
   if (unauthorized > 0)
-    return {{"ok", true}, {"message", QString("USB sync ready (port %1) - tap Sync on your phone (another USB device still needs Allow USB Debugging)").arg(activePort)}};
-  return {{"ok", true}, {"message", QString("USB sync ready (port %1) - tap Sync on your phone").arg(activePort)}};
+    return {{"ok", true}, {"message", QString("USB sync ready (port %1) - tap Sync Now on your phone (another USB device still needs Allow USB Debugging)").arg(activePort)}};
+  return {{"ok", true}, {"message", QString("USB sync ready (port %1) - tap Sync Now on your phone").arg(activePort)}};
 }
 
 void SyncManager::resetLocalState() {

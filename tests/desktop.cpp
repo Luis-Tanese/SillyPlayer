@@ -1,4 +1,5 @@
 #include "app.h"
+#include "crashhandler.h"
 #include "artistsplit.h"
 #include "foldertree.h"
 #include "smartshuffle.h"
@@ -188,6 +189,16 @@ int main(int argc, char **argv) {
     const auto recorded = log.readAll();
     log.close();
     CHECK(recorded.count("HTTP 403") == 1 && !recorded.contains("secret") && !recorded.contains("private"));
+    // verify sanitizer preserves actionable qml/mpv details while scrubbing windows paths, tokens, and song titles
+    const QString sanitizedQml = ErrorLog::sanitize(
+        "qrc:/qml/ExpandedPlayer.qml:48: TypeError: Cannot read property 'showLyrics' of null");
+    CHECK(sanitizedQml.contains("qrc:/qml/ExpandedPlayer.qml:48") && sanitizedQml.contains("TypeError"));
+    const QString sanitizedMpv = ErrorLog::sanitize(
+        "mpv seek: unavailable (rc=-10, local .flac) C:\\Users\\Alice\\Music\\SecretTrack.flac Authorization: Token abcdef123456");
+    CHECK(sanitizedMpv.contains("mpv seek: unavailable") && sanitizedMpv.contains("<path:.flac>") &&
+          !sanitizedMpv.contains("Alice") && !sanitizedMpv.contains("SecretTrack") &&
+          !sanitizedMpv.contains("abcdef123456"));
+    CHECK(ErrorLog::sanitize("Song unavailable: My Private Song Name") == "song unavailable");
     CHECK(log.open(QIODevice::Append));
     log.write(recorded.repeated(2000));
     log.close();
@@ -196,8 +207,43 @@ int main(int argc, char **argv) {
     QFile copy(dir.filePath("export.txt"));
     CHECK(errors.exportTo(copy.fileName()) && copy.open(QIODevice::ReadOnly));
     CHECK(copy.size() <= 65536 && copy.readAll().contains("playback | unknown format"));
+    copy.close();
     errors.clean(now.addDays(8));
     CHECK(!log.exists());
+
+    // verify crash handler writes stack traces + breadcrumbs, detects unclean previous session, and embeds in export
+    QTemporaryDir crashDir;
+    CHECK(crashDir.isValid());
+    {
+      QFile staleSession(crashDir.filePath("session.active"));
+      CHECK(staleSession.open(QIODevice::WriteOnly));
+      staleSession.write("session=old123\nversion=1.5.3\nstarted=2026-12-30T10:00:00.000Z\npid=999\ngraphics=Software\n");
+      staleSession.close();
+    }
+    ErrorLog crashErrors(crashDir.filePath("errors.log"));
+    CrashHandler::install(crashDir.path(), "Software");
+    CrashHandler::beginSession(&crashErrors, "Software");
+    CrashHandler::breadcrumb("nav", "page=Settings C:\\Users\\Alice\\Music\\Song.mp3");
+    CrashHandler::recordFatal("qt.fatal", "fatal test error token=supersecret123");
+    const QString crashText = CrashHandler::readLastCrashReport();
+    CHECK(crashText.contains("fault=qt.fatal") && crashText.contains("stack:") &&
+          crashText.contains("breadcrumbs:") && crashText.contains("nav: page=Settings") &&
+          !crashText.contains("Alice") && !crashText.contains("supersecret123"));
+    QFile richExport(crashDir.filePath("rich-export.txt"));
+    CHECK(crashErrors.exportTo(richExport.fileName(), {"Window: 1160x800 (Windowed)"}, crashText,
+                               CrashHandler::recentBreadcrumbs()));
+    CHECK(richExport.open(QIODevice::ReadOnly));
+    const QByteArray richBytes = richExport.readAll();
+    richExport.close();
+    CHECK(richBytes.size() <= 65536 &&
+          richBytes.contains("--- Runtime Diagnostics ---") &&
+          richBytes.contains("Window: 1160x800 (Windowed)") &&
+          richBytes.contains("--- Last Crash Report ---") &&
+          richBytes.contains("--- Recent Activity ---") &&
+          richBytes.contains("previous session ended unexpectedly") &&
+          richBytes.contains("qt.fatal"));
+    CrashHandler::endSession();
+    CHECK(!QFileInfo::exists(crashDir.filePath("session.active")));
   }
   {
     Store store(dir.path()+"/local-sync.sqlite3");
@@ -749,6 +795,51 @@ int main(int argc, char **argv) {
       tapLogo(); CHECK(app.settings()["developerMode"].toBool() && devCard->isVisible());
       tapLogo(); CHECK(!app.settings()["developerMode"].toBool());
     }
+    // leaving Settings via real header clicks must keep nav tabs, category tabs, and Select clickable
+    {
+      auto findVisibleBtn = [&](const QString &text, const QString &objName = {}) -> QQuickItem* {
+        std::function<QQuickItem*(QQuickItem*)> walk = [&](QQuickItem *item) -> QQuickItem* {
+          if (!item || !item->isVisible()) return nullptr;
+          if (!objName.isEmpty() && item->objectName() == objName) return item;
+          if (!text.isEmpty() && item->property("text").toString() == text &&
+              item->metaObject()->indexOfSignal("clicked()") >= 0) return item;
+          for (auto *child : item->childItems())
+            if (auto *hit = walk(child)) return hit;
+          return nullptr;
+        };
+        return walk(window->contentItem());
+      };
+      auto clickReal = [&](QQuickItem *item) {
+        CHECK(item);
+        const QPointF pt = item->mapToScene(item->boundingRect().center());
+        for (const auto type : {QEvent::MouseMove, QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+          const auto btn = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+          const auto btns = type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton;
+          QMouseEvent ev(type, pt, window->mapToGlobal(pt.toPoint()), btn, btns, Qt::NoModifier);
+          QCoreApplication::sendEvent(window, &ev);
+          gui.processEvents();
+        }
+        settle();
+      };
+      clickReal(findVisibleBtn(app.i18n.t("nav.music")));
+      CHECK(window->property("page").toString() == "Music");
+      CHECK(!window->findChild<QObject*>("settingsPane"));
+      auto musicPane = window->findChild<QQuickItem*>("musicPane");
+      CHECK(musicPane);
+      clickReal(findVisibleBtn({}, "selectSongs"));
+      CHECK(musicPane->property("selectionMode").toBool());
+      clickReal(findVisibleBtn({}, "musicNav-Playlists"));
+      CHECK(musicPane->property("tab").toString() == "Playlists" && !musicPane->property("selectionMode").toBool());
+      clickReal(findVisibleBtn({}, "musicNav-Songs"));
+      CHECK(musicPane->property("tab").toString() == "Songs");
+      clickReal(findVisibleBtn(app.i18n.t("nav.browse")));
+      CHECK(window->property("page").toString() == "Browse");
+      clickReal(findVisibleBtn(app.i18n.t("nav.me")));
+      CHECK(window->property("page").toString() == "Me!");
+      clickReal(findVisibleBtn(app.i18n.t("nav.music")));
+      CHECK(window->property("page").toString() == "Music");
+      window->setProperty("page", "Settings"); settle();
+    }
     // security checks: locale import validation, font magic header guard, scrobbler URL hardening, AutoEQ traversal guard
     {
       const QString fakeFont = dir.path() + "/fake.ttf";
@@ -763,8 +854,38 @@ int main(int argc, char **argv) {
       CHECK(!app.i18n.importLocaleFile(badLocale)["ok"].toBool());
       CHECK(Scrobbler::normalizeBaseUrl("http://public.example.com") == "https://public.example.com");
       CHECK(Scrobbler::normalizeBaseUrl("http://192.168.1.25:42010/") == "http://192.168.1.25:42010");
+      CHECK(Scrobbler::normalizeBaseUrl("http://maloja.local:42010/") == "http://maloja.local:42010");
+      CHECK(Scrobbler::normalizeBaseUrl("https://listenbrainz.org") == "https://api.listenbrainz.org");
+      CHECK(Scrobbler::normalizeBaseUrl("https://www.listenbrainz.org/settings") == "https://api.listenbrainz.org");
+      CHECK(Scrobbler::normalizeBaseUrl("https://api.listenbrainz.org/1/submit-listens") == "https://api.listenbrainz.org");
+      CHECK(Scrobbler::normalizeBaseUrl("https://my.server/apis/listenbrainz/1") == "https://my.server/apis/listenbrainz");
       CHECK(Scrobbler::normalizeBaseUrl("http://user:pass@evil.example") == "https://api.listenbrainz.org");
+      CHECK(Scrobbler::sanitizeToken("  Token abc-123\r\n") == "abc-123");
+      CHECK(Scrobbler::sanitizeToken("token xyz-789") == "xyz-789");
       CHECK(AutoEq::parseIndex("- [Evil](../secret/path)\n- [Good](./oratory1990/over-ear/HD%20600)").size() == 1);
+      // system font scaling defaults off and clamps cleanly across small and large os scales
+      CHECK(!app.settings()["followSystemFontSize"].toBool());
+      CHECK(!app.fonts.followSystemFontSize());
+      CHECK(std::abs(app.fonts.fontScale() - 1.0) < 0.001);
+      CHECK(std::abs(FontManager::clampFontScale(0.4) - 0.75) < 0.001);
+      CHECK(std::abs(FontManager::clampFontScale(3.0) - 2.0) < 0.001);
+      CHECK(std::abs(FontManager::parseFontScaleFromName("Ubuntu 14", 11.0) - 1.27) < 0.02);
+      CHECK(std::abs(FontManager::parseFontScaleFromName("Noto Sans 8", 10.0) - 0.80) < 0.01);
+      CHECK(std::abs(FontManager::parseKdeFontScale("Noto Sans,15,-1,5,400,0,0,0,0,0", 10.0) - 1.50) < 0.01);
+      qputenv("SILLYPLAYER_SYSTEM_FONT_SCALE", "1.5");
+      app.fonts.refreshSystemScale();
+      CHECK(std::abs(app.fonts.systemFontScale() - 1.5) < 0.001);
+      CHECK(std::abs(app.fonts.fontScale() - 1.0) < 0.001);
+      app.setSetting("followSystemFontSize", true);
+      CHECK(app.fonts.followSystemFontSize());
+      CHECK(std::abs(app.fonts.fontScale() - 1.5) < 0.001);
+      qputenv("SILLYPLAYER_SYSTEM_FONT_SCALE", "0.85");
+      app.fonts.refreshSystemScale();
+      CHECK(std::abs(app.fonts.fontScale() - 0.85) < 0.001);
+      app.setSetting("followSystemFontSize", false);
+      qunsetenv("SILLYPLAYER_SYSTEM_FONT_SCALE");
+      app.fonts.refreshSystemScale();
+      CHECK(std::abs(app.fonts.fontScale() - 1.0) < 0.001);
     }
     if(qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR")) window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/about-reliability.png");
     if(qEnvironmentVariableIsSet("SILLYPLAYER_QA_DIR")) window->grabWindow().save(qEnvironmentVariable("SILLYPLAYER_QA_DIR")+"/settings.png");
@@ -1700,11 +1821,39 @@ int main(int argc, char **argv) {
       CHECK(usbRes.contains("ok") && usbRes.contains("message"));
       // test on an ephemeral port so desktop_tests passes even while SillyPlayer is open on port 43817
       {
-        SyncManager ephemeralSync(&store, nullptr, 0);
+        QTemporaryDir usbDir;
+        Store usbStore(usbDir.path() + "/usb.sqlite3");
+        SyncManager ephemeralSync(&usbStore, nullptr, 0);
         ephemeralSync.setEnabled(true);
         CHECK(ephemeralSync.enabled() && ephemeralSync.addresses().contains("127.0.0.1"));
         ephemeralSync.pair("127.0.0.1");
         CHECK(ephemeralSync.pairingLink().contains("127.0.0.1%3A") || ephemeralSync.pairingLink().contains("127.0.0.1:"));
+#ifndef Q_OS_WIN
+        // fake adb executable exercises unpaired vs paired USB sync messages and auto-QR generation
+        const QString fakeAdb = usbDir.path() + "/adb";
+        QFile adbFile(fakeAdb);
+        CHECK(adbFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        adbFile.write("#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  printf 'List of devices attached\\nSERIAL1\\tdevice\\n'\n  exit 0\nfi\nexit 0\n");
+        adbFile.close();
+        CHECK(adbFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        CHECK(ephemeralSync.setAdbPath(fakeAdb));
+        ephemeralSync.setEnabled(false);
+        ephemeralSync.setEnabled(true);
+        CHECK(ephemeralSync.pairingLink().isEmpty());
+        const auto unpairedUsb = ephemeralSync.enableUsbSync();
+        CHECK(unpairedUsb["ok"].toBool() && unpairedUsb["needsPairing"].toBool());
+        CHECK(unpairedUsb["message"].toString().contains("scan the QR code", Qt::CaseInsensitive));
+        CHECK(!ephemeralSync.pairingLink().isEmpty() && !ephemeralSync.pairingQr().isEmpty());
+        CHECK(ephemeralSync.pairingLink().contains("127.0.0.1"));
+        // once a phone is paired, USB sync skips auto-pairing and points straight to Sync Now
+        CHECK(usbStore.exec("INSERT INTO sync_peers(id,name,token,lastSeen,ack) VALUES('peer-1','Test Phone','00',0,0)"));
+        ephemeralSync.setEnabled(false);
+        ephemeralSync.setEnabled(true);
+        const auto pairedUsb = ephemeralSync.enableUsbSync();
+        CHECK(pairedUsb["ok"].toBool() && !pairedUsb["needsPairing"].toBool());
+        CHECK(pairedUsb["message"].toString().contains("tap Sync Now", Qt::CaseInsensitive));
+        CHECK(ephemeralSync.pairingLink().isEmpty());
+#endif
         ephemeralSync.shutdown();
       }
       const auto parsedAdb = SyncManager::parseAdbDevices(
@@ -2109,6 +2258,67 @@ int main(int argc, char **argv) {
       pump(150);
       CHECK(acceptedSingles == (QStringList{"Keep 1"}));
       CHECK(fixApp.scrobbler.queuedCount() == 2);
+
+      // ListenBrainz validate-token strips "Token " prefix, omits Content-Type on GET, and reads both message and error fields
+      {
+        QTcpServer valServer;
+        CHECK(valServer.listen(QHostAddress::LocalHost, 0));
+        QByteArray lastReq;
+        int valMode = 0; // 0=valid, 1=invalid message, 2=400 error key
+        QObject::connect(&valServer, &QTcpServer::newConnection, &valServer, [&] {
+          while (auto *sock = valServer.nextPendingConnection()) {
+            QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, &lastReq, &valMode] {
+              lastReq = sock->readAll();
+              QByteArray resp;
+              if (valMode == 0)
+                resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"code\":200,\"valid\":true,\"user_name\":\"alice\"}";
+              else if (valMode == 1)
+                resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"code\":200,\"valid\":false,\"message\":\"Token invalid.\"}";
+              else
+                resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"code\":400,\"error\":\"Missing auth token\"}";
+              sock->write(resp);
+              sock->disconnectFromHost();
+            });
+            QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
+          }
+        });
+        fixStore.setSetting("listenBrainzUrl", QString("http://127.0.0.1:%1/1/submit-listens").arg(valServer.serverPort()));
+        fixStore.setSetting("listenBrainzToken", "Token secret-abc");
+        fixApp.scrobbler.testListenBrainz();
+        QElapsedTimer w; w.start();
+        while (fixApp.scrobbler.lbBusy() && w.elapsed() < 5000) pump(15);
+        CHECK(!fixApp.scrobbler.lbBusy() && !fixApp.scrobbler.lbError());
+        CHECK(fixApp.scrobbler.lbStatus() == "Connected to ListenBrainz as alice");
+        CHECK(lastReq.contains("GET /1/validate-token"));
+        CHECK(lastReq.toLower().contains("authorization: token secret-abc"));
+        CHECK(!lastReq.toLower().contains("content-type:"));
+        CHECK(lastReq.toLower().contains("user-agent: sillyplayer/"));
+
+        valMode = 1;
+        fixApp.scrobbler.testListenBrainz();
+        w.restart();
+        while (fixApp.scrobbler.lbBusy() && w.elapsed() < 5000) pump(15);
+        CHECK(!fixApp.scrobbler.lbBusy() && fixApp.scrobbler.lbError());
+        CHECK(fixApp.scrobbler.lbStatus() == "Token invalid.");
+
+        valMode = 2;
+        fixApp.scrobbler.testListenBrainz();
+        w.restart();
+        while (fixApp.scrobbler.lbBusy() && w.elapsed() < 5000) pump(15);
+        CHECK(!fixApp.scrobbler.lbBusy() && fixApp.scrobbler.lbError());
+        CHECK(fixApp.scrobbler.lbStatus() == "Missing auth token");
+
+        fixStore.setSetting("listenBrainzToken", "");
+        fixApp.scrobbler.testListenBrainz();
+        CHECK(fixApp.scrobbler.lbError() && fixApp.scrobbler.lbStatus().contains("token"));
+
+        // Last.fm missing credentials reports inline error without staying busy
+        fixStore.setSetting("lastFmApiKey", "");
+        fixStore.setSetting("lastFmApiSecret", "");
+        fixApp.scrobbler.authenticateLastFm("user", "pass");
+        CHECK(!fixApp.scrobbler.lfmBusy() && fixApp.scrobbler.lfmError());
+        CHECK(fixApp.scrobbler.lfmStatus().contains("API key"));
+      }
       fixStore.setSetting("listenBrainzEnabled", false);
       fixApp.scrobbler.reloadSettings();
     }
@@ -3433,30 +3643,13 @@ int main(int argc, char **argv) {
         CHECK(olderIgnored["updatedAt"].toLongLong() == 300);
       }
 
-      // /sync/v1/presets respects opt-in syncShuffleBlacklist, remaps aliased track ids, and handles LWW removals
+      // /sync/v1/presets honors the phone's Music to Sync choice, remaps aliased track ids, and handles LWW removals
       {
         syncStore.setSetting("excludedShuffleTracks", QStringList{"desk-orig"});
         syncStore.setSetting("excludedShuffleArtists", QStringList{"Local Artist"});
         syncStore.setSetting("shuffleBlacklistUpdatedAt", 1000);
-        CHECK(!sync.syncShuffleBlacklist());
         int blacklistSignals = 0;
         QObject::connect(&sync, &SyncManager::shuffleBlacklistChanged, &sync, [&] { ++blacklistSignals; });
-
-        const QByteArray offResp = sendTls(
-            "POST", "/sync/v1/presets",
-            QJsonDocument(QJsonObject{
-                {"eqPresets", QJsonArray{}},
-                {"shuffleBlacklist", QJsonObject{{"tracks", QJsonArray{"phone-x"}}, {"artists", QJsonArray{"Phone Artist"}}, {"updatedAt", 5000}}},
-            }).toJson(QJsonDocument::Compact),
-            {}, credential);
-        CHECK(offResp.startsWith("HTTP/1.1 200"));
-        const auto offBody = parseJsonBody(offResp);
-        CHECK(!offBody.contains("shuffleBlacklist"));
-        CHECK(syncStore.setting("excludedShuffleTracks").toStringList() == QStringList({"desk-orig"}));
-        CHECK(blacklistSignals == 0);
-
-        sync.setSyncShuffleBlacklist(true);
-        CHECK(sync.syncShuffleBlacklist());
 
         // older phone or opted-out phone omitting shuffleBlacklist leaves desktop unchanged
         const QByteArray noFieldResp = sendTls(
@@ -3466,8 +3659,9 @@ int main(int argc, char **argv) {
         CHECK(noFieldResp.startsWith("HTTP/1.1 200"));
         CHECK(!parseJsonBody(noFieldResp).contains("shuffleBlacklist"));
         CHECK(syncStore.setting("excludedShuffleTracks").toStringList() == QStringList({"desk-orig"}));
+        CHECK(blacklistSignals == 0);
 
-        // enabled on both sides: remap aliased phone track id to canonical desktop id and apply newer blacklist
+        // phone opted in via Music to Sync modal: remap aliased phone track id to canonical desktop id and apply newer blacklist
         CHECK(syncStore.exec(
             "INSERT OR REPLACE INTO sync_aliases(peer,entity,remote,canonical) VALUES(?,'tracks','phone-alias-1','desk-canon-1')",
             {peerId}));
@@ -3545,7 +3739,204 @@ int main(int argc, char **argv) {
         CHECK(SyncManager::findAdbExecutable(syncStore.setting("adbPath").toString()) == QFileInfo(fakeAdb).absoluteFilePath());
       }
 
+      // reject null counter/play tombstones, foreign play overwrites, unreferenced blob uploads, and merge lyrics without conflicts
+      {
+        const auto nullCounter = sync.exchange(
+            peerId,
+            QVariantList{QVariantMap{{"opId", "bad-cnt-1"}, {"entity", "counters"}, {"key", "dev:t1"}, {"base", 0}, {"payload", QVariant()}}},
+            true);
+        CHECK(nullCounter["results"].toList().value(0).toMap()["status"].toString() == "error");
+
+        const auto nullPlay = sync.exchange(
+            peerId,
+            QVariantList{QVariantMap{{"opId", "bad-play-1"}, {"entity", "plays"}, {"key", "sess-null"}, {"base", 0}, {"payload", QVariant()}}},
+            true);
+        CHECK(nullPlay["results"].toList().value(0).toMap()["status"].toString() == "error");
+
+        CHECK(syncStore.exec("INSERT OR REPLACE INTO sync_entities(entity,key,revision,payload,author) VALUES('plays','sess-owned',50,?,'other-peer')",
+                             {QString::fromUtf8(QJsonDocument(QJsonObject{{"session", "sess-owned"}, {"track", "rev-track"}, {"playedAt", 1000}}).toJson(QJsonDocument::Compact))}));
+        const auto stealPlay = sync.exchange(
+            peerId,
+            QVariantList{QVariantMap{{"opId", "bad-play-2"}, {"entity", "plays"}, {"key", "sess-owned"}, {"base", 0},
+                                     {"payload", QVariantMap{{"session", "sess-owned"}, {"track", "rev-track"}, {"playedAt", 2000}}}}},
+            true);
+        CHECK(stealPlay["results"].toList().value(0).toMap()["status"].toString() == "error");
+
+        // unreferenced blob hash must be rejected with 400 before staging to disk
+        const QByteArray unrefBytes("not-referenced-anywhere");
+        const QString unrefHash = QString::fromLatin1(QCryptographicHash::hash(unrefBytes, QCryptographicHash::Sha256).toHex());
+        const QByteArray unrefResp = sendTls("PUT", "/sync/v1/blobs/" + unrefHash.toLatin1(), unrefBytes, uploadHeaders, credential);
+        CHECK(unrefResp.startsWith("HTTP/1.1 400"));
+
+        // concurrent lyrics updates merge deterministically instead of opening manual sync_conflicts
+        CHECK(syncStore.exec(
+            "INSERT OR REPLACE INTO track_lyrics(track,lyrics,isSynced,source,offsetMs,picked,suppressed,fetchedAt,updatedAt) "
+            "VALUES('rev-track','Auto lyrics',0,'lrclib',0,0,0,100,100)"));
+        CHECK(syncStore.exec("INSERT OR REPLACE INTO sync_entities(entity,key,revision,payload,author) VALUES('lyrics','rev-track',60,?,?)",
+                             {QString::fromUtf8(QJsonDocument(QJsonObject{{"track", "rev-track"}, {"lyrics", "Auto lyrics"}, {"picked", false}, {"updatedAt", 100}}).toJson(QJsonDocument::Compact)), libId}));
+        const auto lyrMerge = sync.exchange(
+            peerId,
+            QVariantList{QVariantMap{{"opId", "lyr-merge-1"}, {"entity", "lyrics"}, {"key", "rev-track"}, {"base", 1},
+                                     {"payload", QVariantMap{{"track", "rev-track"}, {"lyrics", "Manual phone lyrics"}, {"isSynced", false},
+                                                             {"source", "manual"}, {"offsetMs", 0}, {"picked", true}, {"suppressed", false},
+                                                             {"fetchedAt", 200}, {"updatedAt", 200}}}}},
+            true);
+        const auto lyrRes = lyrMerge["results"].toList().value(0).toMap();
+        CHECK(lyrRes["status"].toString() == "applied");
+        CHECK(syncStore.rows("SELECT id FROM sync_conflicts WHERE entity='lyrics' AND key='rev-track'").isEmpty());
+        const auto mergedLyr = syncStore.rows("SELECT lyrics,picked FROM track_lyrics WHERE track='rev-track'").value(0).toMap();
+        CHECK(mergedLyr["lyrics"].toString() == "Manual phone lyrics" && mergedLyr["picked"].toInt() == 1);
+      }
+
       sync.shutdown();
+    }
+
+    // audit regressions: Scrobbler IPv6 URL, DiscordRpc listenUrl guard, I18n single-pass, DesktopRecovery saveNow race, Listening per-track ms, AppCheck modelDriven + real pointer clicks
+    {
+      CHECK(Scrobbler::normalizeBaseUrl("http://[2001:db8::1]") == "https://[2001:db8::1]");
+      CHECK(Scrobbler::normalizeBaseUrl("http://[::1]:8080") == "http://[::1]:8080");
+      CHECK(Scrobbler::normalizeBaseUrl("http://fd.example.com") == "https://fd.example.com");
+
+      const auto privActivity = DiscordRpc::buildActivityPayload(
+          {{"title", "Track"}, {"artist", "Artist"}, {"sourceUrl", "http://127.0.0.1:8080/secret"}},
+          true, 10.0, 120.0, 1700000000000LL, 1234, "n1");
+      const auto privButtons = privActivity["args"].toMap()["activity"].toMap()["buttons"].toList();
+      CHECK(privButtons.isEmpty());
+      const auto pubActivity = DiscordRpc::buildActivityPayload(
+          {{"title", "Track"}, {"artist", "Artist"}, {"sourceUrl", "https://www.youtube.com/watch?v=jNQXAC9IVRw"}},
+          true, 10.0, 120.0, 1700000000000LL, 1234, "n2");
+      const auto pubButtons = pubActivity["args"].toMap()["activity"].toMap()["buttons"].toList();
+      CHECK(pubButtons.size() == 1);
+
+      CHECK(I18n::interpolate("{a} - {b}", {{"a", "{b}"}, {"b", "SAFE"}}) == "{b} - SAFE");
+
+      // DesktopRecovery saveNow while async save is running clears saving cleanly
+      Store recStore(dir.path() + "/bugfix-rec.sqlite3");
+      const QString recMusicDir = dir.path() + "/bugfix-rec-music";
+      CHECK(QDir().mkpath(recMusicDir));
+      CHECK(recStore.exec("INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto) VALUES('r1',?,'T','A',1,1,0,'')",
+                          {recMusicDir + "/r1.wav"}));
+      DesktopRecovery rec(&recStore);
+      rec.setFolderProvider([&] { return recMusicDir; });
+      rec.requestSave();
+      const auto saveRes = rec.saveNow(true);
+      CHECK(saveRes["ok"].toBool());
+      CHECK(!rec.saving());
+      rec.shutdown();
+
+      // Listening keeps pending milliseconds per track across remap
+      Store lstStore(dir.path() + "/bugfix-lst.sqlite3");
+      const QString lstFile = dir.path() + "/lst-a.wav";
+      writeBytes(lstFile, wave);
+      CHECK(lstStore.exec("INSERT INTO tracks(id,path,title,artist,duration,available,deleted,mergedInto) VALUES('lst-a',?,'A','Art',60,1,0,'')", {lstFile}));
+      Listening lst(&lstStore, nullptr);
+      lst.begin("lst-a", false);
+      ListeningSample s0{1, 1, 0.0, 60.0, true, 1.0};
+      ListeningSample s1{1, 1, 5.0, 60.0, true, 1.0};
+      lst.observe(s0, 1000, 100000);
+      lst.observe(s1, 6000, 105000);
+      lst.remapTracks({{"lst-a", "lst-canon"}});
+      const auto cntRow = lstStore.rows("SELECT milliseconds FROM sync_counters WHERE component='lst-canon'").value(0).toMap();
+      CHECK(cntRow["milliseconds"].toLongLong() == 5000);
+      lst.shutdown();
+
+      // AppCheck modelDriven keeps declarative checked binding intact after a real mouse click, and header nav buttons respond after Settings teardown + GC
+      Store clickStore(dir.path() + "/bugfix-clicks.sqlite3");
+      App clickApp(&clickStore, dir.path() + "/bugfix-clicks-cache");
+      QQmlApplicationEngine clickEngine;
+      QQmlEngine::setObjectOwnership(&clickApp, QQmlEngine::CppOwnership);
+      clickEngine.rootContext()->setContextProperty("app", &clickApp);
+      clickEngine.rootContext()->setContextProperty("i18n", &clickApp.i18n);
+      clickEngine.rootContext()->setContextProperty("library", &clickApp.library);
+      clickEngine.rootContext()->setContextProperty("music", &clickApp.music);
+      clickEngine.rootContext()->setContextProperty("youtubePlayer", &clickApp.youtube);
+      clickEngine.rootContext()->setContextProperty("online", &clickApp.online);
+      clickEngine.rootContext()->setContextProperty("catalogue", &clickApp.catalogue);
+      clickEngine.rootContext()->setContextProperty("trayAvailable", false);
+      clickEngine.load(QUrl("qrc:/qml/Main.qml"));
+      CHECK(!clickEngine.rootObjects().isEmpty());
+      auto *cwin = qobject_cast<QQuickWindow *>(clickEngine.rootObjects().first());
+      CHECK(cwin);
+      cwin->show();
+      pump(150);
+
+      auto sendClick = [&](QQuickItem *item) {
+        CHECK(item && item->isVisible());
+        const QPointF pos = item->mapToScene(item->boundingRect().center());
+        for (auto type : {QEvent::MouseMove, QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+          const auto btn = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+          QMouseEvent ev(type, pos, cwin->mapToGlobal(pos.toPoint()), btn,
+                         type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+          QCoreApplication::sendEvent(cwin, &ev);
+          gui.processEvents();
+        }
+      };
+
+      // open Settings, bounce back to Music, force deferred delete + GC, then click real nav and MusicPane tabs
+      cwin->setProperty("page", "Settings");
+      pump(120);
+      cwin->setProperty("page", "Music");
+      pump(120);
+      QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+      clickEngine.collectGarbage();
+      pump(80);
+
+      auto findButtonByText = [&](const QString &label) -> QQuickItem * {
+        QList<QQuickItem *> stack{cwin->contentItem()};
+        while (!stack.isEmpty()) {
+          auto *item = stack.takeLast();
+          if (!item) continue;
+          if (item->isVisible() && item->property("text").toString() == label && item->metaObject()->indexOfSignal("clicked()") >= 0)
+            return item;
+          const auto children = item->childItems();
+          for (auto *ch : children) stack.append(ch);
+        }
+        return nullptr;
+      };
+      sendClick(findButtonByText("Playlists"));
+      pump(50);
+      auto *cMusic = cwin->findChild<QObject *>("musicPane");
+      CHECK(cMusic && cMusic->property("tab").toString() == "Playlists");
+      sendClick(findButtonByText("Songs"));
+      pump(50);
+      CHECK(cMusic->property("tab").toString() == "Songs");
+      sendClick(findButtonByText("Browse"));
+      pump(80);
+      CHECK(cwin->property("page").toString() == "Browse");
+      sendClick(findButtonByText("Music"));
+      pump(80);
+      CHECK(cwin->property("page").toString() == "Music");
+
+      // verify AppCheck with modelDriven: true does not sever its checked binding on click
+      QQmlComponent chkComp(&clickEngine);
+      chkComp.setData(
+          "import QtQuick\n"
+          "import 'qrc:/qml'\n"
+          "Item {\n"
+          "  id: host\n"
+          "  width: 60; height: 40\n"
+          "  property bool extChecked: false\n"
+          "  property int clicks: 0\n"
+          "  AppCheck { id: box; objectName: 'mdBox'; anchors.centerIn: parent; modelDriven: true; checked: host.extChecked; onClicked: host.clicks++ }\n"
+          "}",
+          QUrl("qrc:/qml/ModelDrivenTest.qml"));
+      CHECK(chkComp.status() == QQmlComponent::Ready);
+      QScopedPointer<QObject> chkObj(chkComp.create(clickEngine.rootContext()));
+      auto *chkHost = qobject_cast<QQuickItem *>(chkObj.data());
+      CHECK(chkHost);
+      chkHost->setParentItem(cwin->contentItem());
+      pump(40);
+      auto *mdBox = chkHost->findChild<QQuickItem *>("mdBox");
+      CHECK(mdBox);
+      sendClick(mdBox);
+      pump(20);
+      CHECK(chkHost->property("clicks").toInt() == 1);
+      CHECK(!mdBox->property("checked").toBool());
+      chkHost->setProperty("extChecked", true);
+      pump(20);
+      CHECK(mdBox->property("checked").toBool());
+      chkHost->setParentItem(nullptr);
+      clickApp.shutdown();
     }
   }
   puts("Desktop regression checks passed");

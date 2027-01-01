@@ -62,7 +62,7 @@ ColumnLayout {
                 }
                 text: pane.shell ? pane.shell.displayJobState(modelData.state) : (modelData.state || "")
                 color: Theme.muted
-                font.pixelSize: 12
+                font.pixelSize: Theme.fs(12)
                 Layout.topMargin: 8
             }
             RowLayout {
@@ -80,7 +80,7 @@ ColumnLayout {
                         text: (modelData.provider === "soundcloud" ? "SoundCloud · " : modelData.provider === "spotify" ? "Spotify · " : modelData.provider === "direct" ? Theme.t("browse.directLink") + " · " : "YouTube · ") + modelData.kind + " · " + modelData.destination
                         color: Theme.muted
                         elide: Text.ElideMiddle
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fs(11)
                         Layout.fillWidth: true
                     }
                 }
@@ -140,7 +140,7 @@ ColumnLayout {
                 visible: !!modelData.stage
                 text: modelData.stage || ""
                 color: Theme.muted
-                font.pixelSize: 11
+                font.pixelSize: Theme.fs(11)
             }
             RowLayout {
                 Layout.fillWidth: true
@@ -150,7 +150,7 @@ ColumnLayout {
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
                     text: modelData.kind === "Video" ? Theme.t("downloads.videoUnsupported") : (modelData.error || "").split("\n").filter(l => l.includes("ERROR:")).slice(-1)[0] || (modelData.error || Theme.t("downloads.failedFallback")).split("\n")[0]
-                    color: Theme.danger; elide: Text.ElideRight; font.pixelSize: 11
+                    color: Theme.danger; elide: Text.ElideRight; font.pixelSize: Theme.fs(11)
                 }
                 FlatButton {
                     text: Theme.t("common.details"); glyph: "info"

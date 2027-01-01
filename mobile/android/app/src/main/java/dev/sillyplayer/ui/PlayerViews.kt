@@ -12,6 +12,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -282,7 +283,9 @@ fun ExpandedPlayer(
     val duration =
         if (state.owner == "music") state.duration else ((track?.duration ?: 0.0) * 1000).toLong()
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val lyricsHeight = (maxHeight - 260.dp).coerceAtLeast(220.dp)
+        val fontScale = LocalDensity.current.fontScale
+        val extraControls = ((fontScale - 1f).coerceAtLeast(0f) * 64f).dp
+        val lyricsHeight = (maxHeight - 260.dp - extraControls).coerceAtLeast(180.dp)
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -1059,7 +1062,8 @@ fun EqualizerDialog(g: Graph, onDismiss: () -> Unit) {
                     g.task {
                         try {
                             val profile = g.autoEq.fetchProfile(entry)
-                            val next = dsp.copy(enabled = true, gains = normalizeEqGains(profile.gains), preampDb = profile.preampDb)
+                            val latest = g.prefs.state.value.toEqSettings()
+                            val next = latest.copy(enabled = true, gains = normalizeEqGains(profile.gains), preampDb = profile.preampDb)
                             val now = System.currentTimeMillis()
                             val trimmed = profile.name.trim()
                             val reserved = (builtins.keys + "Custom").any { it.equals(trimmed, ignoreCase = true) }

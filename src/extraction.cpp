@@ -220,7 +220,6 @@ void ExtractionService::finish(const QString &k, const QVariantMap &d, const QSt
     pruneExpired();
     const auto bytes = memoryCost(d);
     if (until > 0 && bytes <= 2 * 1024 * 1024) {
-      if (cache.size() >= 32) cache.remove(cache.keys().last());
       cache.insert(k.startsWith("verified:") ? k.mid(9) : k,
                    new Cached{d, until, clock.elapsed()}, qMax(1, int(bytes)));
       if (!expiry.isActive()) expiry.start();

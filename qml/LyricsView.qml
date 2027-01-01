@@ -85,7 +85,7 @@ Rectangle {
             Label {
                 Layout.fillWidth: true
                 color: Theme.muted
-                font.pixelSize: 12
+                font.pixelSize: Theme.fs(12)
                 elide: Text.ElideRight
                 text: view.manager.hasLyrics
                       ? Theme.t(view.manager.synced ? "player.lyrics.synced" : "player.lyrics.plain") + (view.sourceLabel ? "  ·  " + view.sourceLabel : "")
@@ -150,7 +150,7 @@ Rectangle {
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap
                             color: line.current ? Theme.accent : view.manager.synced ? Theme.muted : Theme.text
-                            font.pixelSize: view.width > 440 ? 21 : 18
+                            font.pixelSize: Theme.fs(view.width > 440 ? 21 : 18)
                             font.weight: line.current ? Font.Bold : Font.Medium
                         }
                     }
@@ -336,8 +336,8 @@ Rectangle {
                     contentItem: RowLayout {
                         ColumnLayout {
                             Layout.fillWidth: true
-                            Label { Layout.fillWidth: true; text: result.modelData.trackName; textFormat: Text.PlainText; color: Theme.text; elide: Text.ElideRight; font.pixelSize: 14 }
-                            Label { Layout.fillWidth: true; text: [result.modelData.artistName, result.modelData.albumName].filter(Boolean).join(" · "); textFormat: Text.PlainText; color: Theme.muted; elide: Text.ElideRight; font.pixelSize: 12 }
+                            Label { Layout.fillWidth: true; text: result.modelData.trackName; textFormat: Text.PlainText; color: Theme.text; elide: Text.ElideRight; font.pixelSize: Theme.fs(14) }
+                            Label { Layout.fillWidth: true; text: [result.modelData.artistName, result.modelData.albumName].filter(Boolean).join(" · "); textFormat: Text.PlainText; color: Theme.muted; elide: Text.ElideRight; font.pixelSize: Theme.fs(12) }
                         }
                         Label { text: Theme.t(result.modelData.synced ? "player.lyrics.synced" : "player.lyrics.plain"); color: Theme.accent }
                         Label { text: app.time(result.modelData.duration); color: Theme.muted }

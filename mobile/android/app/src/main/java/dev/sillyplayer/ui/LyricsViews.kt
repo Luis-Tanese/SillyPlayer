@@ -149,7 +149,8 @@ private fun LyricsLines(g: Graph, state: LyricsUiState, modifier: Modifier) {
     Column(modifier.fillMaxWidth()) {
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             val center = constraints.maxHeight / 2
-            val rowHeight = with(LocalDensity.current) { 48.dp.roundToPx() }
+            val density = LocalDensity.current
+            val rowHeight = with(density) { (48.dp * density.fontScale.coerceAtLeast(1f)).roundToPx() }
             LaunchedEffect(active, manual, center) {
                 if (state.synced && !manual && !dragging) {
                     val index = active.coerceAtLeast(0)

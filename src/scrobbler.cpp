@@ -31,8 +31,13 @@ QString sanitizeHeaderToken(QString raw) {
 }
 
 bool isPrivateOrLoopbackHost(const QString &host) {
-  const QString lower = host.trimmed().toLower();
+  QString lower = host.trimmed().toLower();
+  if (lower.startsWith('[') && lower.endsWith(']')) lower = lower.mid(1, lower.size() - 2);
   if (lower == "localhost" || lower == "::1") return true;
+  // allow local lan hostnames like maloja.local or single-label docker/lan names over http (never dotless ipv6)
+  if ((!lower.contains('.') && !lower.contains(':')) || lower.endsWith(".local") ||
+      lower.endsWith(".lan") || lower.endsWith(".home") || lower.endsWith(".internal"))
+    return true;
   QHostAddress addr;
   if (!addr.setAddress(lower)) return false;
   if (addr.isLoopback()) return true;
@@ -40,9 +45,31 @@ bool isPrivateOrLoopbackHost(const QString &host) {
     const quint32 ip = addr.toIPv4Address();
     return (ip >> 24) == 10 || ((ip >> 20) == (172u << 4 | 1u)) || ((ip >> 16) == (192u << 8 | 168u));
   }
+  if (addr.protocol() == QAbstractSocket::IPv6Protocol) {
+    const auto b = addr.toIPv6Address();
+    return (b[0] & 0xfe) == 0xfc || (b[0] == 0xfe && (b[1] & 0xc0) == 0x80);
+  }
   return false;
 }
+
+QByteArray scrobblerUserAgent() {
+  return QByteArray("SillyPlayer/") + QByteArray(SILLYPLAYER_VERSION);
+}
+
+QString extractApiMessage(const QJsonObject &obj) {
+  const QString msg = obj.value("message").toString().trimmed();
+  if (!msg.isEmpty()) return msg;
+  return obj.value("error").toString().trimmed();
+}
 } // namespace
+
+QString Scrobbler::sanitizeToken(const QString &raw) {
+  QString clean = sanitizeHeaderToken(raw);
+  // users often copy "Token <uuid>" from docs or other clients so strip the redundant prefix
+  if (clean.startsWith("token ", Qt::CaseInsensitive))
+    clean = clean.mid(6).trimmed();
+  return clean;
+}
 
 QString Scrobbler::normalizeBaseUrl(const QString &raw) {
   QString url = raw.trimmed();
@@ -54,10 +81,29 @@ QString Scrobbler::normalizeBaseUrl(const QString &raw) {
     return "https://api.listenbrainz.org";
   const QString scheme = parsed.scheme().toLower();
   if (scheme != "https" && scheme != "http") return "https://api.listenbrainz.org";
-  // require HTTPS for remote scrobble servers so user tokens never traverse the internet in plaintext
-  if (scheme == "http" && !isPrivateOrLoopbackHost(parsed.host())) parsed.setScheme("https");
+  const QString hostLower = parsed.host().toLower();
+  // map the main website url people copy from their browser to the actual api host
+  if (hostLower == "listenbrainz.org" || hostLower == "www.listenbrainz.org") {
+    parsed.setScheme("https");
+    parsed.setHost("api.listenbrainz.org");
+    parsed.setPath(QString());
+  } else if (scheme == "http" && !isPrivateOrLoopbackHost(parsed.host())) {
+    // require HTTPS for remote scrobble servers so user tokens never traverse the internet in plaintext
+    parsed.setScheme("https");
+  }
   parsed.setQuery(QString());
   parsed.setFragment(QString());
+  QString path = parsed.path();
+  while (path.endsWith('/')) path.chop(1);
+  // strip accidental api endpoint suffixes people paste from maloja/koito/listenbrainz guides
+  for (const QString &suffix : QStringList{"/1/submit-listens", "/1/validate-token", "/1"}) {
+    if (path.endsWith(suffix, Qt::CaseInsensitive)) {
+      path.chop(suffix.size());
+      break;
+    }
+  }
+  while (path.endsWith('/')) path.chop(1);
+  parsed.setPath(path);
   QString clean = parsed.toString(QUrl::RemoveFragment);
   while (clean.endsWith('/')) clean.chop(1);
   return clean;
@@ -87,10 +133,16 @@ QString Scrobbler::signLastFmParams(const QMap<QString, QString> &params, const 
   return QString::fromLatin1(QCryptographicHash::hash((base + secret).toUtf8(), QCryptographicHash::Md5).toHex());
 }
 
-QNetworkRequest Scrobbler::lbRequest(const QString &path, int timeoutMs) const {
+QNetworkRequest Scrobbler::lbRequest(const QString &path, int timeoutMs, bool withJsonBody) const {
   QNetworkRequest req{QUrl(lbBaseUrl + path)};
-  req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+  if (withJsonBody) req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+  req.setRawHeader("Accept", "application/json");
+  req.setRawHeader("User-Agent", scrobblerUserAgent());
   req.setRawHeader("Authorization", ("Token " + lbToken).toUtf8());
+  // disable automatic redirects so Authorization headers can never be forwarded to a different host
+  req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+  // keep single-shot api calls on http/1.1 so qt 6.4 schannel on windows never hits http/2 alpn failures
+  req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
   req.setTransferTimeout(timeoutMs);
   return req;
 }
@@ -101,7 +153,7 @@ QNetworkAccessManager *Scrobbler::netManager() {
 }
 
 void Scrobbler::releaseNetwork() {
-  if (!net || m_busy || lbFlushing || lfmFlushing) return;
+  if (!net || m_lbBusy || m_lfmBusy || lbFlushing || lfmFlushing) return;
   net->clearConnectionCache();
   net->clearAccessCache();
   if (!lbReady() && !lfmReady()) {
@@ -123,6 +175,10 @@ QNetworkReply *Scrobbler::postLastFm(QMap<QString, QString> params, int timeoutM
   }
   QNetworkRequest req{QUrl("https://ws.audioscrobbler.com/2.0/")};
   req.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
+  req.setRawHeader("Accept", "application/json");
+  req.setRawHeader("User-Agent", scrobblerUserAgent());
+  req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+  req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
   req.setTransferTimeout(timeoutMs);
   return netManager()->post(req, body);
 }
@@ -139,7 +195,7 @@ void Scrobbler::reloadSettings() {
   if (!s) return;
   privateMode = s->setting("privateMode", false).toBool();
   lbEnabled = s->setting("listenBrainzEnabled", false).toBool();
-  lbToken = sanitizeHeaderToken(s->setting("listenBrainzToken", "").toString());
+  lbToken = sanitizeToken(s->setting("listenBrainzToken", "").toString());
   lbBaseUrl = normalizeBaseUrl(s->setting("listenBrainzUrl", "https://api.listenbrainz.org").toString());
   lfmEnabled = s->setting("lastFmEnabled", false).toBool();
   lfmApiKey = sanitizeHeaderToken(s->setting("lastFmApiKey", "").toString());
@@ -161,6 +217,20 @@ bool Scrobbler::hasQueued(const QString &service) const {
 }
 
 void Scrobbler::setStatus(const QString &text) {
+  m_status = text;
+  emit statusChanged();
+}
+
+void Scrobbler::setLbStatus(const QString &text, bool isError) {
+  m_lbStatus = text;
+  m_lbError = isError;
+  m_status = text;
+  emit statusChanged();
+}
+
+void Scrobbler::setLfmStatus(const QString &text, bool isError) {
+  m_lfmStatus = text;
+  m_lfmError = isError;
   m_status = text;
   emit statusChanged();
 }
@@ -224,6 +294,7 @@ void Scrobbler::flushListenBrainz() {
     if (reply->error() == QNetworkReply::NoError && status >= 200 && status < 300) {
       dropQueued(ids);
       lbFlushing = false;
+      if (m_lbError) setLbStatus("", false);
       if (!privateMode && hasQueued("listenbrainz")) QTimer::singleShot(300, this, &Scrobbler::flushListenBrainz);
     } else if (status == 400) {
       if (batch.size() <= 1) {
@@ -236,7 +307,7 @@ void Scrobbler::flushListenBrainz() {
       }
     } else if (status == 401) {
       lbFlushing = false;
-      setStatus("ListenBrainz token rejected - check your token in Settings");
+      setLbStatus("ListenBrainz token rejected - check your token in Settings", true);
     } else {
       lbFlushing = false;
       if (!privateMode && !retryTimer.isActive()) retryTimer.start(60000);
@@ -263,7 +334,7 @@ void Scrobbler::flushListenBrainzSingle(const QList<qint64> &ids, const QList<Sc
       flushListenBrainzSingle(ids, tracks, idx + 1);
     } else if (status == 401) {
       lbFlushing = false;
-      setStatus("ListenBrainz token rejected - check your token in Settings");
+      setLbStatus("ListenBrainz token rejected - check your token in Settings", true);
     } else {
       lbFlushing = false;
       if (!privateMode && !retryTimer.isActive()) retryTimer.start(60000);
@@ -292,12 +363,18 @@ void Scrobbler::flushLastFm() {
   connect(reply, &QNetworkReply::finished, this, [this, reply, ids] {
     reply->deleteLater();
     lfmFlushing = false;
-    const int err = QJsonDocument::fromJson(reply->readAll()).object().value("error").toInt(0);
-    if (reply->error() == QNetworkReply::NoError && err == 0) {
+    const auto obj = QJsonDocument::fromJson(reply->readAll()).object();
+    const int err = obj.contains("error") ? obj.value("error").toInt(-1) : 0;
+    // require an actual scrobbles payload so captive portal html 200 replies never drop queued plays
+    if (reply->error() == QNetworkReply::NoError && err == 0 && obj.contains("scrobbles")) {
       dropQueued(ids);
+      if (m_lfmError) setLfmStatus("", false);
       if (!privateMode && hasQueued("lastfm")) QTimer::singleShot(300, this, &Scrobbler::flushLastFm);
     } else if (err == 9) {
-      setStatus("Last.fm session expired - reconnect in Settings");
+      setLfmStatus("Last.fm session expired - reconnect in Settings", true);
+    } else if (err == 4 || err == 10 || err == 26) {
+      const QString msg = extractApiMessage(obj);
+      setLfmStatus(msg.isEmpty() ? "Last.fm credentials rejected - check Settings" : msg, true);
     } else if (!privateMode && !retryTimer.isActive()) {
       retryTimer.start(60000);
     }
@@ -305,46 +382,64 @@ void Scrobbler::flushLastFm() {
 }
 
 void Scrobbler::testListenBrainz() {
+  if (m_lbBusy) return;
   reloadSettings();
-  if (lbToken.isEmpty()) { setStatus("Paste your ListenBrainz user token first"); return; }
-  m_busy = true;
-  setStatus("Verifying ListenBrainz token…");
-  auto *reply = netManager()->get(lbRequest("/1/validate-token", 10000));
+  if (lbToken.isEmpty()) { setLbStatus("Paste your ListenBrainz user token first", true); return; }
+  m_lbBusy = true;
+  setLbStatus("Verifying ListenBrainz token…", false);
+  auto *reply = netManager()->get(lbRequest("/1/validate-token", 10000, false));
   connect(reply, &QNetworkReply::finished, this, [this, reply] {
     reply->deleteLater();
-    m_busy = false;
-    const auto obj = QJsonDocument::fromJson(reply->readAll()).object();
+    m_lbBusy = false;
+    const int httpCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const QByteArray raw = reply->readAll();
+    const auto obj = QJsonDocument::fromJson(raw).object();
     if (reply->error() == QNetworkReply::NoError && obj.value("valid").toBool()) {
-      const QString user = obj.value("user_name").toString();
-      setStatus(user.isEmpty() ? "ListenBrainz token is valid" : "Connected to ListenBrainz as " + user);
+      const QString user = obj.value("user_name").toString().trimmed();
+      setLbStatus(user.isEmpty() ? "ListenBrainz token is valid" : "Connected to ListenBrainz as " + user, false);
     } else {
-      const QString msg = obj.value("message").toString();
-      setStatus(msg.isEmpty() ? ("ListenBrainz check failed: " + reply->errorString()) : msg);
+      const QString msg = extractApiMessage(obj);
+      QString detail;
+      if (!msg.isEmpty()) detail = msg;
+      else if (httpCode > 0) detail = QString("ListenBrainz check failed (HTTP %1)").arg(httpCode);
+      else detail = "ListenBrainz check failed: " + reply->errorString();
+      emit errorLogged(QString("listenbrainz verify (%1): http=%2 err=%3 detail=%4")
+                           .arg(lbBaseUrl).arg(httpCode).arg(int(reply->error())).arg(detail));
+      setLbStatus(detail, true);
     }
   });
 }
 
 void Scrobbler::authenticateLastFm(const QString &username, const QString &password) {
+  if (m_lfmBusy) return;
   reloadSettings();
-  if (lfmApiKey.isEmpty() || lfmApiSecret.isEmpty()) { setStatus("Enter your Last.fm API key and shared secret first"); return; }
-  if (username.trimmed().isEmpty() || password.isEmpty()) { setStatus("Enter your Last.fm username and password"); return; }
-  m_busy = true;
-  setStatus("Connecting to Last.fm…");
+  if (lfmApiKey.isEmpty() || lfmApiSecret.isEmpty()) { setLfmStatus("Enter your Last.fm API key and shared secret first", true); return; }
+  if (username.trimmed().isEmpty() || password.isEmpty()) { setLfmStatus("Enter your Last.fm username and password", true); return; }
+  m_lfmBusy = true;
+  setLfmStatus("Connecting to Last.fm…", false);
   auto *reply = postLastFm({{"method", "auth.getMobileSession"}, {"api_key", lfmApiKey},
                             {"username", username.trimmed()}, {"password", password}});
   connect(reply, &QNetworkReply::finished, this, [this, reply] {
     reply->deleteLater();
-    m_busy = false;
+    m_lfmBusy = false;
+    const int httpCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const auto obj = QJsonDocument::fromJson(reply->readAll()).object();
     const auto sess = obj.value("session").toObject();
     const QString key = sess.value("key").toString(), name = sess.value("name").toString();
     if (reply->error() == QNetworkReply::NoError && !key.isEmpty()) {
       if (s) { s->setSetting("lastFmSessionKey", key); s->setSetting("lastFmUsername", name); s->setSetting("lastFmEnabled", true); }
       reloadSettings();
-      setStatus("Connected to Last.fm as " + name);
+      emit credentialsChanged();
+      setLfmStatus("Connected to Last.fm as " + name, false);
     } else {
-      const QString msg = obj.value("message").toString();
-      setStatus(msg.isEmpty() ? ("Last.fm auth failed: " + reply->errorString()) : msg);
+      const QString msg = extractApiMessage(obj);
+      QString detail;
+      if (!msg.isEmpty()) detail = msg;
+      else if (httpCode > 0) detail = QString("Last.fm auth failed (HTTP %1)").arg(httpCode);
+      else detail = "Last.fm auth failed: " + reply->errorString();
+      emit errorLogged(QString("lastfm auth: http=%1 err=%2 detail=%3")
+                           .arg(httpCode).arg(int(reply->error())).arg(detail));
+      setLfmStatus(detail, true);
     }
   });
 }
@@ -352,5 +447,6 @@ void Scrobbler::authenticateLastFm(const QString &username, const QString &passw
 void Scrobbler::disconnectLastFm() {
   if (s) { s->setSetting("lastFmSessionKey", ""); s->setSetting("lastFmUsername", ""); s->setSetting("lastFmEnabled", false); }
   reloadSettings();
-  setStatus("Disconnected from Last.fm");
+  emit credentialsChanged();
+  setLfmStatus("Disconnected from Last.fm", false);
 }

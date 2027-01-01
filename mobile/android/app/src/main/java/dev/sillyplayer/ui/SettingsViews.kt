@@ -15,8 +15,11 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
@@ -30,6 +33,7 @@ import dev.sillyplayer.Graph
 import dev.sillyplayer.R
 import dev.sillyplayer.data.*
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
@@ -247,6 +251,15 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                 Choice(tr("settings.appearance.cropArtwork"), prefs.cropArtwork, tr("settings.appearance.cropArtwork.desc")) { on ->
                     g.task { g.prefs.update { it.copy(cropArtwork = on) } }
                 }
+                val systemFontPct = kotlin.math.round(LocalConfiguration.current.fontScale.coerceIn(0.75f, 2.0f) * 100f).toInt()
+                Choice(
+                    if (prefs.followSystemFontSize) "${tr("settings.appearance.followSystemFontSize")} ($systemFontPct%)"
+                    else tr("settings.appearance.followSystemFontSize"),
+                    prefs.followSystemFontSize,
+                    tr("settings.appearance.followSystemFontSize.desc"),
+                ) { on ->
+                    g.task { g.prefs.update { it.copy(followSystemFontSize = on) } }
+                }
             }
         }
         if (category == "Playback") {
@@ -347,24 +360,48 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                     )
                 }
             }
-            val scrobbleStatus by g.scrobbler.status.collectAsStateWithLifecycle()
+            val lbStatus by g.scrobbler.lbStatus.collectAsStateWithLifecycle()
+            val lbError by g.scrobbler.lbError.collectAsStateWithLifecycle()
+            val lbBusy by g.scrobbler.lbBusy.collectAsStateWithLifecycle()
+            val lfmStatus by g.scrobbler.lfmStatus.collectAsStateWithLifecycle()
+            val lfmError by g.scrobbler.lfmError.collectAsStateWithLifecycle()
+            val lfmBusy by g.scrobbler.lfmBusy.collectAsStateWithLifecycle()
             val scrobbleQueued by g.scrobbler.queuedCount.collectAsStateWithLifecycle()
             SettingsCard(tr("settings.scrobble.title")) {
-                @Composable fun Field(value: String, labelKey: String, secret: Boolean = false, onChange: (String) -> Unit) {
+                @Composable fun Field(
+                    value: String,
+                    labelKey: String,
+                    secret: Boolean = false,
+                    onBlur: (() -> Unit)? = null,
+                    onChange: (String) -> Unit,
+                ) {
+                    var wasFocused by remember { mutableStateOf(false) }
                     OutlinedTextField(
                         value = value, onValueChange = onChange, label = { Text(tr(labelKey)) }, singleLine = true,
                         visualTransformation = if (secret) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().onFocusChanged { state ->
+                            if (wasFocused && !state.isFocused) onBlur?.invoke()
+                            wasFocused = state.isFocused
+                        },
                     )
                 }
                 Choice(tr("settings.scrobble.privateMode"), prefs.privateMode, tr("settings.scrobble.privatePhone")) { on -> g.task { g.prefs.update { it.copy(privateMode = on) } } }
                 Choice(tr("settings.scrobble.listenBrainz"), prefs.listenBrainzEnabled, tr("settings.scrobble.listenBrainzHelp")) { on -> g.task { g.prefs.update { it.copy(listenBrainzEnabled = on) } } }
                 var lbToken by remember(prefs.listenBrainzToken) { mutableStateOf(prefs.listenBrainzToken) }
                 var lbUrl by remember(prefs.listenBrainzUrl) { mutableStateOf(prefs.listenBrainzUrl) }
+                fun persistListenBrainz() {
+                    val token = lbToken.trim()
+                    val url = lbUrl.trim().ifBlank { "https://api.listenbrainz.org" }
+                    if (token != prefs.listenBrainzToken || url != prefs.listenBrainzUrl) {
+                        g.task { g.prefs.update { it.copy(listenBrainzToken = token, listenBrainzUrl = url) } }
+                    }
+                }
+                val latestPersistListenBrainz by rememberUpdatedState(::persistListenBrainz)
+                DisposableEffect(Unit) { onDispose { latestPersistListenBrainz() } }
                 if (prefs.listenBrainzEnabled) {
-                    Field(lbToken, "settings.scrobble.listenBrainzToken", secret = true) { lbToken = it }
-                    Field(lbUrl, "settings.scrobble.listenBrainzUrl") { lbUrl = it }
-                    SettingsAction(tr("settings.scrobble.verify"), primary = true) {
+                    Field(lbToken, "settings.scrobble.listenBrainzToken", secret = true, onBlur = ::persistListenBrainz) { lbToken = it }
+                    Field(lbUrl, "settings.scrobble.listenBrainzUrl", onBlur = ::persistListenBrainz) { lbUrl = it }
+                    SettingsAction(tr("settings.scrobble.verify"), enabled = !lbBusy, primary = true) {
                         val token = lbToken.trim()
                         val url = lbUrl.trim().ifBlank { "https://api.listenbrainz.org" }
                         g.task {
@@ -372,33 +409,67 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
                             g.scrobbler.testListenBrainz(token, url)
                         }
                     }
+                    if (lbStatus.isNotBlank()) {
+                        Text(
+                            lbStatus,
+                            fontSize = 12.sp,
+                            color = when {
+                                lbError -> MaterialTheme.colorScheme.error
+                                lbBusy -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> MaterialTheme.colorScheme.primary
+                            },
+                        )
+                    }
                 }
                 Choice(tr("settings.scrobble.lastFm"), prefs.lastFmEnabled, tr("settings.scrobble.lastFm.desc")) { on -> g.task { g.prefs.update { it.copy(lastFmEnabled = on) } } }
                 var lfmKey by remember(prefs.lastFmApiKey) { mutableStateOf(prefs.lastFmApiKey) }
                 var lfmSecret by remember(prefs.lastFmApiSecret) { mutableStateOf(prefs.lastFmApiSecret) }
                 var lfmUser by remember(prefs.lastFmUsername) { mutableStateOf(prefs.lastFmUsername) }
                 var lfmPass by remember { mutableStateOf("") }
+                fun persistLastFmKeys() {
+                    val k = lfmKey.trim()
+                    val s = lfmSecret.trim()
+                    if (k != prefs.lastFmApiKey || s != prefs.lastFmApiSecret) {
+                        g.task { g.prefs.update { it.copy(lastFmApiKey = k, lastFmApiSecret = s) } }
+                    }
+                }
+                val latestPersistLastFmKeys by rememberUpdatedState(::persistLastFmKeys)
+                DisposableEffect(Unit) { onDispose { latestPersistLastFmKeys() } }
                 if (prefs.lastFmSessionKey.isNotBlank()) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(tr("settings.scrobble.lastFmConnected", "user" to prefs.lastFmUsername.ifBlank { "Last.fm" }), fontSize = 13.sp, color = MaterialTheme.colorScheme.primary)
                         SettingsAction(tr("settings.scrobble.disconnect"), danger = true) {
-                            g.task { g.prefs.update { it.copy(lastFmSessionKey = "", lastFmUsername = "", lastFmEnabled = false) }; g.scrobbler.status.value = "" }
+                            g.task { g.scrobbler.disconnectLastFm() }
                         }
                     }
                 } else if (prefs.lastFmEnabled) {
-                    Field(lfmKey, "settings.scrobble.lastFmApiKey") { lfmKey = it }
-                    Field(lfmSecret, "settings.scrobble.lastFmApiSecret", secret = true) { lfmSecret = it }
+                    Field(lfmKey, "settings.scrobble.lastFmApiKey", onBlur = ::persistLastFmKeys) { lfmKey = it }
+                    Field(lfmSecret, "settings.scrobble.lastFmApiSecret", secret = true, onBlur = ::persistLastFmKeys) { lfmSecret = it }
                     Field(lfmUser, "settings.scrobble.lastFmUser") { lfmUser = it }
                     Field(lfmPass, "settings.scrobble.lastFmPass", secret = true) { lfmPass = it }
-                    SettingsAction(tr("settings.scrobble.connect"), primary = true) {
-                        val k = lfmKey.trim(); val s = lfmSecret.trim(); val u = lfmUser.trim(); val p = lfmPass; lfmPass = ""
-                        g.task { g.scrobbler.authenticateLastFm(k, s, u, p) }
+                    SettingsAction(tr("settings.scrobble.connect"), enabled = !lfmBusy, primary = true) {
+                        val k = lfmKey.trim(); val s = lfmSecret.trim(); val u = lfmUser.trim(); val p = lfmPass
+                        g.task {
+                            if (g.scrobbler.authenticateLastFm(k, s, u, p)) {
+                                withContext(kotlinx.coroutines.Dispatchers.Main) { lfmPass = "" }
+                            }
+                        }
                     }
+                }
+                if ((prefs.lastFmEnabled || prefs.lastFmSessionKey.isNotBlank()) && lfmStatus.isNotBlank()) {
+                    Text(
+                        lfmStatus,
+                        fontSize = 12.sp,
+                        color = when {
+                            lfmError -> MaterialTheme.colorScheme.error
+                            lfmBusy -> MaterialTheme.colorScheme.onSurfaceVariant
+                            else -> MaterialTheme.colorScheme.primary
+                        },
+                    )
                 }
                 if (scrobbleQueued > 0) {
                     SettingsAction("${tr("settings.scrobble.flush")} ($scrobbleQueued)") { g.task { g.scrobbler.flushQueue() } }
                 }
-                if (scrobbleStatus.isNotBlank()) Text(scrobbleStatus, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         if (category == "Library and storage") {
@@ -604,7 +675,8 @@ fun SettingsScreen(g: Graph, pickers: Pickers) {
             val exportLog = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
                 if (uri != null) g.task {
                     runCatching {
-                        val bytes = g.errorLog.export(android.os.Build.VERSION.SDK_INT)
+                        val diag = g.exportDiagnosticsLines()
+                        val bytes = g.errorLog.export(android.os.Build.VERSION.SDK_INT, diagnostics = diag)
                         checkNotNull(g.context.contentResolver.openOutputStream(uri, "wt")).use { it.write(bytes) }
                     }.onSuccess { g.message.value = logSaved }
                         .onFailure {
@@ -892,7 +964,9 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
     val connected by g.sync.connectedPeer.collectAsStateWithLifecycle()
     SettingsCard(
         tr("sync.pairDesktop"),
-        if (connected != null) tr("sync.connected") else "",
+        if (connected != null) tr("sync.connected")
+        else if (peers.isEmpty()) tr("sync.pairFirstHint")
+        else "",
         help = tr("sync.pairPhoneHelp"),
     ) {
         if (scanning)
@@ -929,13 +1003,6 @@ private fun SyncSettings(g: Graph, pickers: Pickers) {
                     choosingPeerId = paired.id
                 }
             }
-        }
-        Choice(
-            tr("sync.shuffleBlacklist"),
-            prefs.syncShuffleBlacklist,
-            tr("sync.shuffleBlacklistHelp"),
-        ) { on ->
-            g.task { g.prefs.update { it.copy(syncShuffleBlacklist = on) } }
         }
         if (sync.busy) {
             val transferInfo =
@@ -1070,7 +1137,9 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
     val localTracks by g.library.tracks.collectAsStateWithLifecycle()
     val localCollections by g.library.collections.collectAsStateWithLifecycle()
     val localMembersByCol by g.library.membersByCollection.collectAsStateWithLifecycle()
+    val prefs by g.prefs.state.collectAsStateWithLifecycle()
     var all by rememberSaveable(peer.id) { mutableStateOf(peer.allMedia) }
+    var syncBlacklist by rememberSaveable(peer.id) { mutableStateOf(prefs.syncShuffleBlacklist) }
     var selected by rememberSaveable(
         peer.id,
         stateSaver = listSaver(save = { it.toList() }, restore = { it.toSet() }),
@@ -1096,6 +1165,8 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
         catalogError = ""
         try {
             catalog = g.sync.fetchCatalog(peer)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             catalogError = e.message ?: "Could not load desktop library"
         } finally {
@@ -1194,6 +1265,7 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
             ModalTonalButton(tr("common.cancel"), onClick = onDismiss)
             ModalPrimaryButton(tr("sync.saveAndSync"), icon = "check", enabled = all || selected.isNotEmpty()) {
                 g.task {
+                    g.prefs.update { it.copy(syncShuffleBlacklist = syncBlacklist) }
                     g.sync.scope(peer, all, selected)
                     withContext(kotlinx.coroutines.Dispatchers.Main) {
                         onDismiss()
@@ -1208,6 +1280,8 @@ private fun SyncScopeDialog(g: Graph, peer: Peer, pickers: Pickers, onDismiss: (
         ModalSectionCard {
             Choice(tr("sync.entireLibrary"), all) { all = it }
             Hint(tr("sync.entireLibraryHint"))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Choice(tr("sync.shuffleBlacklist"), syncBlacklist, tr("sync.shuffleBlacklistHelp")) { syncBlacklist = it }
         }
         if (!all) {
             if (loadingCatalog) {
@@ -1435,7 +1509,7 @@ private fun ConflictView(
                     .getOrDefault(emptyList())
             val fallbackTitle =
                 runCatching {
-                        (phone ?: desktop)?.jsonObject?.get("title")?.jsonPrimitive?.content
+                        (phone as? JsonObject ?: desktop as? JsonObject)?.get("title")?.jsonPrimitive?.contentOrNull
                     }
                     .getOrNull()
             Triple(desktop, phone, fields to fallbackTitle)
@@ -1484,13 +1558,14 @@ private fun ConflictView(
                 )[field] ?: field.replaceFirstChar { it.uppercase() }
             fun display(value: JsonElement?): String {
                 if (value == null || value == JsonNull) return "Removed"
+                val obj = value as? JsonObject ?: return value.toString().trim('"')
                 if (field == "entries")
-                    return value.jsonObject[field]?.jsonArray?.joinToString(" → ") { id ->
-                        memberById[id.jsonPrimitive.content]?.track?.let { trackById[it]?.title }
+                    return (obj[field] as? JsonArray)?.joinToString(" → ") { id ->
+                        (id as? JsonPrimitive)?.contentOrNull?.let { memberById[it]?.track }?.let { trackById[it]?.title }
                             ?: "Removed song"
                     } ?: "Unchanged"
                 if (field in listOf("audioHash", "artHash")) return "Changed"
-                return value.jsonObject[field]?.toString()?.trim('"') ?: "Unchanged"
+                return obj[field]?.toString()?.trim('"') ?: "Unchanged"
             }
             Row(
                 Modifier.fillMaxWidth().padding(vertical = 2.dp),
@@ -1765,8 +1840,9 @@ fun StatisticsScreen(g: Graph, onPlay: (Track, List<Track>) -> Unit) {
                             )
                         }
                         Spacer(Modifier.height(10.dp))
+                        val chartFontScale = LocalDensity.current.fontScale
                         Row(
-                            Modifier.fillMaxWidth().height(76.dp),
+                            Modifier.fillMaxWidth().height((76f + (chartFontScale - 1f).coerceAtLeast(0f) * 28f).dp),
                             horizontalArrangement =
                                 Arrangement.spacedBy(if (insights.buckets.size > 10) 2.dp else 6.dp),
                             verticalAlignment = Alignment.Bottom,

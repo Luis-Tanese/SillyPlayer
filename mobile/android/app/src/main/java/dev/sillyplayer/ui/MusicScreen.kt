@@ -1223,12 +1223,17 @@ fun MusicScreen(
                 }
                 ModalPrimaryButton(tr("common.save"), icon = "check", enabled = name.isNotBlank()) {
                     val old = rename
+                    val targetName = name.trim()
+                    val targetKind = old?.kind ?: if (tab == "Playlists") "playlist" else "custom"
+                    val targetId = old?.id ?: uuid()
+                    val targetArt = old?.art ?: ""
+                    if (old != null && collectionId == old.id) collectionName = targetName
                     g.task {
                         g.library.collection(
-                            name,
-                            old?.kind ?: if (tab == "Playlists") "playlist" else "custom",
-                            old?.id ?: uuid(),
-                            old?.art ?: "",
+                            targetName,
+                            targetKind,
+                            targetId,
+                            targetArt,
                         )
                     }
                     create = false
@@ -1352,9 +1357,10 @@ fun MusicScreen(
             if (collectionId == c.id) open("", "")
         }
     }
-    if (addTo)
-        PlaylistChooser(g, actualIds, { addTo = false }) { collection ->
-            val idsToAdd = actualIds.toList()
+    if (addTo) {
+        val snapshotIds = remember(addTo) { actualIds.toList() }
+        PlaylistChooser(g, snapshotIds, { addTo = false }) { collection ->
+            val idsToAdd = snapshotIds
             addTo = false
             closeSelection()
             g.task {
@@ -1369,6 +1375,7 @@ fun MusicScreen(
                     }
             }
         }
+    }
     if (showSongPicker && collections.any { it.id == collectionId && it.kind in listOf("playlist", "custom") })
         PlaylistSongPicker(tracks, { showSongPicker = false }) { ids ->
             val target = collectionId
@@ -1392,8 +1399,9 @@ fun MusicScreen(
             tr("music.bulk.moveToTrash"),
             { trash = false },
         ) {
-            g.task { g.library.trash(actualIds.distinct()) }
+            val idsToTrash = actualIds.distinct()
             closeSelection()
+            g.task { g.library.trash(idsToTrash) }
         }
     }
     if (batchEdit)

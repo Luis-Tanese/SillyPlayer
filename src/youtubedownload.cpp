@@ -582,7 +582,12 @@ void YouTubeDownload::handleTransferAuthError(int statusCode) {
 
 void YouTubeDownload::checkTransferComplete() {
   if (done || !slicesDone || !coverDone) return;
-  outputFile.flush();
+  if (!outputFile.flush() || outputFile.error() != QFileDevice::NoError) {
+    const QString err = outputFile.errorString();
+    outputFile.close();
+    failOrFallback("Cannot flush downloaded audio: " + err, false);
+    return;
+  }
   outputFile.close();
   runPostProcess();
 }

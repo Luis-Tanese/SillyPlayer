@@ -21,7 +21,7 @@ ToolButton {
     icon.height: 18
     icon.color: primary ? Theme.base : danger ? Theme.danger : checked ? Theme.accent : Theme.text
     palette.buttonText: primary ? Theme.base : danger ? Theme.danger : checked ? Theme.accent : Theme.text
-    font.pixelSize: 13
+    font.pixelSize: Theme.fs(13)
     opacity: enabled ? 1 : 0.4
     // render plain text directly so ampersands in button labels are never consumed as mnemonics
     contentItem: Item {

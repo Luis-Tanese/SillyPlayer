@@ -6,6 +6,8 @@ FocusScope {
     id: bar
     required property var shell
     readonly property bool compactVolume: bar.width <= 780
+    readonly property bool volumePopupOpen: volumePopup.opened
+    function closeVolumePopup() { volumePopup.close(); }
     property real lastVolume: music.volume > 0 ? music.volume : 70
     onCompactVolumeChanged: if (!compactVolume && volumePopup.opened) volumePopup.close()
     Connections {
@@ -24,7 +26,7 @@ FocusScope {
         const cap = Math.max(100, music.volume);
         music.volume = Math.max(0, Math.min(cap, Math.round(music.volume + step)));
     }
-    implicitHeight: 72
+    implicitHeight: Math.max(72, Math.round(72 * Math.max(0.95, Theme.fontScale)))
     Rectangle {
         anchors.fill: parent
         color: Theme.base
@@ -82,7 +84,7 @@ FocusScope {
                         text: app.current.title || Theme.t("player.chooseSong")
                         color: Theme.text
                         elide: Text.ElideRight
-                        font.pixelSize: 13
+                        font.pixelSize: Theme.fs(13)
                         font.weight: Font.Medium
                     }
                     Label {
@@ -91,7 +93,7 @@ FocusScope {
                         visible: !!text
                         Layout.maximumWidth: 100
                         elide: Text.ElideRight
-                        color: Theme.accent; font.pixelSize: 10
+                        color: Theme.accent; font.pixelSize: Theme.fs(10)
                         ToolTip.visible: speedHover.hovered
                         ToolTip.text: text
                         HoverHandler { id: speedHover }
@@ -110,7 +112,7 @@ FocusScope {
                     Layout.fillWidth: true
                     visible: app.sourceContext.kind === "playlist"
                     text: Theme.t("player.from", {name: app.sourceContext.name || ""})
-                    color: Theme.muted; font.pixelSize: 10; elide: Text.ElideRight
+                    color: Theme.muted; font.pixelSize: Theme.fs(10); elide: Text.ElideRight
                     ToolTip.visible: contextHover.hovered
                     ToolTip.text: text
                     HoverHandler { id: contextHover }
@@ -135,8 +137,8 @@ FocusScope {
                 glyph: (music.paused || music.pausing) ? "play" : "pause"
                 hint: Theme.t("player.playPause")
                 primary: true
-                implicitWidth: 42
-                implicitHeight: 42
+                implicitWidth: Math.max(42, Theme.controlHeight + 6)
+                implicitHeight: Math.max(42, Theme.controlHeight + 6)
                 onClicked: app.toggle()
             }
             FlatButton {
@@ -177,7 +179,7 @@ FocusScope {
                 visible: bar.width > 1020 && !!app.current.id
                 text: visible ? (app.time(music.positionSeconds) + " / " + (music.duration > 0 ? app.time(music.duration) : "–:––")) : ""
                 color: Theme.muted
-                font.pixelSize: 10
+                font.pixelSize: Theme.fs(10)
                 Layout.rightMargin: 8
             }
             FlatButton {
@@ -242,9 +244,9 @@ FocusScope {
                         Label {
                             text: Math.round(music.volume) + "%"
                             color: music.volume > 100 ? Theme.accent : Theme.muted
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.fs(11)
                             horizontalAlignment: Text.AlignRight
-                            Layout.preferredWidth: 38
+                            Layout.preferredWidth: Math.max(38, Math.round(38 * Math.max(1.0, Theme.fontScale)))
                         }
                     }
                 }

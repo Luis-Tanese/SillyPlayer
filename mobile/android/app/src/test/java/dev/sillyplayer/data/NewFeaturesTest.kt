@@ -2,6 +2,7 @@ package dev.sillyplayer.data
 
 import dev.sillyplayer.sync.DiscoveryProbe
 import java.util.TimeZone
+import kotlinx.coroutines.launch
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -1342,6 +1343,7 @@ class NewFeaturesTest {
                 excludedShuffleArtists = listOf("Art"),
                 shuffleBlacklistUpdatedAt = 9999L,
                 syncShuffleBlacklist = true,
+                followSystemFontSize = true,
             )
         )
         val restored = portable.applyTo(Preferences())
@@ -1349,5 +1351,77 @@ class NewFeaturesTest {
         assertEquals(listOf("Art"), restored.excludedShuffleArtists)
         assertEquals(9999L, restored.shuffleBlacklistUpdatedAt)
         assertTrue(restored.syncShuffleBlacklist)
+        assertTrue(restored.followSystemFontSize)
+        assertFalse(Preferences().followSystemFontSize)
+    }
+
+    @Test
+    fun listenBrainzUrlAndTokenSanitizationHandlesCommonUserInputs() {
+        assertEquals("https://api.listenbrainz.org", dev.sillyplayer.online.normalizeListenBrainzUrl("https://listenbrainz.org"))
+        assertEquals("https://api.listenbrainz.org", dev.sillyplayer.online.normalizeListenBrainzUrl("https://www.listenbrainz.org/settings"))
+        assertEquals("https://api.listenbrainz.org", dev.sillyplayer.online.normalizeListenBrainzUrl("https://api.listenbrainz.org/1/submit-listens"))
+        assertEquals("https://my.host/apis/listenbrainz", dev.sillyplayer.online.normalizeListenBrainzUrl("https://my.host/apis/listenbrainz/1"))
+        assertEquals("http://maloja.local:42010", dev.sillyplayer.online.normalizeListenBrainzUrl("http://maloja.local:42010/"))
+        assertEquals("https://public.example.com", dev.sillyplayer.online.normalizeListenBrainzUrl("http://public.example.com"))
+        assertEquals("https://fd.example.com", dev.sillyplayer.online.normalizeListenBrainzUrl("http://fd.example.com"))
+        assertEquals("https://[2001:db8::1]", dev.sillyplayer.online.normalizeListenBrainzUrl("http://[2001:db8::1]"))
+        assertEquals("http://[::1]:42010", dev.sillyplayer.online.normalizeListenBrainzUrl("http://[::1]:42010"))
+        assertEquals("abc-123", dev.sillyplayer.online.sanitizeListenBrainzToken("  Token abc-123\r\n"))
+        assertEquals("xyz-789", dev.sillyplayer.online.sanitizeListenBrainzToken("token xyz-789"))
+    }
+
+    @Test
+    fun adaptiveTransferGateDoesNotLeakPermitsOnCancellation() = kotlinx.coroutines.runBlocking {
+        val pacer = dev.sillyplayer.sync.SyncTransferPacer()
+        // drive concurrency to 1 via error backoff so handoff and cancellation paths are deterministic
+        pacer.recordTransientError()
+        pacer.recordTransientError()
+        assertEquals(1, pacer.targetConcurrency())
+        val gate = dev.sillyplayer.sync.AdaptiveTransferGate(pacer)
+        val holderReady = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseHolder = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val holder = launch(kotlinx.coroutines.Dispatchers.Default) {
+            gate.withPermit {
+                holderReady.complete(Unit)
+                releaseHolder.await()
+            }
+        }
+        holderReady.await()
+        val cancelledWaiter = launch(kotlinx.coroutines.Dispatchers.Default) {
+            gate.withPermit { }
+        }
+        kotlinx.coroutines.delay(30)
+        cancelledWaiter.cancel()
+        cancelledWaiter.join()
+        releaseHolder.complete(Unit)
+        holder.join()
+        val nextRan = kotlinx.coroutines.withTimeout(1000) {
+            gate.withPermit { true }
+        }
+        assertTrue(nextRan)
+    }
+
+    @Test
+    fun spotifyMatcherAndUnescapeAndProviderHandleEdgeCases() {
+        // join-word artist like "X" must not degrade to empty string and match unrelated uploaders
+        val scoreWrong = dev.sillyplayer.online.SpotifyMatcher.scoreCandidate(
+            dev.sillyplayer.online.SpotifyMatcher.Target(title = "Los Angeles", artist = "X"),
+            dev.sillyplayer.online.SpotifyMatcher.Candidate(
+                id = "1",
+                title = "Los Angeles (Official Video)",
+                uploader = "Completely Different Band",
+                url = "https://youtube.com/watch?v=1",
+            ),
+        )
+        assertTrue(scoreWrong < 0.0)
+
+        assertEquals(
+            "a'b\"c\\d\ne\u0021?",
+            dev.sillyplayer.online.SpotifyFetcher.unescapeJsString("""a\'b\"c\\d\ne\u0021\x3f"""),
+        )
+        assertEquals(
+            "track",
+            dev.sillyplayer.online.SpotifyFetcher.parseUrl("HTTPS://open.spotify.com/track/37i9dQZF1DXcBWIGoYBM5M")?.kind,
+        )
     }
 }

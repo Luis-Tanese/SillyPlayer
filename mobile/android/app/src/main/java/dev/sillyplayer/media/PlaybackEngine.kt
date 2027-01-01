@@ -343,6 +343,12 @@ class PlaybackEngine(private val g: Graph) {
                 override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                     if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM && owner == "music") {
                         val index = if (mode == 1) player.currentMediaItemIndex else resolveNextMusicIndex()
+                        if (mode == 1) {
+                            // start a fresh play session and scrobble cycle for crossfade repeat-one loops
+                            accountListening()
+                            flushListening(false)
+                            playSession = null
+                        }
                         if (index in local.entries.indices) selectMusic(index, 0, true, fadeIn = crossfadeMs > 0)
                     }
                 }
@@ -1671,7 +1677,12 @@ class PlaybackEngine(private val g: Graph) {
         pendingSave?.cancel()
         pendingSave = g.scope.launch {
             delay(250)
-            if (!g.resetting.value) g.prefs.update { it.copy(queue = snapshot) }
+            if (!g.resetting.value) {
+                // use the latest playback position so seeks or pauses within 250ms are never reverted
+                val latestPos = local.position
+                val toSave = if (snapshot.index == local.index) snapshot.copy(position = latestPos) else snapshot
+                g.prefs.update { it.copy(queue = toSave) }
+            }
         }
     }
 

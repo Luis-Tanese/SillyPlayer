@@ -5,15 +5,18 @@ QtObject {
     property var pinnedHelp: null
     readonly property bool light: app.settings.light
     readonly property string fontFamily: app.fonts.activeFamily
-    readonly property int controlHeight: 36
+    readonly property real fontScale: app.fonts.fontScale
+    function fs(px) { return Math.max(8, Math.round(px * fontScale)); }
+    function sz(px) { return Math.round(px * Math.max(0.85, fontScale)); }
+    readonly property int controlHeight: Math.max(32, Math.round(36 * Math.max(0.9, fontScale)))
     readonly property int controlRadius: 8
     readonly property int pageGap: 12
     readonly property int cardPadding: 14
-    readonly property int rowHeight: 56
-    readonly property int coverSize: 40
-    readonly property int titleSize: 20
-    readonly property int bodySize: 14
-    readonly property int detailSize: 12
+    readonly property int rowHeight: Math.max(48, Math.round(56 * Math.max(0.9, fontScale)))
+    readonly property int coverSize: Math.max(36, Math.round(40 * Math.min(1.35, Math.max(0.9, fontScale))))
+    readonly property int titleSize: fs(20)
+    readonly property int bodySize: fs(14)
+    readonly property int detailSize: fs(12)
     function pageMargin(width) { return width > 700 ? 20 : 12; }
 
     // stop qt quick flickables from yeeting past the bounds and rubber-banding back

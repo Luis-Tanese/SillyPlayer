@@ -114,7 +114,7 @@ AppDialog {
         Label {
             text: Theme.t("player.songVolume.note")
             color: Theme.muted
-            font.pixelSize: 12
+            font.pixelSize: Theme.fs(12)
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
         }

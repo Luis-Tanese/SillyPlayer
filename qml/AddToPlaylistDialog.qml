@@ -99,7 +99,7 @@ AppDialog {
             }
         }
         ListView {
-            Layout.fillWidth: true; Layout.preferredHeight: addDialog.shell ? Math.min(300, addDialog.shell.height - 380) : 260
+            Layout.fillWidth: true; Layout.preferredHeight: addDialog.shell ? Math.max(80, Math.min(300, addDialog.shell.height - 380)) : 260
             clip: true
             Component.onCompleted: Theme.tuneScroll(this)
             model: {

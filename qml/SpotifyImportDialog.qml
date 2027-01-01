@@ -60,7 +60,7 @@ AppDialog {
                     Layout.fillWidth: true
                     text: dialog.importer.title
                     textFormat: Text.PlainText
-                    font.pixelSize: 15
+                    font.pixelSize: Theme.fs(15)
                     font.weight: Font.DemiBold
                     color: Theme.text
                     elide: Text.ElideRight
@@ -72,7 +72,7 @@ AppDialog {
                           + (dialog.importer.owner ? "  ·  " + dialog.importer.owner : "")
                     textFormat: Text.PlainText
                     color: Theme.muted
-                    font.pixelSize: 12
+                    font.pixelSize: Theme.fs(12)
                     elide: Text.ElideRight
                 }
             }
@@ -121,6 +121,7 @@ AppDialog {
                     anchors.margins: 8
                     spacing: 8
                     AppCheck {
+                        modelDriven: true
                         checked: row.record.selected
                         enabled: row.record.selectable
                         Accessible.name: row.record.title
@@ -139,7 +140,7 @@ AppDialog {
                             text: row.record.position + ". " + row.record.title
                             textFormat: Text.PlainText
                             color: Theme.text
-                            font.pixelSize: 14
+                            font.pixelSize: Theme.fs(14)
                             elide: Text.ElideRight
                         }
                         Label {
@@ -147,11 +148,11 @@ AppDialog {
                             text: (row.record.inLibrary ? Theme.t("online.spotify.alreadyInLibrary") + "  ·  " : "") + (row.record.reason || row.record.artist)
                             textFormat: Text.PlainText
                             color: Theme.muted
-                            font.pixelSize: 12
+                            font.pixelSize: Theme.fs(12)
                             elide: Text.ElideRight
                         }
                     }
-                    Label { text: row.record.duration > 0 ? app.time(row.record.duration) : ""; color: Theme.muted; font.pixelSize: 12 }
+                    Label { text: row.record.duration > 0 ? app.time(row.record.duration) : ""; color: Theme.muted; font.pixelSize: Theme.fs(12) }
                     FlatButton {
                         glyph: "pencil"
                         checked: !!row.record.overrideUrl

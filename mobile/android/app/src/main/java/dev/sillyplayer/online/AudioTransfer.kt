@@ -147,7 +147,7 @@ suspend fun transferAudio(
                             .matchEntire(response.header("Content-Range").orEmpty())
                             ?.groupValues?.get(1)?.toLongOrNull()
                         val eTag = response.header("ETag")?.takeIf { !it.startsWith("W/") }
-                        val tagMatches = expectedSavedTag == null || eTag == null || eTag == expectedSavedTag
+                        val tagMatches = expectedSavedTag == null || eTag == expectedSavedTag
                         if (size == reqStart && tagMatches) {
                             finishedInProbe = true
                             progress(reqStart, reqStart)
@@ -190,6 +190,7 @@ suspend fun transferAudio(
                         var done = reqStart
                         body.byteStream().use { input ->
                             val out = audioStorage { FileOutputStream(file, reqStart > 0L) }
+                            var streamError: Throwable? = null
                             try {
                                 val buf = ByteArray(32 * 1024)
                                 while (true) {
@@ -202,8 +203,12 @@ suspend fun transferAudio(
                                     progress(done, total)
                                 }
                                 if (done == total) audioStorage { out.fd.sync() }
+                            } catch (t: Throwable) {
+                                streamError = t
+                                throw t
                             } finally {
-                                audioStorage { out.close() }
+                                if (streamError != null) runCatching { out.close() }
+                                else audioStorage { out.close() }
                             }
                         }
                         if (done != end + 1) throw EOFException("Initial audio chunk ended early")
@@ -222,6 +227,7 @@ suspend fun transferAudio(
                         var done = 0L
                         body.byteStream().use { input ->
                             val out = audioStorage { FileOutputStream(file, false) }
+                            var streamError: Throwable? = null
                             try {
                                 val buf = ByteArray(32 * 1024)
                                 while (true) {
@@ -234,8 +240,12 @@ suspend fun transferAudio(
                                     progress(done, total)
                                 }
                                 audioStorage { out.fd.sync() }
+                            } catch (t: Throwable) {
+                                streamError = t
+                                throw t
                             } finally {
-                                audioStorage { out.close() }
+                                if (streamError != null) runCatching { out.close() }
+                                else audioStorage { out.close() }
                             }
                         }
                         if (total >= 0 && done != total) throw EOFException("The audio transfer ended early")
@@ -264,6 +274,7 @@ suspend fun transferAudio(
                     var done = 0L
                     body.byteStream().use { input ->
                         val out = audioStorage { FileOutputStream(file, false) }
+                        var streamError: Throwable? = null
                         try {
                             val buf = ByteArray(32 * 1024)
                             while (true) {
@@ -276,8 +287,12 @@ suspend fun transferAudio(
                                 progress(done, total)
                             }
                             audioStorage { out.fd.sync() }
+                        } catch (t: Throwable) {
+                            streamError = t
+                            throw t
                         } finally {
-                            audioStorage { out.close() }
+                            if (streamError != null) runCatching { out.close() }
+                            else audioStorage { out.close() }
                         }
                     }
                     if (total >= 0 && done != total) throw EOFException("The audio transfer ended early")
@@ -309,6 +324,7 @@ suspend fun transferAudio(
         }
         val raf = audioStorage { RandomAccessFile(slicesFile, "rw").apply { setLength(probeTotal) } }
         var slicesComplete = false
+        var sliceError: Throwable? = null
         try {
             val workerCount = minOf(parallelWorkers, slices.size)
             coroutineScope {
@@ -385,10 +401,18 @@ suspend fun transferAudio(
             }
             audioStorage { raf.fd.sync() }
             slicesComplete = true
+        } catch (t: Throwable) {
+            sliceError = t
+            throw t
         } finally {
-            audioStorage { raf.close() }
-            if (!slicesComplete) {
-                audioStorage { if (slicesFile.exists()) slicesFile.delete() }
+            if (sliceError != null) {
+                runCatching { raf.close() }
+                if (!slicesComplete) runCatching { if (slicesFile.exists()) slicesFile.delete() }
+            } else {
+                audioStorage { raf.close() }
+                if (!slicesComplete) {
+                    audioStorage { if (slicesFile.exists()) slicesFile.delete() }
+                }
             }
         }
         audioStorage {

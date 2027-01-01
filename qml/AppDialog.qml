@@ -16,7 +16,7 @@ Dialog {
         text: control.title
         visible: text.length > 0
         color: Theme.text
-        font.pixelSize: 19
+        font.pixelSize: Theme.fs(19)
         font.weight: Font.DemiBold
         leftPadding: control.leftPadding
         rightPadding: control.rightPadding

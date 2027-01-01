@@ -119,7 +119,7 @@ AppDialog {
                                 id: row
                                 required property var record
                                 width: list.width
-                                height: 68
+                                height: Math.max(68, Math.round(68 * Math.max(0.95, Theme.fontScale)))
                                 radius: 7
                                 color: record.selected ? Qt.alpha(Theme.accent, 0.10) : hover.hovered ? Qt.alpha(Theme.hover, 0.5) : "transparent"
                                 HoverHandler { id: hover }
@@ -129,6 +129,7 @@ AppDialog {
                                     anchors.margins: 8
                                     spacing: 10
                                     AppCheck {
+                                        modelDriven: true
                                         checked: row.record.selected
                                         enabled: row.record.selectable
                                         Accessible.name: "Select " + row.record.title
@@ -142,9 +143,9 @@ AppDialog {
                                         Layout.fillWidth: true
                                         spacing: 3
                                         Label { text: row.record.position + ". " + row.record.title; color: row.record.selectable ? Theme.text : Theme.muted; elide: Text.ElideRight; Layout.fillWidth: true }
-                                        Label { text: row.record.selectable ? (row.record.uploader || Theme.t("common.unknownArtist")) : row.record.reason; color: Theme.muted; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
+                                        Label { text: row.record.selectable ? (row.record.uploader || Theme.t("common.unknownArtist")) : row.record.reason; color: Theme.muted; font.pixelSize: Theme.fs(11); elide: Text.ElideRight; Layout.fillWidth: true }
                                     }
-                                    Label { text: row.record.duration > 0 ? app.time(row.record.duration) : ""; color: Theme.muted; font.pixelSize: 11 }
+                                    Label { text: row.record.duration > 0 ? app.time(row.record.duration) : ""; color: Theme.muted; font.pixelSize: Theme.fs(11) }
                                 }
                             }
                         }

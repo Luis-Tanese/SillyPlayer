@@ -75,7 +75,7 @@ AppDialog {
                             FlatButton { text: Theme.t("music.bulk.removeFromLibrary"); enabled: !app.libraryTools.busy; onClicked: { app.removeLibraryTrack(entry.record.id); app.libraryTools.findMissing(); } }
                             FlatButton { text: Theme.t("settings.tools.locate"); glyph: "folder"; enabled: !app.libraryTools.busy; onClicked: app.libraryTools.chooseFile(entry.record.id) }
                         }
-                        Label { text: entry.record.availability + " · " + entry.record.path; color: Theme.muted; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true; font.pixelSize: 11 }
+                        Label { text: entry.record.availability + " · " + entry.record.path; color: Theme.muted; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true; font.pixelSize: Theme.fs(11) }
                     }
                 }
                 Component {
@@ -88,8 +88,8 @@ AppDialog {
                             Layout.fillWidth: true
                             spacing: 4
                             Label { text: entry.record.track.title || Theme.t("common.unknownTitle"); color: Theme.text; Layout.fillWidth: true; elide: Text.ElideRight }
-                            Label { text: entry.record.path; color: Theme.muted; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true; font.pixelSize: 11 }
-                            Label { text: entry.record.reason; color: entry.record.eligible ? Theme.muted : Theme.danger; wrapMode: Text.WordWrap; Layout.fillWidth: true; font.pixelSize: 11 }
+                            Label { text: entry.record.path; color: Theme.muted; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true; font.pixelSize: Theme.fs(11) }
+                            Label { text: entry.record.reason; color: entry.record.eligible ? Theme.muted : Theme.danger; wrapMode: Text.WordWrap; Layout.fillWidth: true; font.pixelSize: Theme.fs(11) }
                         }
                     }
                 }
@@ -120,7 +120,7 @@ AppDialog {
                                     Layout.fillWidth: true
                                     spacing: 3
                                     Label { text: modelData.title + " · " + (modelData.artist || Theme.t("common.unknownArtist")); color: Theme.text; Layout.fillWidth: true; elide: Text.ElideRight }
-                                    Label { text: modelData.path; color: Theme.muted; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true; font.pixelSize: 11 }
+                                    Label { text: modelData.path; color: Theme.muted; wrapMode: Text.WrapAnywhere; Layout.fillWidth: true; font.pixelSize: Theme.fs(11) }
                                 }
                             }
                         }

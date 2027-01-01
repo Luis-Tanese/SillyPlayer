@@ -69,7 +69,7 @@ Item {
         Item {
             visible: !expandedView.swapArt
             Layout.alignment: Qt.AlignHCenter
-            Layout.preferredWidth: expandedView.musicPane ? Math.max(72, Math.min(controls.width - 28, expandedView.musicPane.height - 390, 360)) : 240
+            Layout.preferredWidth: expandedView.musicPane ? Math.max(72, Math.min(controls.width - 28, expandedView.musicPane.height - Math.round(390 * Math.max(1.0, Theme.fontScale)), 360)) : 240
             Layout.preferredHeight: Layout.preferredWidth
             Art { anchors.fill: parent; source: app.current.art || "" }
         }
@@ -81,7 +81,7 @@ Item {
             Layout.fillWidth: true
             text: app.current.title || Theme.t("player.chooseSong")
             horizontalAlignment: Text.AlignHCenter
-            font.pixelSize: expandedView.musicPane && expandedView.musicPane.width > 700 ? 24 : 19
+            font.pixelSize: Theme.fs(expandedView.musicPane && expandedView.musicPane.width > 700 ? 24 : 19)
             color: Theme.text
             elide: Text.ElideRight
         }
@@ -91,14 +91,14 @@ Item {
             text: app.current.artist || ""
             horizontalAlignment: Text.AlignHCenter
             color: Theme.muted
-            font.pixelSize: 14
+            font.pixelSize: Theme.fs(14)
         }
         Label {
             objectName: "expandedSpeedBadge"
             Layout.alignment: Qt.AlignHCenter
             text: app.modifierLabel(app.current)
             visible: !!text
-            color: Theme.accent; font.pixelSize: 11
+            color: Theme.accent; font.pixelSize: Theme.fs(11)
         }
         ColumnLayout {
             Layout.alignment: Qt.AlignHCenter
@@ -114,7 +114,7 @@ Item {
                 Label {
                     text: app.time(largeSeek.displayedSeconds)
                     color: Theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fs(11)
                 }
                 Item {
                     Layout.fillWidth: true
@@ -122,7 +122,7 @@ Item {
                 Label {
                     text: music.duration > 0 ? app.time(music.duration) : Theme.t("common.unknownDuration")
                     color: Theme.muted
-                    font.pixelSize: 11
+                    font.pixelSize: Theme.fs(11)
                 }
             }
         }
@@ -206,7 +206,7 @@ Item {
                 objectName: "expandedVolumeLabel"
                 text: Math.round(music.volume) + "%"
                 color: music.volume > 100 ? Theme.accent : Theme.muted
-                font.pixelSize: 11
+                font.pixelSize: Theme.fs(11)
                 horizontalAlignment: Text.AlignRight
                 Layout.preferredWidth: 38
             }

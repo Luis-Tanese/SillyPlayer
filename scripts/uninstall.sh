@@ -43,5 +43,20 @@ for instance_lock in "$data/instance.lock" "$target/bin/data/instance.lock"; do
 done
 rm -f -- "$install_root/bin/sillyplayer" "$install_root/share/applications/sillyplayer.desktop" "$install_root/share/icons/hicolor/512x512/apps/sillyplayer.png"
 rm -f -- "$install_root/share/icons/hicolor/256x256/apps/sillyplayer.png"
-rm -rf -- "$target"
-printf 'Application removed. Your library data and media files have been kept.\n'
+if [[ -d "$target/bin/data" ]]; then
+  # preserve portable library data beside the executable instead of deleting it with the app folder
+  for entry in "$target"/* "$target"/.[!.]* "$target"/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    [[ "$entry" == "$target/bin" ]] && continue
+    rm -rf -- "$entry"
+  done
+  for entry in "$target/bin"/* "$target/bin"/.[!.]* "$target/bin"/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    [[ "$entry" == "$target/bin/data" ]] && continue
+    rm -rf -- "$entry"
+  done
+  printf 'Application removed. Portable library data kept at %s/bin/data.\n' "$target"
+else
+  rm -rf -- "$target"
+  printf 'Application removed. Your library data and media files have been kept.\n'
+fi

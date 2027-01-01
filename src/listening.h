@@ -44,6 +44,7 @@ private:
   qint64 started=0, qualifiedAt=0, lastObservation=0, lastSummaryMinute=-1;
   struct PendingPlay { QString session, track; qint64 at; };
   QList<PendingPlay> pendingPlays;
+  QHash<QString, double> pendingTrackMs;
   bool qualified=false, dirty=false, closed=false, reportedError=false, m_privateMode=false;
   ListeningSample previous;
   QElapsedTimer clock;

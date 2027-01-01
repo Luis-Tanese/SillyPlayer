@@ -146,7 +146,7 @@ class PlayerWidget : AppWidgetProvider() {
 
         private fun isRemoteArt(value: String): Boolean {
             if (value.isBlank()) return false
-            val scheme = Uri.parse(value).scheme
+            val scheme = Uri.parse(value).scheme?.lowercase()
             return scheme == "http" || scheme == "https"
         }
 
@@ -175,7 +175,8 @@ class PlayerWidget : AppWidgetProvider() {
             val dir = target.parentFile ?: return null
             for (candidate in thumbnailCandidates(value)) {
                 val parsed = Uri.parse(candidate)
-                if (parsed.scheme != "http" && parsed.scheme != "https") continue
+                val parsedScheme = parsed.scheme?.lowercase()
+                if (parsedScheme != "http" && parsedScheme != "https") continue
                 val tmp = File(dir, "${target.nameWithoutExtension}.tmp")
                 val ok =
                     runCatching {
@@ -195,7 +196,8 @@ class PlayerWidget : AppWidgetProvider() {
                                         val buf = ByteArray(8192)
                                         while (true) {
                                             val n = input.read(buf)
-                                            if (n <= 0) break
+                                            if (n < 0) break
+                                            if (n == 0) continue
                                             written += n
                                             if (written > maxBytes) return@runCatching false
                                             output.write(buf, 0, n)
@@ -232,13 +234,14 @@ class PlayerWidget : AppWidgetProvider() {
             runCatching {
                     if (value.isBlank()) return null
                     val uri = Uri.parse(value)
+                    val scheme = uri.scheme?.lowercase()
                     val remoteFile =
-                        if (uri.scheme == "http" || uri.scheme == "https") {
+                        if (scheme == "http" || scheme == "https") {
                             if (allowNetwork) cachedRemoteArtwork(context, value)
                             else cachedRemoteArtworkFile(context, value)
                         } else null
                     fun input(): InputStream? =
-                        when (uri.scheme) {
+                        when (scheme) {
                             "file" -> FileInputStream(uri.path!!)
                             "content" -> context.contentResolver.openInputStream(uri)
                             "http", "https" -> remoteFile?.let { FileInputStream(it) }

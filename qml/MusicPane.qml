@@ -423,7 +423,7 @@ Item {
             Label {
                 text: pane.selectedCollection.name || pane.collectionName
                 color: Theme.text
-                font.pixelSize: 16
+                font.pixelSize: Theme.fs(16)
                 font.weight: Font.Medium
                 Layout.fillWidth: true
                 elide: Text.ElideRight
@@ -597,23 +597,23 @@ Item {
                 }
                 Flickable {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 36
+                    Layout.preferredHeight: Theme.controlHeight
                     contentWidth: breadcrumbRow.implicitWidth
-                    contentHeight: 36
+                    contentHeight: Theme.controlHeight
                     clip: true
                     boundsBehavior: Flickable.StopAtBounds
                     boundsMovement: Flickable.StopAtBounds
                     flickableDirection: Flickable.HorizontalFlick
                     Row {
                         id: breadcrumbRow
-                        height: 36
+                        height: Theme.controlHeight
                         spacing: 2
                         Repeater {
                             model: pane.folderData.breadcrumbs || []
                             Row {
                                 required property var modelData
                                 required property int index
-                                height: 36
+                                height: Theme.controlHeight
                                 spacing: 2
                                 AppIcon {
                                     visible: index > 0
@@ -754,7 +754,7 @@ Item {
         RowLayout {
             visible: !!pane.resultMessage
             Layout.fillWidth: true
-            Label { text: pane.resultMessage; color: Theme.muted; wrapMode: Text.Wrap; Layout.fillWidth: true; font.pixelSize: 12 }
+            Label { text: pane.resultMessage; color: Theme.muted; wrapMode: Text.Wrap; Layout.fillWidth: true; font.pixelSize: Theme.fs(12) }
             FlatButton { glyph: "x"; hint: Theme.t("common.dismiss"); onClicked: pane.resultMessage = "" }
         }
         ListView {
@@ -935,6 +935,7 @@ Item {
     readonly property bool lyricsModal: !!expandedPlayerLoader.item && expandedPlayerLoader.item.lyricsModal
     Loader {
         id: expandedPlayerLoader
+        objectName: "expandedPlayerLoader"
         anchors.fill: parent
         readonly property bool wantActive: shell.expanded
         visible: wantActive

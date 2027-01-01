@@ -270,7 +270,7 @@ Item {
         }
         ColumnLayout {
             width: parent.width; spacing: 8
-            Label { text: Theme.t("music.bulk.editTagsHint", {count: actions.pendingRows.length}); color: Theme.muted; wrapMode: Text.Wrap; Layout.fillWidth: true; font.pixelSize: 12 }
+            Label { text: Theme.t("music.bulk.editTagsHint", {count: actions.pendingRows.length}); color: Theme.muted; wrapMode: Text.Wrap; Layout.fillWidth: true; font.pixelSize: Theme.fs(12) }
             Label { text: Theme.t("common.artistCreator"); color: Theme.muted }
             AppField { id: batchArtist; placeholderText: Theme.t("common.keepExisting"); Layout.fillWidth: true }
             Label { text: Theme.t("common.album"); color: Theme.muted }
@@ -327,15 +327,15 @@ Item {
                             id: cleanRow
                             required property var modelData
                             Layout.fillWidth: true; spacing: 1
-                            Label { text: cleanRow.modelData.before; color: Theme.muted; font.pixelSize: 11; elide: Text.ElideRight; Layout.fillWidth: true }
-                            Label { text: "→ " + cleanRow.modelData.after; color: Theme.accent; font.pixelSize: 12; elide: Text.ElideRight; Layout.fillWidth: true }
+                            Label { text: cleanRow.modelData.before; color: Theme.muted; font.pixelSize: Theme.fs(11); elide: Text.ElideRight; Layout.fillWidth: true }
+                            Label { text: "→ " + cleanRow.modelData.after; color: Theme.accent; font.pixelSize: Theme.fs(12); elide: Text.ElideRight; Layout.fillWidth: true }
                         }
                     }
                     Label {
                         visible: actions.cleanPreview.length > 20
                         text: "... and " + (actions.cleanPreview.length - 20) + " more"
                         color: Theme.muted
-                        font.pixelSize: 11
+                        font.pixelSize: Theme.fs(11)
                         Layout.fillWidth: true
                     }
                 }

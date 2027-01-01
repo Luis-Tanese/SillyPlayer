@@ -103,6 +103,19 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
         }
     }
 
+    private suspend fun trySetForeground(info: ForegroundInfo) {
+        try {
+            setForeground(info)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // android 12+ can block foreground service promotion while backgrounded, keep running inside WorkManager
+            if (Build.VERSION.SDK_INT >= 31 && e is android.app.ForegroundServiceStartNotAllowedException) return
+            if (e is IllegalStateException) return
+            throw e
+        }
+    }
+
     private suspend fun performDownload(): Result =
         withContext(Dispatchers.IO) {
             val g = applicationContext.graph
@@ -113,9 +126,6 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                 g.dao.putJob(job.copy(state = "Cancelled", stage = "Video downloads removed", error = "Only audio downloads are supported"))
                 return@withContext Result.success()
             }
-            setForeground(
-                workNotification(applicationContext, id.hashCode(), job.title, "Resolving audio")
-            )
             val stage = File(applicationContext.filesDir, "downloads/" + id).also { it.mkdirs() }
             val lastUpdate = java.util.concurrent.atomic.AtomicLong(0L)
             suspend fun update(value: DownloadJob) {
@@ -146,6 +156,9 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                 }
             }
             try {
+                trySetForeground(
+                    workNotification(applicationContext, id.hashCode(), job.title, "Resolving audio")
+                )
                 update(job.copy(state = "Resolving", stage = "Finding best audio", error = ""))
                 val isSpotify = job.provider == "spotify"
                 var audioProvider = job.provider
@@ -201,7 +214,7 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                                 runCatching { downloadCover(g.online.http, coverUrl, stage, ytId) }.getOrNull()
                             }
                         }
-                        setForeground(
+                        trySetForeground(
                             workNotification(
                                 applicationContext,
                                 id.hashCode(),
@@ -300,7 +313,7 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                         stage = if (job.kind == "MP3") "Converting to MP3" else "Writing metadata",
                     )
                 )
-                setForeground(
+                trySetForeground(
                     workNotification(applicationContext, id.hashCode(), job.title, job.stage, true)
                 )
                 val result =
@@ -405,6 +418,13 @@ class DownloadWorker(context: Context, parameters: WorkerParameters) :
                     )
                 )
                 Result.failure()
+            } finally {
+                withContext(NonCancellable) {
+                    val finalState = runCatching { g.dao.job(id)?.state }.getOrNull()
+                    if (finalState == null || finalState in listOf("Completed", "Failed", "Cancelled")) {
+                        stage.deleteRecursively()
+                    }
+                }
             }
         }
 }

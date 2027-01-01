@@ -11,6 +11,7 @@ import androidx.compose.ui.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -143,6 +144,8 @@ fun AppScreen(g: Graph, pickers: Pickers) {
                                     else if (page == "Settings") tr("nav.settings") else "SillyPlayer",
                                     Modifier.weight(1f),
                                     fontSize = 17.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 if (wide)
                                     TextButton({
@@ -229,6 +232,8 @@ fun AppScreen(g: Graph, pickers: Pickers) {
                                         Text(
                                             tr(labelKey),
                                             fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                             color =
                                                 if (page == name) MaterialTheme.colorScheme.primary
                                                 else MaterialTheme.colorScheme.onSurfaceVariant,

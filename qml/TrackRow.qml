@@ -40,6 +40,7 @@ Rectangle {
         AppCheck {
             objectName: "songSelectionCheck"
             visible: !!row.selectionController && row.selectionController.selectionMode
+            modelDriven: true
             checked: row.selected
             Layout.preferredWidth: 26
             Accessible.name: "Select " + (row.track.title || "song")
@@ -77,7 +78,7 @@ Rectangle {
             text: app.modifierLabel(row.track)
             visible: !!text
             Layout.maximumWidth: row.width < 420 ? 60 : 125
-            color: Theme.accent; font.pixelSize: 10; elide: Text.ElideRight
+            color: Theme.accent; font.pixelSize: Theme.fs(10); elide: Text.ElideRight
             ToolTip.visible: badgeHover.hovered
             ToolTip.text: text
             HoverHandler { id: badgeHover }
@@ -86,7 +87,7 @@ Rectangle {
             text: row.statistic
             visible: !!text
             color: Theme.muted
-            font.pixelSize: 11
+            font.pixelSize: Theme.fs(11)
         }
         Label {
             text: app.time(track.duration)

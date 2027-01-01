@@ -292,6 +292,7 @@ data class Preferences(
     val light: Boolean = false,
     val language: String = "system",
     val cropArtwork: Boolean = true,
+    val followSystemFontSize: Boolean = false,
     val master: Float = 100f,
     val onlineVolume: Float = 100f,
     val mode: Int = 0,

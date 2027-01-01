@@ -70,7 +70,12 @@ internal class ExtractorTransport(private val http: OkHttpClient) : Downloader()
             builder.removeHeader(name)
             values.forEach { builder.addHeader(name, it) }
         }
-        builder.method(request.httpMethod(), request.dataToSend()?.toRequestBody(null))
+        val method = request.httpMethod().uppercase()
+        val body =
+            request.dataToSend()?.toRequestBody(null)
+                ?: if (method in setOf("POST", "PUT", "PATCH", "PROPPATCH", "REPORT")) ByteArray(0).toRequestBody(null)
+                else null
+        builder.method(method, body)
         return withResponse(builder.build(), extractorHttp) { response ->
             val data = response.body?.source()?.let {
                 it.request(16 * 1024 * 1024L + 1)

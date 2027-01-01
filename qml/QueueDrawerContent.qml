@@ -13,7 +13,7 @@ ColumnLayout {
             text: Theme.t("player.queue")
             elide: Text.ElideRight
             color: Theme.text
-            font.pixelSize: 19
+            font.pixelSize: Theme.fs(19)
             Layout.fillWidth: true
         }
         FlatButton {

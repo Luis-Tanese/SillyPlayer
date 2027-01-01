@@ -838,6 +838,8 @@ void Online::startYtDlpJob(int index, bool useCache) {
       args << "--parse-metadata" << (QString::number(prefMeta.value("year").toInt()) + ":%(meta_date)s");
     const QString spUrl = jobSource.value("spotifyUrl").toString();
     args << "--parse-metadata" << (escapeParseMeta(spUrl) + " · %(webpage_url)s:%(meta_comment)s");
+    if (spUrl.startsWith("https://", Qt::CaseInsensitive))
+      args << "--replace-in-metadata" << "meta_comment" << "^https //" << "https://";
   } else {
     // only fall back to uploader/channel when enabled; otherwise write unknown artist so yt-dlp does not guess
     args << "--parse-metadata"

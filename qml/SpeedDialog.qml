@@ -39,7 +39,7 @@ AppDialog {
         width: parent.width
         spacing: 12
         Label {
-            text: Theme.t("player.speed.note"); color: Theme.muted; font.pixelSize: 12
+            text: Theme.t("player.speed.note"); color: Theme.muted; font.pixelSize: Theme.fs(12)
             Layout.fillWidth: true
         }
         GridLayout {

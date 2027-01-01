@@ -3,9 +3,12 @@ package dev.sillyplayer.ui
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import dev.sillyplayer.data.Preferences
 
@@ -117,17 +120,25 @@ fun SillyTheme(preferences: Preferences, content: @Composable () -> Unit) {
             onErrorContainer = onErrorContainerColor,
         )
     }
-    MaterialTheme(
-        colorScheme = scheme,
-        shapes = remember {
-            Shapes(
-                extraSmall = RoundedCornerShape(5.dp),
-                small = RoundedCornerShape(7.dp),
-                medium = RoundedCornerShape(10.dp),
-                large = RoundedCornerShape(12.dp),
-                extraLarge = RoundedCornerShape(14.dp),
-            )
-        },
-        content = content,
-    )
+    val baseDensity = LocalDensity.current
+    val effectiveDensity = remember(baseDensity, preferences.followSystemFontSize) {
+        // default to 1x font scale unless the user opted into following android's system text size
+        val scale = if (preferences.followSystemFontSize) baseDensity.fontScale.coerceIn(0.75f, 2.0f) else 1f
+        if (scale == baseDensity.fontScale) baseDensity else Density(baseDensity.density, scale)
+    }
+    CompositionLocalProvider(LocalDensity provides effectiveDensity) {
+        MaterialTheme(
+            colorScheme = scheme,
+            shapes = remember {
+                Shapes(
+                    extraSmall = RoundedCornerShape(5.dp),
+                    small = RoundedCornerShape(7.dp),
+                    medium = RoundedCornerShape(10.dp),
+                    large = RoundedCornerShape(12.dp),
+                    extraLarge = RoundedCornerShape(14.dp),
+                )
+            },
+            content = content,
+        )
+    }
 }

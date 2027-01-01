@@ -97,7 +97,9 @@ void Listening::observe(const ListeningSample &sample,qint64 monotonicMs,qint64 
     wallBudget+=elapsed; audioBudget+=media/rate;
     const double heard=qMin(wallBudget,audioBudget);
     wallBudget-=heard; audioBudget-=heard;
-    totalMs+=heard; realMs+=heard; mediaMs+=media; dirty=true;
+    totalMs+=heard; realMs+=heard; mediaMs+=media;
+    pendingTrackMs[track.isNull()?QString(""):track]+=heard;
+    dirty=true;
     if(!checkpoint.isActive()) checkpoint.start();
     if(!qualified && (realMs>=30000 || (sample.duration>0 && mediaMs>=sample.duration*500))) {
       qualified=true; qualifiedAt=utcMs;
@@ -117,6 +119,9 @@ void Listening::remapTracks(const QVariantMap &ids) {
     path=s->rows("SELECT path FROM tracks WHERE id=?",{track}).value(0).toMap()["path"].toString();
   }
   for(auto &play:pendingPlays) if(ids.contains(play.track)) play.track=ids[play.track].toString();
+  for(auto it=ids.cbegin(); it!=ids.cend(); ++it) {
+    if(pendingTrackMs.contains(it.key())) pendingTrackMs[it.value().toString()]+=pendingTrackMs.take(it.key());
+  }
   dirty=true; flush(); emit rankingsChanged();
 }
 void Listening::flush() {
@@ -132,10 +137,16 @@ void Listening::flush() {
       ok=s->exec("INSERT INTO track_listens(track,plays,lastPlayed) VALUES(?,1,?) ON CONFLICT(track) DO UPDATE SET plays=plays+1,lastPlayed=excluded.lastPlayed",{play.track,play.at});
     }
   }
+  QHash<QString, qint64> flushedMs;
   if(ok) {
-    const auto before=s->rows("SELECT milliseconds FROM listening_totals WHERE id=1").value(0).toMap()["milliseconds"].toDouble();
-    const auto device=s->setting("libraryIdentity").toString();const qint64 added=qMax(qint64(0),qint64(totalMs-before));
-    if(added>0)ok=s->exec("INSERT INTO sync_counters VALUES(?,?,?,?,0,0) ON CONFLICT(device,component) DO UPDATE SET milliseconds=milliseconds+excluded.milliseconds",{device,track.isNull()?QString(""):track,track.isNull()?QString(""):track,added});
+    const auto device=s->setting("libraryIdentity").toString();
+    for(auto it=pendingTrackMs.cbegin(); it!=pendingTrackMs.cend(); ++it) {
+      if(!ok) break;
+      const qint64 whole=qMax(qint64(0), qint64(std::floor(it.value())));
+      if(whole<=0) continue;
+      ok=s->exec("INSERT INTO sync_counters VALUES(?,?,?,?,0,0) ON CONFLICT(device,component) DO UPDATE SET milliseconds=milliseconds+excluded.milliseconds",{device,it.key(),it.key(),whole});
+      if(ok) flushedMs[it.key()]=whole;
+    }
     for(const auto &play:newlyCounted)if(ok)ok=s->exec("INSERT INTO sync_counters VALUES(?,?,?,0,1,?) ON CONFLICT(device,component) DO UPDATE SET plays=plays+1,lastPlayed=MAX(lastPlayed,excluded.lastPlayed)",{device,play.track,play.track,play.at});
   }
   if(ok) ok=s->exec("UPDATE listening_totals SET milliseconds=? WHERE id=1",{totalMs});
@@ -145,6 +156,12 @@ void Listening::flush() {
     s->db().rollback();
     if(!reportedError) { reportedError=true; emit error("Listening statistics could not be saved"); }
     return;
+  }
+  for(auto it=flushedMs.cbegin(); it!=flushedMs.cend(); ++it) {
+    auto pit=pendingTrackMs.find(it.key());
+    if(pit==pendingTrackMs.end()) continue;
+    pit.value()-=double(it.value());
+    if(pit.value()<1e-6) pendingTrackMs.erase(pit);
   }
   dirty=false; pendingPlays.clear(); reportedError=false;
   if(checkpoint.isActive()) checkpoint.stop();
@@ -320,7 +337,7 @@ void Listening::resetState() {
   track.clear(); path.clear(); session.clear();
   totalMs=realMs=mediaMs=wallBudget=audioBudget=0;
   lastSummaryMinute=0;
-  qualified=false; dirty=false; pendingPlays.clear(); previous={};
+  qualified=false; dirty=false; pendingPlays.clear(); pendingTrackMs.clear(); previous={};
   const auto totals=s->rows("SELECT * FROM listening_totals WHERE id=1").value(0).toMap();
   started=totals.value("started").toLongLong();
   emit summaryChanged(); emit rankingsChanged();

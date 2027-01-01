@@ -1,5 +1,6 @@
 #include "app.h"
 #include "artworknetwork.h"
+#include "crashhandler.h"
 #include "memorytrim.h"
 #include "roundedart.h"
 #ifdef Q_OS_LINUX
@@ -24,18 +25,63 @@
 #include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQmlError>
+#include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QScreen>
 #include <QSurfaceFormat>
 #include <QStandardPaths>
 #include <QSystemTrayIcon>
 #include <QThread>
 #include <QThreadPool>
 #include <QTimer>
+#include <atomic>
 #include <clocale>
 #include <cstdio>
+#include <memory>
 #include "windowlifecycle.h"
 #include "windowactivation.h"
+#include <cstdlib>
+
+namespace {
+QtMessageHandler gPrevQtHandler = nullptr;
+
+void sillyQtMessageHandler(QtMsgType type, const QMessageLogContext &ctx, const QString &message) {
+  const bool echoStderr = qEnvironmentVariableIsSet("SILLYPLAYER_TEST_LOG") || type == QtFatalMsg;
+  if (echoStderr) {
+    const auto bytes = message.toUtf8();
+    std::fprintf(stderr, "%s\n", bytes.constData());
+    std::fflush(stderr);
+  }
+  if (type == QtWarningMsg || type == QtCriticalMsg || type == QtFatalMsg) {
+    QString detail;
+    if (ctx.category && ctx.category[0] != '\0' && std::strcmp(ctx.category, "default") != 0)
+      detail += QStringLiteral("[") + QString::fromLatin1(ctx.category) + QStringLiteral("] ");
+    if (ctx.file && ctx.file[0] != '\0') {
+      const QString file = QFileInfo(QString::fromUtf8(ctx.file)).fileName();
+      if (!file.isEmpty()) detail += file + QStringLiteral(":") + QString::number(ctx.line) + QStringLiteral(" ");
+    }
+    detail += message;
+    if (type == QtFatalMsg) {
+      CrashHandler::recordFatal("qt.fatal", detail);
+      std::abort();
+    }
+    const QString comp = (type == QtCriticalMsg) ? QStringLiteral("qt.crit") : QStringLiteral("qt.warn");
+    ErrorLog::recordActive(comp, detail);
+    if (type == QtCriticalMsg) CrashHandler::breadcrumb("qt.crit", detail);
+  } else if (gPrevQtHandler && !echoStderr) {
+    gPrevQtHandler(type, ctx, message);
+  }
+}
+
+QString windowStateName(Qt::WindowStates st) {
+  if (st.testFlag(Qt::WindowFullScreen)) return QStringLiteral("FullScreen");
+  if (st.testFlag(Qt::WindowMaximized)) return QStringLiteral("Maximized");
+  if (st.testFlag(Qt::WindowMinimized)) return QStringLiteral("Minimized");
+  return QStringLiteral("Windowed");
+}
+} // namespace
 
 int main(int argc, char **argv) {
   MemoryTrim::configureAllocator();
@@ -169,13 +215,32 @@ int main(int argc, char **argv) {
   QLocalServer::removeServer(socketName);
   QLocalServer server;
   server.listen(socketName);
+  const QString graphicsLabel = wantHardwareGpu
+      ? (!requestedBackend.isEmpty() ? QString::fromLatin1(requestedBackend) : QStringLiteral("Hardware GPU"))
+      : QStringLiteral("Software");
+  CrashHandler::install(data, graphicsLabel);
+  gPrevQtHandler = qInstallMessageHandler(&sillyQtMessageHandler);
+  CrashHandler::breadcrumb("startup",
+                           QString("graphics=%1 platform=%2 portable=%3")
+                               .arg(graphicsLabel, QGuiApplication::platformName())
+                               .arg(parser.isSet("portable") ? 1 : 0));
   try {
 #ifdef Q_OS_WIN
     if (parser.isSet("benchmark")) qInfo("Startup: opening library");
 #endif
     Store store(data + "/library.sqlite3");
     App app(&store, cache);
+    ErrorLog::setActive(app.errorLogger());
+    struct ActiveLogGuard {
+      ~ActiveLogGuard() { ErrorLog::setActive(nullptr); }
+    } activeLogGuard;
+    CrashHandler::beginSession(app.errorLogger(), graphicsLabel);
     application.installNativeEventFilter(&app.hotkeys);
+    struct HotkeysFilterGuard {
+      QApplication &appObj;
+      QAbstractNativeEventFilter *filter;
+      ~HotkeysFilterGuard() { appObj.removeNativeEventFilter(filter); }
+    } hotkeysFilterGuard{application, &app.hotkeys};
 #ifdef Q_OS_WIN
     if (parser.isSet("benchmark")) qInfo("Startup: playback and library ready");
 #endif
@@ -183,24 +248,49 @@ int main(int argc, char **argv) {
     WindowsInstallLock installLock;
     WindowsMediaKeys mediaKeys(&app);
     application.installNativeEventFilter(&mediaKeys);
+    struct MediaFilterGuard {
+      QApplication &appObj;
+      QAbstractNativeEventFilter *filter;
+      ~MediaFilterGuard() { appObj.removeNativeEventFilter(filter); }
+    } mediaFilterGuard{application, &mediaKeys};
 #endif
     QQuickStyle::setStyle("Basic");
     qmlRegisterType<StableModel>("SillyPlayer", 1, 0, "StableListModel");
     qmlRegisterUncreatableType<Player>("SillyPlayer", 1, 0, "MediaBackend",
                                        "Provided by application");
     ArtworkNetworkFactory artworkNetwork(cache + "/remote-art");
-    // keep idleTrimTimer alive longer than engine so async image provider callbacks cannot outlive it
+    // guard timer lifetime with an atomic flag so async image threads never dereference QPointer across threads
+    auto idleTrimAlive = std::make_shared<std::atomic<bool>>(true);
     QTimer idleTrimTimer;
     idleTrimTimer.setSingleShot(true);
     idleTrimTimer.setInterval(900);
     QObject::connect(&idleTrimTimer, &QTimer::timeout, &app, [&app] { app.trimMemory(false); });
+    struct IdleTrimGuard {
+      std::shared_ptr<std::atomic<bool>> alive;
+      ~IdleTrimGuard() { alive->store(false, std::memory_order_release); }
+    } idleTrimGuard{idleTrimAlive};
     QQmlApplicationEngine engine;
+    QObject::connect(&engine, &QQmlApplicationEngine::warnings, &app, [&app](const QList<QQmlError> &warnings) {
+      for (const auto &w : warnings) {
+        const QString msg = w.toString();
+        app.errorLogger()->record("qml", msg);
+        CrashHandler::breadcrumb("qml", msg);
+      }
+    });
     engine.setNetworkAccessManagerFactory(&artworkNetwork);
-    QPointer<QTimer> idleTrimTimerPtr(&idleTrimTimer);
-    engine.addImageProvider("art", new RoundedArtProvider([idleTrimTimerPtr] {
-      if (idleTrimTimerPtr)
-        QMetaObject::invokeMethod(idleTrimTimerPtr.data(), qOverload<>(&QTimer::start), Qt::QueuedConnection);
+    QTimer *idleTrimRaw = &idleTrimTimer;
+    engine.addImageProvider("art", new RoundedArtProvider([idleTrimAlive, idleTrimRaw] {
+      if (idleTrimAlive->load(std::memory_order_acquire))
+        QMetaObject::invokeMethod(idleTrimRaw, qOverload<>(&QTimer::start), Qt::QueuedConnection);
     }));
+    // explicitly mark C++ singletons as CppOwnership so Qt 6.4 GC can never sweep live backend objects
+    for (QObject *owned : QList<QObject *>{&app, &app.i18n, &app.library, &app.music, &app.youtube,
+                                           &app.online, &app.catalogue, &app.lyrics, &app.sync,
+                                           &app.fonts, &app.scrobbler, &app.hotkeys, &app.backup,
+                                           &app.recovery, &app.libraryTools, &app.discord,
+                                           &app.sleepTimer, &app.autoEq, &app.listening}) {
+      QQmlEngine::setObjectOwnership(owned, QQmlEngine::CppOwnership);
+    }
     engine.rootContext()->setContextProperty("artProviderReady", true);
     engine.rootContext()->setContextProperty("app", &app);
     engine.rootContext()->setContextProperty("i18n", &app.i18n);
@@ -216,26 +306,91 @@ int main(int argc, char **argv) {
     if (parser.isSet("benchmark")) qInfo("Startup: loading interface");
 #endif
     engine.load(QUrl("qrc:/qml/Main.qml"));
-    if (engine.rootObjects().isEmpty())
+    if (engine.rootObjects().isEmpty()) {
+      CrashHandler::recordFatal("startup", "QML root object failed to load");
+      CrashHandler::endSession();
       return 1;
+    }
     auto window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
-    if (!window)
+    if (!window) {
+      CrashHandler::recordFatal("startup", "QML root object is not a QQuickWindow");
+      CrashHandler::endSession();
       return 1;
+    }
+    QPointer<QQuickWindow> windowPtr(window);
+    app.setWindowDiagnosticsProvider([windowPtr, portable = parser.isSet("portable")]() {
+      QStringList lines;
+      lines << QString("Platform: %1 | Portable: %2")
+                   .arg(QGuiApplication::platformName(), portable ? QStringLiteral("yes") : QStringLiteral("no"));
+      QStringList screens;
+      for (auto *scr : QGuiApplication::screens()) {
+        if (!scr) continue;
+        const QSize sz = scr->size();
+        screens << QString("%1x%2@%3x").arg(sz.width()).arg(sz.height()).arg(scr->devicePixelRatio(), 0, 'f', 2);
+      }
+      lines << QString("Screens: %1 (%2)").arg(screens.size()).arg(screens.join(", "));
+      if (windowPtr) {
+        QString winLine = QString("Window: %1x%2 (%3) visible=%4 exposed=%5 active=%6 dpr=%7 page=%8 expanded=%9 modal=%10")
+                              .arg(windowPtr->width())
+                              .arg(windowPtr->height())
+                              .arg(windowStateName(windowPtr->windowStates()))
+                              .arg(windowPtr->isVisible() ? 1 : 0)
+                              .arg(windowPtr->isExposed() ? 1 : 0)
+                              .arg(windowPtr->isActive() ? 1 : 0)
+                              .arg(windowPtr->devicePixelRatio(), 0, 'f', 2)
+                              .arg(windowPtr->property("page").toString())
+                              .arg(windowPtr->property("expanded").toBool() ? 1 : 0)
+                              .arg(windowPtr->property("modalActive").toBool() ? 1 : 0);
+        if (auto *bar = windowPtr->findChild<QQuickItem *>("compactPlayer")) {
+          winLine += QString(" | playerBar=vis:%1,h:%2,y:%3")
+                         .arg(bar->isVisible() ? 1 : 0)
+                         .arg(int(std::lround(bar->height())))
+                         .arg(int(std::lround(bar->y())));
+        }
+        if (auto *exp = windowPtr->findChild<QObject *>("expandedPlayerLoader")) {
+          winLine += QString(" | expandedLoader=st:%1,item:%2")
+                         .arg(exp->property("status").toInt())
+                         .arg(exp->property("item").value<QObject *>() ? 1 : 0);
+        }
+        lines << winLine;
+      }
+      return lines;
+    });
+    QObject::connect(window, &QWindow::windowStateChanged, &app, [windowPtr](Qt::WindowStates st) {
+      if (!windowPtr) return;
+      CrashHandler::breadcrumb("window", QString("state=%1 %2x%3 dpr=%4")
+                                             .arg(windowStateName(st))
+                                             .arg(windowPtr->width())
+                                             .arg(windowPtr->height())
+                                             .arg(windowPtr->devicePixelRatio(), 0, 'f', 2));
+    });
+    QObject::connect(window, &QWindow::visibleChanged, &app, [windowPtr](bool vis) {
+      if (!windowPtr) return;
+      CrashHandler::breadcrumb("window", QString("visible=%1 state=%2")
+                                             .arg(vis ? 1 : 0)
+                                             .arg(windowStateName(windowPtr->windowStates())));
+    });
 #ifdef Q_OS_WIN
-    WindowsChromeFilter windowsChrome(window);
+    WindowsChromeFilter windowsChrome(window, [&app] { app.fonts.refreshSystemScale(); });
     application.installNativeEventFilter(&windowsChrome);
+    struct ChromeFilterGuard {
+      QApplication &appObj;
+      QAbstractNativeEventFilter *filter;
+      ~ChromeFilterGuard() { appObj.removeNativeEventFilter(filter); }
+    } chromeFilterGuard{application, &windowsChrome};
     windowsChrome.install();
 #endif
-    bool gcScheduled = false;
-    app.setTrimHook([&engine, &gcScheduled](bool) {
+    // coalesce GC onto a 150ms timer and drain deferred deletes first so Loader teardowns and releaseResources finish before sweeping
+    QTimer gcTimer(&engine);
+    gcTimer.setSingleShot(true);
+    gcTimer.setInterval(150);
+    QObject::connect(&gcTimer, &QTimer::timeout, &engine, [&engine] {
+      QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+      engine.collectGarbage();
+    });
+    app.setTrimHook([&gcTimer](bool) {
       // never call trimComponentCache while QML objects are alive or Qt 6 can unlink live runtimeStrings and explode
-      // defer GC to a clean event-loop turn so JS frames invoking trimMemory never collect mid-call
-      if (gcScheduled) return;
-      gcScheduled = true;
-      QTimer::singleShot(0, &engine, [&engine, &gcScheduled] {
-        gcScheduled = false;
-        engine.collectGarbage();
-      });
+      gcTimer.start();
     });
     new WindowRenderLifecycle(
         window, [&app] { app.trimMemory(true); },
@@ -342,9 +497,16 @@ int main(int argc, char **argv) {
         });
       QTimer::singleShot(delay, &application, &QCoreApplication::quit);
     }
-    return application.exec();
+    const int rc = application.exec();
+    CrashHandler::endSession();
+    return rc;
   } catch (const std::exception &e) {
+    CrashHandler::recordFatal("exception", QString::fromUtf8(e.what()));
     fprintf(stderr, "SillyPlayer: %s\n", e.what());
+    return 1;
+  } catch (...) {
+    CrashHandler::recordFatal("exception", "unknown unhandled C++ exception");
+    fprintf(stderr, "SillyPlayer: unknown unhandled exception\n");
     return 1;
   }
 }

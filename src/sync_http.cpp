@@ -642,8 +642,8 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
       QVariantMap resp{
           {"eqPresets", s->setting("eqCustomPresets", QVariantList{}).toList()},
           {"eqState", currentEqState()},
+          {"shuffleBlacklist", currentShuffleBlacklist()},
       };
-      if (blacklistSyncAllowed) resp["shuffleBlacklist"] = currentShuffleBlacklist();
       reply(socket, 200, resp);
       return;
     }
@@ -669,7 +669,8 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
       }
       if (changedAny) emit presetsChanged();
       QVariantMap resp{{"eqPresets", merged}, {"eqState", mergedState}};
-      if (blacklistSyncAllowed && req.contains("shuffleBlacklist") &&
+      // honor the phone's Music to Sync choice: merge blacklists whenever the phone includes them
+      if (req.contains("shuffleBlacklist") &&
           req.value("shuffleBlacklist").typeId() == QMetaType::QVariantMap) {
         const auto localBl = currentShuffleBlacklist();
         auto incomingBl = req.value("shuffleBlacklist").toMap();
@@ -856,6 +857,18 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
         reply(socket, 503, {{"error", "Desktop upload is busy"}, {"retry", true}});
         return;
       }
+      // reject unreferenced blob hashes before staging chunks to disk so incomplete uploads cannot exhaust storage
+      const bool referenced = !s->rows(
+          "SELECT 1 FROM ("
+          "SELECT 1 FROM sync_entities WHERE entity='tracks' AND payload<>'null' AND json_extract(payload,'$.audioHash')=? "
+          "UNION ALL "
+          "SELECT 1 FROM sync_entities WHERE payload<>'null' AND json_extract(payload,'$.artHash')=?"
+          ") LIMIT 1",
+          {hash, hash}).isEmpty();
+      if (!referenced) {
+        reply(socket, 400, {{"error", "Content is not referenced by the shared library"}});
+        return;
+      }
       activeUploads.insert(uploadKey);
       ++activeBlobWrites;
       noteTransferActivity({}, false);
@@ -867,6 +880,10 @@ void SyncManager::route(QSslSocket *socket, const QString &method,
         --activeBlobWrites;
         const auto result = watcher->result();
         watcher->deleteLater();
+        if (closing) {
+          activeUploads.remove(uploadKey);
+          return;
+        }
         if (result.contains("error") || result.contains("conflict")) {
           activeUploads.remove(uploadKey);
           if (!connection) return;
@@ -940,17 +957,25 @@ void SyncManager::finishUpload(QSslSocket *socket, const QString &uploadKey,
         QFileInfo(payload["fileName"].toString()).suffix().toLower();
     if (!QRegularExpression("^[a-z0-9]{1,10}\\z").match(extension).hasMatch())
       extension = "mp3";
-    const auto current =
-        s->rows("SELECT t.path FROM tracks t JOIN sync_entities e ON e.entity='tracks' AND e.key=t.id "
+    const auto currentRow =
+        s->rows("SELECT t.id,t.path,t.size,t.mtime FROM tracks t JOIN sync_entities e ON e.entity='tracks' AND e.key=t.id "
                 "WHERE e.payload<>'null' AND json_extract(e.payload,'$.audioHash')=? "
                 "AND t.deleted=0 AND t.mergedInto='' LIMIT 1",
                 {hash})
             .value(0)
-            .toMap()["path"]
-            .toString();
+            .toMap();
+    const QString current = currentRow["path"].toString();
+    const QString currentTrackId = currentRow["id"].toString();
     const QFileInfo currentInfo(current);
-    // only reuse the existing path when its extension matches the incoming container
-    if (currentInfo.isFile() && currentInfo.suffix().toLower() == extension) {
+    const bool currentDirty = !currentTrackId.isEmpty() &&
+        !s->rows("SELECT 1 FROM sync_dirty WHERE entity='tracks' AND key=? LIMIT 1", {currentTrackId}).isEmpty();
+    const auto prevBlob = s->rows("SELECT size,mtime FROM sync_blobs WHERE hash=? AND path=? LIMIT 1",
+                                  {hash, current}).value(0).toMap();
+    const bool diskUnchanged = !prevBlob.isEmpty() &&
+        currentInfo.size() == prevBlob["size"].toLongLong() &&
+        currentInfo.lastModified().toMSecsSinceEpoch() == prevBlob["mtime"].toLongLong();
+    // only reuse the existing path when it is not locally dirty or replaced on disk
+    if (currentInfo.isFile() && currentInfo.suffix().toLower() == extension && !currentDirty && diskUnchanged) {
       target = current;
       overwritingExisting = true;
     } else {
@@ -977,6 +1002,10 @@ void SyncManager::finishUpload(QSslSocket *socket, const QString &uploadKey,
         activePublishHashes.remove(hash);
         auto result = watcher->result();
         watcher->deleteLater();
+        if (closing) {
+          if (useWriteHooks && afterFileWrite) afterFileWrite(writeToken);
+          return;
+        }
         if (result.contains("error")) {
           if (useWriteHooks && afterFileWrite) afterFileWrite(writeToken);
           if (connection)
@@ -1024,7 +1053,7 @@ void SyncManager::finishUpload(QSslSocket *socket, const QString &uploadKey,
                                         {entity, key}).isEmpty();
           if (entity == "tracks") {
             const auto existing =
-                s->rows("SELECT deleted,mergedInto,art FROM tracks WHERE id=?", {key})
+                s->rows("SELECT path,deleted,mergedInto,art FROM tracks WHERE id=?", {key})
                     .value(0)
                     .toMap();
             if (existing.isEmpty()) {
@@ -1048,9 +1077,14 @@ void SyncManager::finishUpload(QSslSocket *socket, const QString &uploadKey,
                               existing["mergedInto"].toString().isEmpty();
             if (!live) continue;
             if (audio && p["audioHash"].toString() == hash) {
-              checkExec("UPDATE tracks SET path=?,size=?,mtime=?,identity=?,available=1,managed=1 "
-                        "WHERE id=? AND deleted=0 AND mergedInto=''",
-                        {target, size, mtime, fileId, key});
+              const QString existingPath = existing["path"].toString();
+              const bool missingPath = existingPath.isEmpty() || existingPath.startsWith("sync://") ||
+                                       !QFileInfo::exists(existingPath);
+              if (!isDirty || missingPath) {
+                checkExec("UPDATE tracks SET path=?,size=?,mtime=?,identity=?,available=1,managed=1 "
+                          "WHERE id=? AND deleted=0 AND mergedInto=''",
+                          {target, size, mtime, fileId, key});
+              }
             }
             if (!audio && p["artHash"].toString() == hash) {
               const QString currentArt = existing["art"].toString();

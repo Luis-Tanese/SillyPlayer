@@ -7,7 +7,7 @@ ComboBox {
     implicitWidth: Math.max(150, implicitContentWidth + 56)
     leftPadding: 12
     rightPadding: 34
-    font.pixelSize: 13
+    font.pixelSize: Theme.fs(13)
     background: Rectangle {
         radius: Theme.controlRadius
         color: control.down ? Theme.hover : Theme.surface
@@ -33,7 +33,7 @@ ComboBox {
         objectName: "comboOption"
         required property int index
         width: control.popup ? control.popup.availableWidth : Math.max(control.width - 12, 168)
-        implicitHeight: 38
+        implicitHeight: Math.max(38, Theme.controlHeight + 2)
         text: control.textAt(index)
         highlighted: control.highlightedIndex === index
         contentItem: Text {

@@ -384,9 +384,17 @@ class PlaybackService : MediaLibraryService() {
                     browser: MediaSession.ControllerInfo,
                     mediaId: String,
                 ): ListenableFuture<LibraryResult<MediaItem>> {
-                    if (mediaId == ROOT_ID) {
+                    val browsableTitle = when (mediaId) {
+                        ROOT_ID -> "SillyPlayer"
+                        "songs" -> "Songs"
+                        "liked" -> "Liked Songs"
+                        "playlists" -> "Playlists"
+                        "artists" -> "Artists"
+                        else -> null
+                    }
+                    if (browsableTitle != null) {
                         return Futures.immediateFuture(
-                            LibraryResult.ofItem(browsableItem(ROOT_ID, "SillyPlayer"), null)
+                            LibraryResult.ofItem(browsableItem(mediaId, browsableTitle), null)
                         )
                     }
                     val future = SettableFuture.create<LibraryResult<MediaItem>>()
@@ -394,7 +402,7 @@ class PlaybackService : MediaLibraryService() {
                         try {
                             val trackId = mediaId.substringAfterLast(':')
                             val track = withContext(Dispatchers.IO) { graph.dao.track(trackId) }
-                            if (track != null) {
+                            if (track != null && track.available && !track.deleted) {
                                 future.set(LibraryResult.ofItem(playableItem("songs", track), null))
                             } else {
                                 future.set(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))

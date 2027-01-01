@@ -20,7 +20,7 @@ ItemDelegate {
         spacing: row.width < 400 ? 8 : 12
         AppCheck {
             Layout.preferredWidth: 26
-            visible: row.selectable; checked: row.selected
+            visible: row.selectable; modelDriven: true; checked: row.selected
             onClicked: row.clicked()
             Accessible.name: "Select " + row.title
         }

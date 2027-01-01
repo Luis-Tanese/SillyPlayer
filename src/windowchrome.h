@@ -8,6 +8,7 @@
 #include <QTimer>
 #include <QWindow>
 #include <algorithm>
+#include <functional>
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -18,6 +19,7 @@ class WindowsChromeFilter : public QObject, public QAbstractNativeEventFilter {
   HWND cachedHwnd = nullptr;
   UINT quitMsg = 0;
   bool wasFullscreen = false;
+  std::function<void()> onSettingChange;
 
   static void applyCornerPreference(HWND hwnd, bool rounded) {
     if (!hwnd) return;
@@ -91,8 +93,8 @@ protected:
   }
 
 public:
-  explicit WindowsChromeFilter(QWindow *window, QObject *parent = nullptr)
-      : QObject(parent), target(window) {
+  explicit WindowsChromeFilter(QWindow *window, std::function<void()> settingChange = {}, QObject *parent = nullptr)
+      : QObject(parent), target(window), onSettingChange(std::move(settingChange)) {
     quitMsg = RegisterWindowMessageW(L"SillyPlayer.InstallerQuit");
   }
 
@@ -130,6 +132,11 @@ public:
     const auto hwnd = cachedHwnd ? cachedHwnd : resolveHwnd();
     if (!hwnd || msg->hwnd != hwnd) return false;
 
+    if (msg->message == WM_SETTINGCHANGE) {
+      if (onSettingChange) QTimer::singleShot(0, this, [this] { if (onSettingChange) onSettingChange(); });
+      return false;
+    }
+
     if (msg->message == WM_DWMCOMPOSITIONCHANGED) {
       extendDwmFrame(hwnd);
       syncCornerPreference();
@@ -164,7 +171,7 @@ public:
                 // inset the auto-hide taskbar edge by 1px so hovering the monitor border still reveals it
                 APPBARDATA pos{};
                 pos.cbSize = sizeof(pos);
-                UINT edge = ABE_BOTTOM;
+                UINT edge = UINT(-1);
                 if (SHAppBarMessage(ABM_GETTASKBARPOS, &pos)) {
                   const RECT tb = pos.rc;
                   // only inset when the auto-hide taskbar lives on this monitor

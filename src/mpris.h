@@ -82,9 +82,12 @@ public:
   }
   QString loopStatus() const { return a->mode() == 1 ? "Track" : "Playlist"; }
   void setLoopStatus(const QString &s) {
-    int desired = s == "Track" ? 1 : 0;
-    while (a->mode() != desired)
-      a->cycleMode();
+    if (s == "Track") {
+      while (a->mode() != 1) a->cycleMode();
+    } else if (a->mode() == 1) {
+      // leave shuffle untouched when clients set Playlist or None
+      while (a->mode() != 0) a->cycleMode();
+    }
   }
   bool shuffle() const { return a->mode() == 2; }
   void setShuffle(bool s) {
@@ -139,14 +142,20 @@ public slots:
       a->toggle();
   }
   void Seek(qlonglong offset) {
-    a->music.seek(a->music.position() + double(offset) / 1000000);
-    emit Seeked(position());
+    if (!a->music.loaded() || !a->music.seekable()) return;
+    const double dur = a->music.duration();
+    const double target = std::clamp(a->music.position() + double(offset) / 1000000.0, 0.0, dur > 0 ? dur : 0.0);
+    a->music.seek(target);
+    emit Seeked(qlonglong(std::llround(target * 1000000.0)));
   }
   void SetPosition(const QDBusObjectPath &id, qlonglong pos) {
+    if (!a->music.loaded() || !a->music.seekable() || pos < 0) return;
     const auto t = a->current();
     if (!t.isEmpty() && trackObjectPath(t["id"].toString()) == id.path()) {
-      a->music.seek(double(pos) / 1000000);
-      emit Seeked(pos);
+      const double dur = a->music.duration();
+      const double target = std::clamp(double(pos) / 1000000.0, 0.0, dur > 0 ? dur : 0.0);
+      a->music.seek(target);
+      emit Seeked(qlonglong(std::llround(target * 1000000.0)));
     }
   }
   void OpenUri(const QString &uri) {

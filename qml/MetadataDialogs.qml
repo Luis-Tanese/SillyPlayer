@@ -151,7 +151,7 @@ Item {
                     color: Theme.muted
                     Layout.fillWidth: true
                     wrapMode: Text.Wrap
-                    font.pixelSize: 12
+                    font.pixelSize: Theme.fs(12)
                 }
             }
             ListView {
@@ -166,14 +166,14 @@ Item {
                     objectName: "catalogueMatch"
                     required property var modelData
                     width: ListView.view.width
-                    height: 78
+                    height: Math.max(78, Math.round(78 * Math.max(1.0, Theme.fontScale)))
                     padding: 10
                     background: Rectangle { color: match.hovered ? Theme.hover : "transparent"; radius: 6 }
                     contentItem: Column {
                         spacing: 3
                         Label { width: parent.width; text: match.modelData.title + (match.modelData.version ? " · " + match.modelData.version : ""); color: Theme.text; elide: Text.ElideRight }
-                        Label { width: parent.width; text: match.modelData.artist; color: Theme.muted; elide: Text.ElideRight; font.pixelSize: 12 }
-                        Label { width: parent.width; text: (match.modelData.album || Theme.t("player.metadata.albumNotSpecified")) + (match.modelData.duration > 0 ? " · " + app.time(match.modelData.duration) : ""); color: Theme.muted; elide: Text.ElideRight; font.pixelSize: 12 }
+                        Label { width: parent.width; text: match.modelData.artist; color: Theme.muted; elide: Text.ElideRight; font.pixelSize: Theme.fs(12) }
+                        Label { width: parent.width; text: (match.modelData.album || Theme.t("player.metadata.albumNotSpecified")) + (match.modelData.duration > 0 ? " · " + app.time(match.modelData.duration) : ""); color: Theme.muted; elide: Text.ElideRight; font.pixelSize: Theme.fs(12) }
                     }
                     onClicked: {
                         titleInput.text = modelData.title;
@@ -187,7 +187,7 @@ Item {
             Label {
                 text: Theme.t("player.metadata.reviewHint")
                 color: Theme.muted
-                font.pixelSize: 12
+                font.pixelSize: Theme.fs(12)
             }
         }
     }

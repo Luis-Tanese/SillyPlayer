@@ -34,7 +34,7 @@ ColumnLayout {
                 Label {
                     text: Theme.t("shortcuts.global.title")
                     color: Theme.text
-                    font.pixelSize: 15
+                    font.pixelSize: Theme.fs(15)
                     font.weight: Font.Medium
                 }
                 HelpButton { explanation: Theme.t("shortcuts.global.desc") }
@@ -42,7 +42,7 @@ ColumnLayout {
                 Label {
                     text: app.hotkeys.status
                     color: app.hotkeys.enabled && app.hotkeys.supported ? Theme.accent : Theme.muted
-                    font.pixelSize: 12
+                    font.pixelSize: Theme.fs(12)
                 }
             }
 
@@ -50,7 +50,7 @@ ColumnLayout {
                 visible: !app.hotkeys.supported && app.hotkeys.backend === "Wayland"
                 text: Theme.t("shortcuts.global.wayland")
                 color: Theme.muted
-                font.pixelSize: 12
+                font.pixelSize: Theme.fs(12)
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
             }
@@ -83,6 +83,7 @@ ColumnLayout {
             Item {
                 id: keyCapture
                 focus: root.recording
+                onActiveFocusChanged: if (!activeFocus && root.recording) root.recordingAction = ""
                 Keys.onPressed: function(event) {
                     if (!root.recording) return;
                     event.accepted = true;
@@ -112,7 +113,7 @@ ColumnLayout {
                         Label {
                             text: Theme.t(modelData.labelKey) !== modelData.labelKey ? Theme.t(modelData.labelKey) : modelData.label
                             color: Theme.text
-                            font.pixelSize: 13
+                            font.pixelSize: Theme.fs(13)
                             elide: Text.ElideRight
                             Layout.fillWidth: true
                         }
@@ -120,7 +121,7 @@ ColumnLayout {
                             visible: !!modelData.conflict
                             text: Theme.t("shortcuts.global.conflict")
                             color: Theme.danger
-                            font.pixelSize: 11
+                            font.pixelSize: Theme.fs(11)
                         }
                     }
 
@@ -170,7 +171,7 @@ ColumnLayout {
             anchors.margins: Theme.cardPadding
             spacing: 8
             RowLayout {
-                Label { text: Theme.t("shortcuts.inApp.title"); color: Theme.text; font.pixelSize: 15; font.weight: Font.Medium }
+                Label { text: Theme.t("shortcuts.inApp.title"); color: Theme.text; font.pixelSize: Theme.fs(15); font.weight: Font.Medium }
                 HelpButton { explanation: Theme.t("shortcuts.inApp.desc") + " " + Theme.t("shortcuts.inApp.footer") }
             }
             Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.separator }
@@ -212,7 +213,7 @@ ColumnLayout {
                                 anchors.centerIn: parent
                                 text: modelData.keys
                                 color: Theme.text
-                                font.pixelSize: 12
+                                font.pixelSize: Theme.fs(12)
                                 font.weight: Font.Medium
                             }
                         }
@@ -220,7 +221,7 @@ ColumnLayout {
                     Label {
                         text: modelData.action
                         color: Theme.muted
-                        font.pixelSize: 12
+                        font.pixelSize: Theme.fs(12)
                         wrapMode: Text.WordWrap
                         Layout.fillWidth: true
                         Layout.alignment: Qt.AlignVCenter

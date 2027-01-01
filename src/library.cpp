@@ -995,8 +995,7 @@ void Library::finishTrash() {
   }
 }
 bool Library::trashFile(const QString &id) {
-  if(maintenance) { emit error("Wait for the current task to finish"); return false; }
-  if (m_trashing) { emit error("Wait for the current task to finish"); return false; }
+  if (m_busy || maintenance || m_trashing) { emit error("Wait for the current task to finish"); return false; }
   const auto t = track(id);
   if (t.isEmpty() || t.value("deleted").toBool()) { emit error("This song is no longer in the library"); return false; }
   if (!edits.isEmpty()) { emit error("Wait for the current task to finish"); return false; }

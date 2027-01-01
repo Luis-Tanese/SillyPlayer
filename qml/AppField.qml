@@ -14,7 +14,7 @@ TextField {
     selectionColor: Theme.accent
     selectedTextColor: Theme.base
     selectByMouse: true
-    font.pixelSize: 13
+    font.pixelSize: Theme.fs(13)
     background: Rectangle {
         radius: Theme.controlRadius
         color: Theme.surface

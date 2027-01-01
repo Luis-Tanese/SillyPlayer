@@ -134,19 +134,24 @@ void I18n::loadCatalogs() {
 
   // also load user-supplied community translations from <dataDir>/locales/*.json for live preview
   if (!m_customDir.isEmpty()) {
+    QHash<QString, QString> lowerToCanonical;
+    for (const auto &c : knownCodes) lowerToCanonical.insert(c.toLower(), c);
     const QDir dir(m_customDir);
     if (dir.exists()) {
       for (const auto &fi : dir.entryInfoList({"*.json"}, QDir::Files, QDir::Name)) {
-        const QString code = normalizeTag(fi.completeBaseName());
-        if (code.isEmpty() || code == "system" || code == "languages") continue;
-        loadCatalogFile(code, fi.absoluteFilePath(), true);
-        if (!knownCodes.contains(code)) {
-          knownCodes.insert(code);
-          const auto &map = catalogs[code];
-          const QString name = map.value("_meta.name", code);
+        const QString rawCode = normalizeTag(fi.completeBaseName());
+        const QString low = rawCode.toLower();
+        if (rawCode.isEmpty() || low == "system" || low == "languages") continue;
+        const QString canonical = lowerToCanonical.value(low, rawCode);
+        loadCatalogFile(canonical, fi.absoluteFilePath(), true);
+        if (!lowerToCanonical.contains(low)) {
+          knownCodes.insert(canonical);
+          lowerToCanonical.insert(low, canonical);
+          const auto &map = catalogs[canonical];
+          const QString name = map.value("_meta.name", canonical);
           const QString nativeName = map.value("_meta.nativeName", name);
           m_languages << QVariantMap{
-              {"code", code}, {"name", name}, {"nativeName", nativeName}, {"custom", true}};
+              {"code", canonical}, {"name", name}, {"nativeName", nativeName}, {"custom", true}};
         }
       }
     }
@@ -216,10 +221,20 @@ void I18n::setLanguage(const QString &code) {
 
 QString I18n::interpolate(const QString &pattern, const QVariantMap &args) {
   if (args.isEmpty()) return pattern;
-  QString out = pattern;
-  for (auto it = args.cbegin(); it != args.cend(); ++it) {
-    out.replace("{" + it.key() + "}", it.value().toString());
+  static const QRegularExpression tokenRx(R"(\{([A-Za-z0-9_]+)\})");
+  QString out;
+  out.reserve(pattern.size() + 32);
+  qsizetype last = 0;
+  auto it = tokenRx.globalMatch(pattern);
+  while (it.hasNext()) {
+    const auto m = it.next();
+    out += pattern.mid(last, m.capturedStart() - last);
+    const QString key = m.captured(1);
+    if (args.contains(key)) out += args.value(key).toString();
+    else out += m.captured(0);
+    last = m.capturedEnd();
   }
+  out += pattern.mid(last);
   return out;
 }
 
